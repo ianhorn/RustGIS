@@ -53,7 +53,7 @@ pub enum Expr {
     },
     Like {
         field: usize,
-        pattern: String,
+        pattern: LikePattern,
         negate: bool,
     },
     IsNull {
@@ -109,6 +109,32 @@ pub enum Op {
     Le,
     Gt,
     Ge,
+}
+
+/// Pre-lowercased `LIKE` pattern kept on [`Expr::Like`] so row evaluation avoids re-allocating
+/// and re-lowercasing the constant pattern on every row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LikePattern {
+    kind: CompiledLike,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum CompiledLike {
+    /// Pure ASCII pattern, already lowercased to ASCII bytes.
+    Ascii(Vec<u8>),
+    /// Pattern containing non-ASCII characters, already lowercased to `char`s.
+    Unicode(Vec<char>),
+}
+
+impl LikePattern {
+    fn compile(pat: &str) -> Self {
+        let kind = if pat.is_ascii() {
+            CompiledLike::Ascii(pat.bytes().map(|b| b.to_ascii_lowercase()).collect())
+        } else {
+            CompiledLike::Unicode(pat.to_lowercase().chars().collect())
+        };
+        Self { kind }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -202,6 +228,8 @@ pub struct Env {
     pub map_scale: Option<f64>,
     /// Shared by all expressions and source reads for a layout page.
     pub page: Option<std::sync::Arc<SeriesPage>>,
+    /// Preceding rows before this chunk's first row, so `@row_number` keeps its position in the layer.
+    pub row_offset: usize,
 }
 
 /// The index feature and displayed name and number of a map series page.
@@ -216,7 +244,12 @@ pub struct SeriesPage {
 impl Env {
     /// Use the same page at the drawing scale of the frame, band or labels.
     pub fn at_scale(&self, map_scale: Option<f64>) -> Self {
-        Self { map_scale: map_scale.filter(|s| s.is_finite() && *s > 0.0), page: self.page.clone() }
+        Self { map_scale: map_scale.filter(|s| s.is_finite() && *s > 0.0), page: self.page.clone(), row_offset: self.row_offset }
+    }
+
+    /// Use the same environment for a chunk whose first row has `row_offset` preceding rows.
+    pub fn at_row_offset(&self, row_offset: usize) -> Self {
+        Self { map_scale: self.map_scale, page: self.page.clone(), row_offset }
     }
 }
 
@@ -590,6 +623,8 @@ enum Tok {
     QuotedIdent(String),
     Str(String),
     Num(f64),
+    /// A whole-number literal (digits only) that an `i64` holds: exact, never via a float.
+    Int(i64),
     /// A comparison operator.
     Op(String),
     Arith(Arith),
@@ -777,7 +812,7 @@ fn lex_first(s: &str, tolerant: bool, most: usize) -> Result<Lexed, String> {
                     }
                 }
                 let t: String = cs.get(st..i).map(|s| s.iter().collect()).unwrap_or_default();
-                out.push(Tok::Num(t.parse().map_err(|_| format!("bad number '{t}'"))?));
+                out.push(number_token(&t)?);
             }
             '@' | '$' => {
                 i += 1;
@@ -796,6 +831,88 @@ fn lex_first(s: &str, tolerant: bool, most: usize) -> Result<Lexed, String> {
         }
     }
     Ok(Lexed { toks: out, spans, open })
+}
+
+/// The token of a number literal, refusing one that can't be held exactly rather than rounding it.
+/// A literal of digits only is an exact `i64`; past `i64::MAX`, a decimal that holds it exactly, or
+/// refused. Any other literal is a
+/// decimal (`f64`), refused only when the decimal read would have other whole-number digits than
+/// written (`9007199254740993.0`, `1.2345678901234567891e19`, `2.99999999999999999`); its
+/// fraction digits round as any do. One that merely has no
+/// exact binary form (`0.1`) or many fraction digits (`0.12345678901234567891`) is read as the
+/// nearest decimal, as every number written in decimal is.
+fn number_token(t: &str) -> Result<Tok, String> {
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(i) = t.parse::<i64>() {
+            return Ok(Tok::Int(i));
+        }
+        // Past `i64::MAX`, a whole number is a decimal when one holds it exactly (2^63 does), and
+        // refused when it would be rounded.
+        if Value::Text(t.to_string()).rounds_as_double() {
+            return Err(format!("the whole number {t} has more digits than a number holds exactly, so it would be rounded"));
+        }
+        return t.parse().map(Tok::Num).map_err(|_| format!("bad number '{t}'"));
+    }
+    let n: f64 = t.parse().map_err(|_| format!("bad number '{t}'"))?;
+    // Refused when the decimal read has other whole-number digits than written: a decimal can't
+    // hold them, or the fraction rounds up into them (`2.99999999999999999` reads as 3). Its
+    // fraction digits read as the nearest decimal, as any fraction does.
+    if n.is_finite() && whole_digits_round(t) {
+        return Err(format!("the number {t} has more whole-number digits than a decimal number holds exactly, so it would be rounded"));
+    }
+    Ok(Tok::Num(n))
+}
+
+/// Whether a decimal literal's whole-number digits, its exponent applied, would be changed: digits
+/// written out (`9007199254740993.0`, `1.2345678901234567891e19`) must be read back as written,
+/// a fraction rounding up into them (`1000000000000000.99`) included; zeros an
+/// exponent adds past them (`1e307`) weren't written, so only the written digits need holding.
+/// `false` for one that isn't written in digits.
+pub(crate) fn whole_digits_round(t: &str) -> bool {
+    // An ordinary number, with at most 15 digits in all and no exponent, a decimal holds exactly,
+    // fraction included, so it can't round into the whole part.
+    if !t.contains(['e', 'E']) && t.trim_start_matches(['0', '.']).bytes().filter(u8::is_ascii_digit).count() <= 15 {
+        return false;
+    }
+    let (mantissa, exp) = match t.split_once(['e', 'E']) {
+        Some((m, e)) => match e.parse::<i64>() {
+            Ok(e) => (m, e),
+            Err(_) => return false,
+        },
+        None => (t, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let digits = format!("{int}{frac}");
+    // Where the point falls in `digits`, the exponent moving it.
+    let Some(point) = i64::try_from(int.len()).ok().and_then(|n| n.checked_add(exp)).and_then(|p| usize::try_from(p).ok()) else {
+        return false;
+    };
+    let written: String = digits.chars().take(point).collect();
+    let added = point.saturating_sub(digits.len());
+    if added == 0 {
+        // The whole part of the decimal read must be the one written: a decimal that can't hold
+        // those digits (`9007199254740993.0`) changes them, and so does a fraction that rounds up
+        // into them (`1000000000000000.99` reads as 1000000000000001).
+        let written = written.trim_start_matches('0');
+        let written = if written.is_empty() { "0" } else { written };
+        !t.parse::<f64>().is_ok_and(|x| x.is_finite() && format!("{:.0}", x.abs().trunc()) == written)
+    } else {
+        // Every digit written counts, trailing zeros too (`100000000000000000000000e1`): the decimal
+        // read, to as many significant digits, must give them back. The zeros the exponent adds
+        // weren't written, so `1e24` needs only its `1`.
+        let written = written.trim_start_matches('0');
+        if written.is_empty() {
+            return false;
+        }
+        let precision = written.len() - 1;
+        !t.parse::<f64>().is_ok_and(|x| {
+            let shown = format!("{:.*e}", precision, x.abs());
+            x.is_finite() && shown.split(['e', 'E']).next().is_some_and(|m| m.replace('.', "") == written)
+        })
+    }
 }
 
 /// A number literal: whole numbers are integers.
@@ -1017,7 +1134,9 @@ impl Parser<'_> {
             self.note_compared_as(&l, true);
             let p = self.concat()?;
             return Ok(match (l, p) {
-                (Expr::Field(field), Expr::Lit(Value::Text(pattern))) => Expr::Like { field, pattern, negate },
+                (Expr::Field(field), Expr::Lit(Value::Text(pattern))) => {
+                    Expr::Like { field, pattern: LikePattern::compile(&pattern), negate }
+                }
                 (e, p) => Expr::LikeExpr { e: Box::new(e), pattern: Box::new(p), negate },
             });
         }
@@ -1089,9 +1208,10 @@ impl Parser<'_> {
     /// `1 IN (1 IN (…))` meets the limit.
     fn item(&mut self) -> Result<Expr, String> {
         let sign = usize::from(matches!(self.toks.get(self.pos), Some(Tok::Arith(Arith::Add | Arith::Sub))));
-        let single =
-            matches!(self.toks.get(self.pos + sign), Some(Tok::Num(_) | Tok::Str(_) | Tok::Ident(_) | Tok::QuotedIdent(_) | Tok::Var(_)))
-                && matches!(self.toks.get(self.pos + sign + 1), Some(Tok::Comma | Tok::RParen));
+        let single = matches!(
+            self.toks.get(self.pos + sign),
+            Some(Tok::Num(_) | Tok::Int(_) | Tok::Str(_) | Tok::Ident(_) | Tok::QuotedIdent(_) | Tok::Var(_))
+        ) && matches!(self.toks.get(self.pos + sign + 1), Some(Tok::Comma | Tok::RParen));
         if single {
             return self.unary();
         }
@@ -1225,7 +1345,7 @@ impl Parser<'_> {
         };
         self.pos += 1;
         // A sign before a number is part of the literal and nests nothing.
-        let nests = !matches!(self.toks.get(self.pos), Some(Tok::Num(_)));
+        let nests = !matches!(self.toks.get(self.pos), Some(Tok::Num(_) | Tok::Int(_)));
         if nests {
             self.deeper()?;
         }
@@ -1299,6 +1419,7 @@ impl Parser<'_> {
             // A number too large to represent (`1e999`) would be infinity, which nothing reads.
             Some(Tok::Num(n)) if n.is_finite() => Ok(Expr::Lit(num(n))),
             Some(Tok::Num(_)) => Err("the number is too large".into()),
+            Some(Tok::Int(i)) => Ok(Expr::Lit(Value::Int(i))),
             Some(Tok::Str(s)) => Ok(Expr::Lit(Value::Text(s))),
             Some(Tok::QuotedIdent(s)) => self.field(&s),
             Some(Tok::Var(v)) => match VARS.iter().find(|s| s.names.iter().any(|n| n.eq_ignore_ascii_case(&v))).map(|s| s.var) {
@@ -1441,6 +1562,7 @@ fn show(t: Option<&Tok>) -> String {
         Some(Tok::QuotedIdent(s)) => format!("\"{s}\""),
         Some(Tok::Str(s)) => format!("'{s}'"),
         Some(Tok::Num(n)) => n.to_string(),
+        Some(Tok::Int(i)) => i.to_string(),
         Some(Tok::Op(o)) => format!("'{o}'"),
         Some(Tok::Arith(a)) => format!(
             "'{}'",
@@ -1513,11 +1635,15 @@ fn parse_expression(text: &str, ds: &Dataset, validate_areas: bool) -> Result<Ex
 /// SQL `=`: dates by instant (against dates or date text), numbers as numbers, otherwise text
 /// ignoring case.
 fn eq(a: &Value, b: &Value) -> bool {
-    if let Some((x, y)) = a.temporal_keys(b) {
-        return x == y;
+    // Fast paths for same-type text and integer values (neither is a date/date-time).
+    if let (Value::Text(x), Value::Text(y)) = (a, b) {
+        return x.eq_ignore_ascii_case(y);
     }
     // Whole numbers compare exactly: through f64, neighbours above 2^53 would be equal.
     if let (Value::Int(x), Value::Int(y)) = (a, b) {
+        return x == y;
+    }
+    if let Some((x, y)) = a.temporal_keys(b) {
         return x == y;
     }
     match (a.as_f64(), b.as_f64()) {
@@ -1581,10 +1707,41 @@ fn like_within(text: &str, pat: &str, budget: &Cell<usize>) -> Option<bool> {
     m
 }
 
+/// [`like_within`] against a pre-compiled [`LikePattern`].
+fn like_within_compiled(text: &str, pat: &LikePattern, budget: &Cell<usize>) -> Option<bool> {
+    let had = budget.get();
+    if had == 0 {
+        return None;
+    }
+    let mut left = had.min(MAX_LIKE_STEPS);
+    let start = left;
+    let m = match &pat.kind {
+        CompiledLike::Ascii(p) if text.is_ascii() => like_steps_ascii::<true>(text.as_bytes(), p, &mut left),
+        CompiledLike::Ascii(p) => {
+            let t: Vec<char> = text.to_lowercase().chars().collect();
+            like_steps_chars(&t, p, &mut left)
+        }
+        CompiledLike::Unicode(p) => {
+            let t: Vec<char> = text.to_lowercase().chars().collect();
+            like_steps_chars(&t, p, &mut left)
+        }
+    };
+    budget.set(had - (start - left));
+    m
+}
+
 /// [`like_within`], counting its steps down in `left`.
 fn like_steps(text: &str, pat: &str, left: &mut usize) -> Option<bool> {
+    if text.is_ascii() && pat.is_ascii() {
+        return like_steps_ascii::<false>(text.as_bytes(), pat.as_bytes(), left);
+    }
     let t: Vec<char> = text.to_lowercase().chars().collect();
     let p: Vec<char> = pat.to_lowercase().chars().collect();
+    like_steps_chars(&t, &p, left)
+}
+
+/// Zero-allocation ASCII `LIKE` matching with identical step accounting to [`like_steps_chars`].
+fn like_steps_ascii<const P_LOWERED: bool>(t: &[u8], p: &[u8], left: &mut usize) -> Option<bool> {
     // Iterative wildcard matching with backtracking on the last '%'.
     let (mut ti, mut pi) = (0usize, 0usize);
     let (mut star, mut mark) = (None::<usize>, 0usize);
@@ -1594,12 +1751,54 @@ fn like_steps(text: &str, pat: &str, left: &mut usize) -> Option<bool> {
         }
         *left -= 1;
         match p.get(pi) {
+            Some(&b'%') => {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            }
+            Some(&pc) => {
+                let pc = if P_LOWERED { pc } else { pc.to_ascii_lowercase() };
+                if pc == b'_' || t.get(ti).is_some_and(|tb| tb.to_ascii_lowercase() == pc) {
+                    ti += 1;
+                    pi += 1;
+                } else if let Some(s) = star {
+                    pi = s + 1;
+                    mark += 1;
+                    ti = mark;
+                } else {
+                    return Some(false);
+                }
+            }
+            None => match star {
+                Some(s) => {
+                    pi = s + 1;
+                    mark += 1;
+                    ti = mark;
+                }
+                None => return Some(false),
+            },
+        }
+    }
+    Some(p.get(pi..).is_some_and(|rest| rest.iter().all(|c| *c == b'%')))
+}
+
+/// Unicode `LIKE` matching over pre-lowercased character slices.
+fn like_steps_chars<P: Copy + Into<char>>(t: &[char], p: &[P], left: &mut usize) -> Option<bool> {
+    // Iterative wildcard matching with backtracking on the last '%'.
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let (mut star, mut mark) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if *left == 0 {
+            return None;
+        }
+        *left -= 1;
+        match p.get(pi).map(|&c| c.into()) {
             Some('%') => {
                 star = Some(pi);
                 mark = ti;
                 pi += 1;
             }
-            Some(c) if *c == '_' || Some(c) == t.get(ti) => {
+            Some(c) if c == '_' || Some(&c) == t.get(ti) => {
                 ti += 1;
                 pi += 1;
             }
@@ -1613,7 +1812,7 @@ fn like_steps(text: &str, pat: &str, left: &mut usize) -> Option<bool> {
             },
         }
     }
-    Some(p.get(pi..).is_some_and(|rest| rest.iter().all(|c| *c == '%')))
+    Some(p.get(pi..).is_some_and(|rest| rest.iter().all(|&c| c.into() == '%')))
 }
 
 /// Whether any branch can read polygon area, including unit-converted area functions.
@@ -1658,14 +1857,14 @@ pub(crate) fn eval_in_chunk(e: &Expr, ds: &Dataset, row: usize, offset: usize) -
 /// `@row_number` reads its place there: a chunk of a source, or a copy of one row (#2837).
 pub fn matches_at(e: &Expr, ds: &Dataset, row: usize, env: &Env, offset: usize) -> bool {
     let mut eval = Eval::new(ds, row, env);
-    eval.row_offset = offset;
+    eval.row_offset = env.row_offset.saturating_add(offset);
     eval.cond(e) == Some(true)
 }
 
 /// [`value_or_fault`] at `offset`, as [`matches_at`] reads a row.
 pub fn value_or_fault_at(e: &Expr, ds: &Dataset, row: usize, env: &Env, offset: usize) -> (Value, Option<Fault>) {
     let mut eval = Eval::new(ds, row, env);
-    eval.row_offset = offset;
+    eval.row_offset = env.row_offset.saturating_add(offset);
     let v = eval.value(e).into_owned();
     let fault = if v.is_null() { eval.fault.get() } else { None };
     (v, fault)
@@ -1821,7 +2020,7 @@ struct Eval<'a> {
 
 impl<'a> Eval<'a> {
     fn new(ds: &'a Dataset, row: usize, env: &'a Env) -> Self {
-        Eval { ds, row, row_offset: 0, env, like_steps: Cell::new(MAX_ROW_LIKE_STEPS), fault: Cell::new(None) }
+        Eval { ds, row, row_offset: env.row_offset, env, like_steps: Cell::new(MAX_ROW_LIKE_STEPS), fault: Cell::new(None) }
     }
 
     /// Null, for the error `fault`, kept when it is the row's first.
@@ -1915,7 +2114,15 @@ impl<'a> Eval<'a> {
                 if v.is_null() || self.like_steps.get() == 0 {
                     return None;
                 }
-                like_within(&v.to_string(), pattern, &self.like_steps).map(|m| m != *negate)
+                let owned;
+                let text = match v {
+                    Value::Text(s) => s.as_str(),
+                    other => {
+                        owned = other.to_string();
+                        owned.as_str()
+                    }
+                };
+                like_within_compiled(text, pattern, &self.like_steps).map(|m| m != *negate)
             }
             Expr::In { field, values, negate } => {
                 let v = ds.value(row, *field);
@@ -1937,12 +2144,27 @@ impl<'a> Eval<'a> {
                 if v.is_null() || p.is_null() {
                     return None;
                 }
-                let p = p.to_string();
+                let p_owned;
+                let p_str = match &*p {
+                    Value::Text(s) => s.as_str(),
+                    other => {
+                        p_owned = other.to_string();
+                        p_owned.as_str()
+                    }
+                };
                 // A longer pattern matches nothing, so NOT LIKE holds.
-                if p.chars().count() > MAX_LEN {
+                if p_str.chars().count() > MAX_LEN {
                     return Some(*negate);
                 }
-                like_within(&v.to_string(), &p, &self.like_steps).map(|m| m != *negate)
+                let v_owned;
+                let v_str = match &*v {
+                    Value::Text(s) => s.as_str(),
+                    other => {
+                        v_owned = other.to_string();
+                        v_owned.as_str()
+                    }
+                };
+                like_within(v_str, p_str, &self.like_steps).map(|m| m != *negate)
             }
             Expr::InExpr { e, list, negate } => {
                 let v = self.value(e);
@@ -2167,10 +2389,26 @@ impl<'a> Eval<'a> {
                 let mut best: Option<(f64, Cow<'a, Value>)> = None;
                 for a in args {
                     let v = read(a);
-                    let Some(x) = v.as_f64() else { continue };
+                    let Some(x) = number(&v) else { continue };
                     let better = match &best {
                         None => true,
-                        Some((b, _)) => (f == Func::Min && x < *b) || (f == Func::Max && x > *b),
+                        Some((b, bv)) => {
+                            // Whole numbers, as integers or as text, compare exactly: through
+                            // f64, neighbours above 2^53 would be equal.
+                            let whole = |v: &Value| match v {
+                                Value::Int(i) => Some(*i),
+                                Value::Text(t) => t.trim().parse::<i64>().ok(),
+                                _ => None,
+                            };
+                            let ord = match (&*v, &**bv) {
+                                _ if whole(&v).is_some() && whole(bv).is_some() => whole(&v).cmp(&whole(bv)),
+                                (Value::Int(_), _) | (_, Value::Int(_)) => {
+                                    v.partial_cmp(bv).unwrap_or_else(|| x.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                                }
+                                _ => x.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+                            };
+                            (f == Func::Min && ord.is_lt()) || (f == Func::Max && ord.is_gt())
+                        }
                     };
                     if better {
                         best = Some((x, v));

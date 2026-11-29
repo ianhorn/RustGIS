@@ -198,6 +198,12 @@ cargo build --release --target wasm32-unknown-unknown
   Ask only for what you use.
 - `commands[].params`: a string describing the command's parameters for scripts and agents,
   not a JSON object or a form definition; it defaults to `"{}"`.
+- `tools[].toolbox`: where the tool sits in the **Tools** pane, under **Plugins**. Separate levels
+  with ` › `: `1. Grid and isolines › Variograms` makes a **1. Grid and isolines** group with a
+  **Variograms** group in it, up to eight levels counting **Plugins**. A tool with no toolbox sits
+  in a group named after the plugin. Groups are listed alphabetically, in whatever order the tools
+  come in `plugin.json`; empty levels are skipped. Numbered groups sort as text, so write the
+  numbers with leading zeros (`01.`, `02.`, … `10.`) to keep their order.
 - `commands[].icon`: the name of one of RustGIS's own icons (`stats`, `zoom_full`, `bookmark`,
   `buffer`…), or a puzzle piece when it isn't one.
 - `commands[].form` (optional) gives the command a dialog of its own: its ribbon button (tab
@@ -698,6 +704,29 @@ answering `{"pending": true, "url": …}`, and leaves a feature layer or a cover
 the way, once for each document at most, and a map layer is added by the run that has them. Up to
 16 documents are read at a time, and asking for more fails. In the web app
 `service.add` still refuses to download.
+
+`overture.add` does the same on the desktop when it adds an area's files: each GeoParquet file is
+left to download as `layer.addUrl` does, and while any is under way it answers `{"pending": true,
+"files": n, "layers": [...]}` (the layers already in; none on the first run), so the command can
+return and runs again once they are added, when `overture.add` answers the ids of the layers it
+added. Where it adds the files in the same run (the command line, the assistant) it adds all of an
+area's files or none. When they are left to download, a file that fails stops the command with an
+error that says how many landed before it. Those stay, each its own undo step.
+It also fetches the catalog on each run, which waits with the window held.
+
+`cube.reduce` and `cube.trend` over a STAC collection (`"collection"`, or a catalogue's `"cube"`
+entry of one) do the same on the desktop: the call checks its parameters and searches the
+collection, with the window held as before, then answers `{"pending": true}` and leaves the slices
+to read on a thread of their own. The status bar names the command, with the read's progress and a
+Cancel. Once the read has landed the command runs again, and the same call, with the same
+parameters, adds the layers at once and answers them as it would have (`{"layers", "dates"}`):
+they are part of the command's own undo step. Cancelled, or failed, the read is that call's error.
+Several in one call are read one after another, and the command runs again once all have landed;
+up to 4 wait at a time, read or landed, and asking for more fails. Their layers are made on the
+read's thread and held in memory until the command has run again, which adds those same layers; a
+read that would hold more than the memory there is room for is refused, saying to take a smaller
+area or a coarser cell size. A project opened meanwhile stops the reads of the one before. A cube of layers, bands or a Zarr store is read in the call, as before, and
+`rustgis-cli`, a script or a task waits for the read.
 
 While a command waits the window answers, so the user can work and the project can change. The
 status bar says the command is running, and asking for it again with the same parameters does

@@ -134,7 +134,7 @@ lists the newest 200 that match and says how many there are; type part of a comm
 `export`) to filter, or tick **Failed only**.
 
 A right-click on an entry offers **Copy Parameters** and **Copy Command**, the entry as a line for
-the Script pane (`layer.buffer {"distance":10}`; undo and redo as themselves). A script run offers
+the Script pane (`gp.run {"tool":"buffer","params":{"input":"Cities","distance":10}}`; undo and redo as themselves). A script run offers
 **Copy Script** and **Open in Script Pane** instead, which puts the script in the Script pane in
 place of its own (Ctrl+Z, ⌘+Z on a Mac, brings that back; not while the pane runs one). Where the
 log cut an entry's parameters short or took secrets out of them, copying its command or its
@@ -285,7 +285,11 @@ with the login saved in RustGIS for it, if there is one. Other source settings R
 value, which may be a key written on its own, is taken as a login, never named. A service that
 doesn't answer, or doesn't list the layer, leaves that layer out, noted. In the web app, a web
 service's layer is left out, noted: add it with **Home › Add › Add Data › From Service**. On the
-desktop, the import waits for each service in turn. A memory
+desktop, the import runs in the background, with its progress (layers done of the project's) and
+Cancel: the map comes in once every layer has been read and every service has answered, and a
+cancelled import adds nothing. A service whose login RustGIS keeps is asked with that login, which
+is opened first if it isn't yet (a saved login read, or a choice of connection asked for); one that
+can't be opened leaves the layer out, noted. A memory
 layer comes in empty with its fields, as QGIS opens it (QGIS doesn't save its features). A
 virtual layer that selects every column of one file's layer (`SELECT * FROM t`, with or without
 a `WHERE` clause, its fields named with or without the table, or no query) comes in as that
@@ -345,9 +349,10 @@ Each layer keeps its look:
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed
   lines as strokes of markers or hash marks, at their places (intervals, vertices, the ends, the
   middle), turned with the line, their markers' offsets and angles kept; font markers as
-  characters of their font, on points and along lines; raster image markers as
+  characters of their font, on points and along lines; raster image and SVG markers as
   [image markers](cartography.md#symbology) of their PNG, JPEG or SVG (embedded in the file, or a
-  file of their own, relative to the project's folder or, in a style, to the style's), on points
+  file of their own, relative to the project's folder or, in a style, to the style's; an SVG in its
+  layer's fill, outline and outline width where it takes them, as `param(fill)`), on points
   (anchored where QGIS anchors them) and along lines; a marker symbol of several layers, or one
   shifted, turned or anchored off its centre, as a point's marks; a marker angle taken from a
   field (`"field"` or `- "field"`) as the layer's rotation field; a fill symbol of several layers
@@ -430,11 +435,13 @@ filter, read by OGR SQL, ignores ASCII case in `=`, `IN`, `<`, `>` and `BETWEEN`
 apart in `LIKE`. A layer whose filter or rules compare text that way is noted, as is a `NOT IN` list
 holding `NULL`, which QGIS takes as unknown and RustGIS skips. What RustGIS doesn't draw as QGIS does is drawn as
 near as it can, or left out, and said: the import's notes list, layer by layer, what was
-approximated (vector tile styles, text matched ignoring letter case, a memory layer's fields of kinds RustGIS hasn't as text, gradient and shapeburst fills' offsets left out and colour ramps other than gradients drawn from their first colour to their last, SVG, raster and random fills and dense brushes as a tint of their colour, SVG markers as circles,
-raster image markers whose image RustGIS can't use as circles (one at a web address, which it
+approximated (vector tile styles, text matched ignoring letter case, a memory layer's fields of kinds RustGIS hasn't as text, gradient and shapeburst fills' offsets left out and colour ramps other than gradients drawn from their first colour to their last, SVG, raster and random fills and dense brushes as a tint of their colour,
+raster image and SVG markers whose image RustGIS can't use as circles (one at a web address, which it
 doesn't fetch, on a network share (`\\host\share`, `file://host/share`), a relative name with `://` in it, or kept inside a `.qgz`; one a field or an expression gives, which RustGIS doesn't evaluate; a file that doesn't open or isn't a PNG, JPEG or SVG; one past
 2 MiB of base64, 2048 × 2048 pixels or as much to draw, an SVG with filters, text, images, animation or links to other files, the images it keeps or the pixels or memory of marker images it decodes
-until it restarts), those of a fixed aspect ratio in their image's own,
+until it restarts; an SVG of QGIS's own library, which RustGIS doesn't bring),
+custom parameters a style gives an SVG marker left unapplied, an SVG marker in its layer's colours
+as a circle when a field or an expression sets its colours or outline width, image markers of a fixed aspect ratio in their image's own,
 see-through ones opaque and those anchored off their centre along lines centred,
 dashed polygon outlines solid, label halos with sharp corners drawn round and blended ones drawn
 over the map, label backgrounds of other shapes drawn as rectangles, label distances from lines
@@ -456,7 +463,7 @@ A QGIS layer style (`.qml`) styles the selected layer the same way, a feature la
 "…/roads.qml"}`). A raster style that reads a band the raster hasn't is noted and leaves the
 raster as it was. On a raster still loading (a remote file), the bands can't be checked yet: the
 style is applied, noted as unchecked, and a band the file hasn't is drawn from its last band.
-In the desktop app the style file and its raster image markers' image files are read in the
+In the desktop app the style file and its raster image and SVG markers' files are read in the
 background, with Cancel: the layer is styled once they are read, and a cancelled import leaves it as it was.
 
 RustGIS works out a map's scale with the OGC's 0.28 mm screen pixel, QGIS at 96 pixels to the

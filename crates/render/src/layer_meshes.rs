@@ -1,23 +1,27 @@
 //! Each layer's GPU mesh kept from one scene to the next (#1057): restyling, editing or
 //! filtering one layer of a map drawn on the GPU tessellates that layer again, not every layer.
 //!
-//! A layer's mesh ([`crate::mesh::collect_layer`]) is made from the layer, the geometry copy it
-//! draws, the rows it draws, and the view: which features reach it (the GPU's cull, wider than
-//! the view so the camera can move the scene), the 0.35 px decimation, the stroke widths in
-//! pixels and where f32 holds its vertices. A kept mesh is taken again when all of those are
+//! A layer's mesh ([`crate::mesh::collect_layer`]: its tiles' meshes and its markers) is made
+//! from the layer, the geometry copy it draws, the rows it draws, and the view: which features
+//! reach it (the GPU's cull, wider than the view so the camera can move the scene), the 0.35 px
+//! decimation, the tiles at that scale, the stroke widths in pixels and where f32 holds its
+//! vertices. A kept mesh is taken again when all of those are
 //! as they were: the layer by its look ([`LayerLook`]), the rest by [`Made`] and the rows drawn.
 //! The mesh taken is then the one tessellating the layer again would make, vertex for vertex.
 //!
 //! A pan or a zoom makes the layers again. The GPU map moves a scene with the camera over the
 //! ground it was drawn for, so a scene must reach past the view as far as a new one would; a
 //! kept mesh panned to doesn't. Zoomed in, its decimation would be coarser than a new one's, and
-//! zoomed out it reaches less far.
+//! zoomed out it reaches less far. A pan keeps the scale, though, and with it the tiles
+//! ([`crate::mesh_tiles`]): the layer's tiles still in the new scene are taken as they were
+//! made ([`tiles`]), and only those it brings in are meshed.
 //!
-//! Only screen scenes keep meshes, not a turned or tilted view's bands (their own views, sized
-//! again after) nor exports, and only layers with a look: a layer read from its source draws
+//! Screen scenes keep meshes, and so do a tilted GPU view's bands ([`BandMade`]): a pan keeps
+//! each band's scale, so its tiles still on its ground are taken again. Not a turned view's
+//! (sized again after), a drape's, nor exports, and only layers with a look: a layer read from its source draws
 //! what each read gives. The meshes are shared with the scenes that draw them (`Arc`), so a
 //! scene shown costs no more; what this keeps beside it is the last scene's meshes, within
-//! [`MAX_BYTES`].
+//! [`max_bytes`].
 
 use std::sync::Arc;
 
@@ -26,13 +30,37 @@ use rustgis_map::Projection;
 use rustgis_map::look::{Change, LayerLook};
 
 use crate::gpu_scene::{DrawCmd, MeshVertex, PointInstance};
+use crate::mesh_tiles::MadeTile;
 
-/// The most bytes of meshes kept, with what each was made from ([`ENTRY_BYTES`] and its rows):
-/// about 3.3 million vertices on the desktop and 0.8 million in the browser. Past it, the meshes
-/// used longest ago go first, but never one a scene being drawn has used ([`Scene`]): when the
-/// newest doesn't fit beside those, it isn't kept. A layer's mesh is at most
-/// [`crate::mesh::MAX_LAYER_VERTICES`] vertices, 80 MB.
-pub(crate) const MAX_BYTES: usize = if cfg!(target_arch = "wasm32") { 32 << 20 } else { 128 << 20 };
+/// The most bytes of meshes kept, with what each was made from ([`ENTRY_BYTES`] and its rows): a
+/// sixteenth of the computer's memory, from 128 MB (about 3.3 million vertices; a phone, a
+/// computer whose memory isn't known) to 640 MB. The scene's budget
+/// ([`crate::mesh::scene_vertices`]) is a sixteenth of the memory too, from 240 MB, but counts
+/// vertices only, where this counts their indices and tiles as well: from about 4 GB of memory up
+/// most of a scene's layers are kept, all of them when the scene is well within its budget, and a
+/// pan or a tilted view's pan makes only the tiles it brings in. Below that, and on a phone, a big
+/// scene keeps what fits (the near bands first, as a tilted view draws them) and a pan makes the
+/// rest again, as before. 32 MB in the browser. The meshes kept are shared with the scene on
+/// screen, so what this holds beside it is mostly the tiles of the last scene no longer in view.
+/// Past it, the meshes used longest ago go first, but never one a scene being drawn has used
+/// ([`Scene`]): when the newest doesn't fit beside those, it isn't kept. Read once
+/// (`memory::physical`).
+pub(crate) fn max_bytes() -> usize {
+    if cfg!(target_arch = "wasm32") {
+        return 32 << 20;
+    }
+    max_bytes_for(rustgis_data::memory::physical(), rustgis_data::memory::on_phone())
+}
+
+/// [`max_bytes`] on a computer with `memory` bytes (`None`: not known), or on a phone.
+fn max_bytes_for(memory: Option<u64>, phone: bool) -> usize {
+    const FLOOR: usize = 128 << 20;
+    const CEILING: usize = 640 << 20;
+    if phone {
+        return FLOOR;
+    }
+    rustgis_data::memory::scaled(memory.map(|m| m / 4), FLOOR, CEILING, 1)
+}
 
 /// What a kept mesh is counted as holding beside its data and rows: its layer's look (the
 /// layer's settings, its renderer's classes among them) and the rest of the entry. A layer's
@@ -69,18 +97,66 @@ pub(crate) struct Made {
     /// Physical pixels per point, a reference scale's growth included: marker and stroke sizes.
     pub ppp: f32,
     pub wireframe: bool,
+    /// The band of a tilted view it was made for ([`crate::GpuBand`]); `None` for a screen scene.
+    pub band: Option<BandMade>,
+}
+
+/// What a band of a tilted view makes its layers' meshes with ([`Made::band`]). A pan keeps a
+/// band's place among the bands, its scale and its strokes' growth ([`rustgis_map::camera::Band`]),
+/// so its tiles still on its ground are taken again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BandMade {
+    /// Which band of the view, nearest first: a layer keeps meshes for each.
+    pub slot: usize,
+    /// How far its strokes reach ([`crate::mesh_tiles::Tiling::grow`] and `spread`).
+    pub grow: f64,
+    pub spread: f64,
+    /// Its ground: which of its tiles there are, as the cull says for a screen scene.
+    pub ground: [rustgis_geom::Coord; 4],
+}
+
+impl BandMade {
+    fn same_tiles(&self, other: &BandMade) -> bool {
+        self.slot == other.slot && self.grow.to_bits() == other.grow.to_bits() && self.spread.to_bits() == other.spread.to_bits()
+    }
+
+    fn same(&self, other: &BandMade) -> bool {
+        let bits = |g: &[rustgis_geom::Coord; 4]| g.map(|c| [c.x.to_bits(), c.y.to_bits()]);
+        self.same_tiles(other) && bits(&self.ground) == bits(&other.ground)
+    }
 }
 
 impl Made {
     /// Whether a mesh made from `self` is the one `other` makes.
     fn same(&self, other: &Made) -> bool {
         let extent = |e: &Extent| [e.min_x, e.min_y, e.max_x, e.max_y].map(f64::to_bits);
+        let band = match (&self.band, &other.band) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same(b),
+            _ => false,
+        };
+        extent(&self.cull) == extent(&other.cull) && band && self.same_tiles(other)
+    }
+
+    /// Whether it is for the same view as `other`'s: a screen scene, or the same band of a tilted
+    /// view. A layer keeps meshes for [`VIEWS`] of each.
+    fn same_slot(&self, other: &Made) -> bool {
+        self.band.map(|b| b.slot) == other.band.map(|b| b.slot)
+    }
+
+    /// Whether a tile made from `self` is the one `other` makes of the same tile: the same but
+    /// for the cull, which only says which tiles there are.
+    fn same_tiles(&self, other: &Made) -> bool {
         self.projection == other.projection
             && self.drawn == other.drawn
-            && extent(&self.cull) == extent(&other.cull)
             && self.map_per_px.to_bits() == other.map_per_px.to_bits()
             && self.ppp.to_bits() == other.ppp.to_bits()
             && self.wireframe == other.wireframe
+            && match (&self.band, &other.band) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_tiles(b),
+                _ => false,
+            }
     }
 }
 
@@ -93,10 +169,15 @@ struct Kept {
     look: Arc<LayerLook>,
     made: Made,
     /// The rows drawn: the definition query, the display filters at the view's scale and the
-    /// time shown, as they applied.
-    rows: Vec<bool>,
+    /// time shown, as they applied. Shared by the layer's views that drew the same rows (a
+    /// tilted view's bands, a pan), so a layer holds one copy of them, not one a view; each
+    /// view's bytes still count them.
+    rows: Arc<[bool]>,
     /// The layer's Mesh and Points commands, sharing their data with the scenes that drew them.
     cmds: Vec<DrawCmd>,
+    /// Its tiles, in grid order, sharing their meshes with `cmds`; none when it isn't tiled or
+    /// its tiles can't be taken again.
+    tiles: Arc<[MadeTile]>,
     /// The mesh's vertices, which the layer's vertex limit counts.
     vertices: usize,
     bytes: usize,
@@ -125,8 +206,8 @@ impl Meshes {
 /// A command sharing `cmd`'s data, when it is a mesh or points.
 fn share(cmd: &DrawCmd) -> Option<DrawCmd> {
     match cmd {
-        DrawCmd::Mesh { origin, vertices, indices } => {
-            Some(DrawCmd::Mesh { origin: *origin, vertices: Arc::clone(vertices), indices: Arc::clone(indices) })
+        DrawCmd::Mesh { origin, vertices, indices, square } => {
+            Some(DrawCmd::Mesh { origin: *origin, vertices: Arc::clone(vertices), indices: Arc::clone(indices), square: *square })
         }
         DrawCmd::Points { origin, instances } => Some(DrawCmd::Points { origin: *origin, instances: Arc::clone(instances) }),
         _ => None,
@@ -218,15 +299,16 @@ impl Drop for Scene {
 }
 
 /// The commands of the mesh kept for the layer that looks as `look`, made as `made` from `rows`,
-/// pushed onto `cmds`, and its vertices; `None`, pushing nothing, when none is kept.
-pub(crate) fn take(cmds: &mut Vec<DrawCmd>, look: &LayerLook, made: &Made, rows: &[bool]) -> Option<usize> {
+/// pushed onto `cmds`, and its vertices; `None`, pushing nothing, when none is kept or the one
+/// kept has more than `room` vertices (the layers below took more of the scene's budget). Not
+/// counted as used then, so the mesh made in its place can be kept instead.
+pub(crate) fn take(cmds: &mut Vec<DrawCmd>, look: &LayerLook, made: &Made, rows: &[bool], room: usize) -> Option<usize> {
     let vertices = with_meshes(|m| {
         m.clock += 1;
         let clock = m.clock;
-        let k = m
-            .kept
-            .iter_mut()
-            .find(|k| k.look.id() == look.id() && k.made.same(made) && k.look.change(look) == Change::Same && k.rows == rows)?;
+        let k = m.kept.iter_mut().find(|k| {
+            k.look.id() == look.id() && k.made.same(made) && k.look.change(look) == Change::Same && *k.rows == *rows && k.vertices <= room
+        })?;
         k.used = clock;
         cmds.extend(k.cmds.iter().filter_map(share));
         Some(k.vertices)
@@ -236,21 +318,63 @@ pub(crate) fn take(cmds: &mut Vec<DrawCmd>, look: &LayerLook, made: &Made, rows:
     Some(vertices)
 }
 
+/// The tiles kept for the layer that looks as `look`, made from `rows` as `made` is but for its
+/// cull (the scene panned since), in grid order: the latest kept. Empty when none are kept.
+pub(crate) fn tiles(look: &LayerLook, made: &Made, rows: &[bool]) -> Arc<[MadeTile]> {
+    with_meshes(|m| {
+        // Not counted as used: what the scene takes of them it keeps, counted there, and they
+        // stay while it shares them, whatever goes.
+        m.kept
+            .iter()
+            .filter(|k| {
+                !k.tiles.is_empty()
+                    && k.look.id() == look.id()
+                    && k.made.same_tiles(made)
+                    && k.look.change(look) == Change::Same
+                    && *k.rows == *rows
+            })
+            .max_by_key(|k| k.used)
+            .map_or_else(|| Arc::from(Vec::new()), |k| Arc::clone(&k.tiles))
+    })
+}
+
 /// Keeps `cmds` (a layer's Mesh and Points commands, of `vertices` vertices) for the next scene,
 /// in place of what the live layer `layer` had kept for the same view, and of its oldest view past
 /// [`VIEWS`]; `selected` is how many rows the layer has selected, which its look holds. See
-/// [`MAX_BYTES`] for what goes when they don't all fit: nothing goes unless this is kept. A layer
-/// with nothing in view keeps nothing: it is quick to find so again. Called while a [`Scene`] is
-/// drawn.
-pub(crate) fn keep(layer: u64, look: LayerLook, made: Made, rows: &[bool], cmds: &[DrawCmd], vertices: usize, selected: usize) {
-    keep_within(MAX_BYTES, layer, look, made, rows, cmds, vertices, selected);
+/// [`max_bytes`] for what goes when they don't all fit: nothing goes unless this is kept. A layer
+/// with nothing in view keeps nothing: it is quick to find so again. `tiles` are its tiles, to
+/// take again once the scene has panned ([`tiles`]). Called while a [`Scene`] is drawn.
+#[expect(clippy::too_many_arguments, reason = "a mesh, its tiles and what they were made from")]
+pub(crate) fn keep(
+    layer: u64,
+    look: LayerLook,
+    made: Made,
+    rows: &[bool],
+    cmds: &[DrawCmd],
+    tiles: Vec<MadeTile>,
+    vertices: usize,
+    selected: usize,
+) {
+    keep_within(max_bytes(), layer, look, made, rows, cmds, tiles, vertices, selected);
 }
 
 /// [`keep`], within `max` bytes.
-#[expect(clippy::too_many_arguments, reason = "a mesh, what it was made from, and the budget it is kept within")]
-fn keep_within(max: usize, layer: u64, look: LayerLook, made: Made, rows: &[bool], cmds: &[DrawCmd], vertices: usize, selected: usize) {
+#[expect(clippy::too_many_arguments, reason = "a mesh, its tiles, what they were made from, and the budget they are kept within")]
+fn keep_within(
+    max: usize,
+    layer: u64,
+    look: LayerLook,
+    made: Made,
+    rows: &[bool],
+    cmds: &[DrawCmd],
+    tiles: Vec<MadeTile>,
+    vertices: usize,
+    selected: usize,
+) {
     let cmds: Vec<DrawCmd> = cmds.iter().filter_map(share).collect();
+    // A tile's mesh is one of `cmds`, counted there: only the tile itself is counted on top.
     let bytes = bytes_of(&cmds)
+        .saturating_add(tiles.len().saturating_mul(std::mem::size_of::<MadeTile>()))
         .saturating_add(rows.len())
         .saturating_add(ENTRY_BYTES)
         .saturating_add(selected.saturating_mul(std::mem::size_of::<usize>()));
@@ -268,17 +392,21 @@ fn keep_within(max: usize, layer: u64, look: LayerLook, made: Made, rows: &[bool
         let mut out: Vec<usize> = Vec::new();
         let mut views: Vec<(u64, usize)> = Vec::new();
         let mut shared: Option<Arc<LayerLook>> = None;
+        let mut same_rows: Option<Arc<[bool]>> = None;
         for (i, k) in m.kept.iter().enumerate().filter(|(_, k)| k.layer == layer) {
             let same_look = k.look.change(&look) == Change::Same;
             if same_look && shared.is_none() {
                 shared = Some(Arc::clone(&k.look));
+            }
+            if same_rows.is_none() && *k.rows == *rows {
+                same_rows = Some(Arc::clone(&k.rows));
             }
             if !same_look || k.made.same(&made) {
                 if m.in_use(k) {
                     return;
                 }
                 out.push(i);
-            } else {
+            } else if k.made.same_slot(&made) {
                 views.push((k.used, i));
             }
         }
@@ -317,7 +445,8 @@ fn keep_within(max: usize, layer: u64, look: LayerLook, made: Made, rows: &[bool
         m.clock += 1;
         let used = m.clock;
         let look = shared.unwrap_or_else(|| Arc::new(look));
-        m.kept.push(Kept { layer, look, made, rows: rows.to_vec(), cmds, vertices, bytes, used });
+        let rows = same_rows.unwrap_or_else(|| Arc::from(rows));
+        m.kept.push(Kept { layer, look, made, rows, cmds, tiles: Arc::from(tiles), vertices, bytes, used });
     });
 }
 
@@ -349,8 +478,11 @@ mod tests {
     use rustgis_geom::{Coord, Extent};
     use rustgis_map::{Camera, Map, Renderer, Rgba, Symbol};
 
+    /// A square `s` degrees on a side, its south-west corner at `x` east and 0.2° north: clear of
+    /// the borders of the meshes' tiles at the views here, so a layer is one mesh.
     fn square(x: f64, s: f64) -> Geometry {
-        Geometry::Polygon(vec![vec![vec![Coord::new(x, 0.0), Coord::new(x + s, 0.0), Coord::new(x + s, s), Coord::new(x, s)]]])
+        let y = 0.2;
+        Geometry::Polygon(vec![vec![vec![Coord::new(x, y), Coord::new(x + s, y), Coord::new(x + s, y + s), Coord::new(x, y + s)]]])
     }
 
     /// A map of two polygon layers drawn on the GPU, `a` under `b`, and a view of them.
@@ -364,8 +496,8 @@ mod tests {
             d.push(Some(square(x, 1.0)), vec![]);
             m.add_dataset(d)
         };
-        let (a, b) = (layer("a", 0.0), layer("b", 2.0));
-        let camera = Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(1.5, 0.5)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+        let (a, b) = (layer("a", 0.2), layer("b", 2.2));
+        let camera = Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(1.7, 0.7)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
         (m, a, b, View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false })
     }
 
@@ -403,6 +535,196 @@ mod tests {
         if let Some(l) = m.layers.iter_mut().find(|l| l.id == id) {
             l.renderer = Renderer::Single(Symbol { fill, ..l.symbol(0) });
         }
+    }
+
+    /// A pan keeps the scale: the panned scene takes the meshes of its layer's tiles still in
+    /// view and meshes only those it brings in, and is the scene drawn afresh there, vertex for
+    /// vertex.
+    #[test]
+    fn a_panned_scene_takes_the_tiles_still_in_it() {
+        super::clear();
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        let mut d = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        for n in 0u32..40 {
+            let k = f64::from(n);
+            let line = vec![Coord::new(-12.0 + k * 0.6, -9.0), Coord::new(12.0 - k * 0.3, 9.0), Coord::new(-11.0, 5.0 - k * 0.2)];
+            d.push(Some(Geometry::Line(vec![line])), vec![]);
+        }
+        m.add_dataset(d);
+        let at = |x: f64| View {
+            width: 1600.0,
+            height: 1200.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(x, 0.0)), res: 500.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let first = scene(&mut m, &at(0.0));
+        let panned = scene(&mut m, &at(4.0));
+        let tiled = |s: &GpuScene| s.cmds.iter().filter(|c| matches!(c, DrawCmd::Mesh { square: Some(_), .. })).count();
+        assert!(tiled(&first) > 8, "many tiles: {}", tiled(&first));
+        let before: Vec<_> = meshes(&first).into_iter().map(|m| m.0).collect();
+        let taken = meshes(&panned).iter().filter(|m| before.contains(&m.0)).count();
+        assert!(taken > 0 && taken < tiled(&panned), "{taken} of {} tiles taken", tiled(&panned));
+        super::clear();
+        let afresh = scene(&mut m, &at(4.0));
+        let values = |s: &GpuScene| meshes(s).into_iter().map(|m| (m.1, m.2)).collect::<Vec<_>>();
+        assert!(values(&panned) == values(&afresh), "the panned scene is the one drawn afresh");
+        let squares = |s: &GpuScene| {
+            s.cmds
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCmd::Mesh { origin, square, .. } => Some((origin.map(f64::to_bits), square.map(|q| q.map(f32::to_bits)))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(squares(&panned), squares(&afresh));
+    }
+
+    /// The meshes kept take a share of the computer's memory, from what a phone or an unknown
+    /// computer keeps to what one scene's budget holds (`memory::scaled` is tested with the
+    /// memory's own).
+    #[test]
+    fn the_meshes_kept_scale_with_the_memory() {
+        const MB: usize = 1 << 20;
+        const GB: u64 = 1 << 30;
+        for (memory, phone, want) in [
+            (None, false, 128 * MB),
+            (Some(GB), false, 128 * MB),
+            (Some(4 * GB), false, 256 * MB),
+            (Some(8 * GB), false, 512 * MB),
+            (Some(64 * GB), false, 640 * MB),
+            (Some(8 * GB), true, 128 * MB),
+        ] {
+            assert_eq!(super::max_bytes_for(memory, phone), want, "{memory:?} bytes, phone {phone}");
+        }
+        // From about 4 GB up this holds a scene's least budget of vertices (6 million at 40
+        // bytes, `mesh::scene_vertices`); both are a sixteenth of the memory past it.
+        assert!(super::max_bytes_for(Some(4 * GB), false) >= 6_000_000 * 40);
+        assert!(super::max_bytes_for(Some(2 * GB), false) < 6_000_000 * 40);
+    }
+
+    /// A tilted view's pan keeps its bands' scales: each band takes the meshes of its tiles still
+    /// on its ground, meshing only those the pan brings in, and the scene is the one drawn afresh
+    /// there, vertex for vertex.
+    #[test]
+    fn a_panned_tilted_view_takes_its_bands_tiles_still_in_it() {
+        super::clear();
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        let mut d = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        for n in 0u32..60 {
+            let k = f64::from(n);
+            let line = vec![Coord::new(-14.0 + k * 0.5, -9.0), Coord::new(12.0 - k * 0.3, 11.0), Coord::new(-11.0, 5.0 - k * 0.2)];
+            d.push(Some(Geometry::Line(vec![line])), vec![]);
+        }
+        m.add_dataset(d);
+        let at = |x: f64| View {
+            width: 1600.0,
+            height: 1000.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(x, -2.0)), res: 400.0, bearing: 0.0, pitch: 60.0 },
+            sky: false,
+        };
+        assert!(at(0.0).camera.tilt_bands(1600.0, 1000.0).len() >= 2, "bands");
+        let first = scene(&mut m, &at(0.0));
+        let panned = scene(&mut m, &at(1.5));
+        let tiled = |s: &GpuScene| s.cmds.iter().filter(|c| matches!(c, DrawCmd::Mesh { square: Some(_), .. })).count();
+        assert!(tiled(&first) > 8, "many tiles: {}", tiled(&first));
+        let before: Vec<_> = meshes(&first).into_iter().map(|m| m.0).collect();
+        let taken = meshes(&panned).iter().filter(|m| before.contains(&m.0)).count();
+        assert!(taken > 0 && taken < tiled(&panned), "{taken} of {} tiles taken", tiled(&panned));
+        super::clear();
+        let afresh = scene(&mut m, &at(1.5));
+        let values = |s: &GpuScene| meshes(s).into_iter().map(|m| (m.1, m.2)).collect::<Vec<_>>();
+        assert!(values(&panned) == values(&afresh), "the panned scene is the one drawn afresh");
+        // The same view again takes every band's mesh of the layer whole.
+        let bands = at(1.5).camera.tilt_bands(1600.0, 1000.0).len();
+        let _ = super::taken();
+        let again = scene(&mut m, &at(1.5));
+        assert_eq!(super::taken().len(), bands, "one whole mesh a band");
+        let shared = meshes(&afresh).into_iter().map(|m| m.0).collect::<Vec<_>>();
+        assert_eq!(meshes(&again).into_iter().map(|m| m.0).collect::<Vec<_>>(), shared);
+    }
+
+    /// A tilted view's bands keep the layer's meshes one a band, sharing one copy of the rows
+    /// they drew; each band keeps its last two views ([`VIEWS`]), not its first.
+    #[test]
+    fn a_tilted_views_bands_share_their_rows_and_keep_two_views_each() {
+        super::clear();
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        let mut d = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        for n in 0u32..20 {
+            let k = f64::from(n);
+            d.push(Some(Geometry::Line(vec![vec![Coord::new(-14.0 + k, -9.0), Coord::new(12.0 - k, 11.0)]])), vec![]);
+        }
+        m.add_dataset(d);
+        let at = |x: f64| View {
+            width: 1600.0,
+            height: 1000.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(x, -2.0)), res: 400.0, bearing: 0.0, pitch: 60.0 },
+            sky: false,
+        };
+        let bands = at(0.0).camera.tilt_bands(1600.0, 1000.0).len();
+        assert!(bands >= 2, "bands");
+        // (band slot, the ground's first corner, rows) of each kept mesh.
+        let kept = || {
+            super::with_meshes(|m| {
+                m.kept
+                    .iter()
+                    .filter_map(|k| k.made.band.map(|b| (b.slot, b.ground[0].x.to_bits(), Arc::clone(&k.rows))))
+                    .collect::<Vec<_>>()
+            })
+        };
+        scene(&mut m, &at(0.0));
+        let first = kept();
+        assert_eq!(first.len(), bands, "one mesh a band");
+        assert!(first.iter().all(|(_, _, r)| Arc::ptr_eq(r, &first[0].2)), "one copy of the rows");
+        scene(&mut m, &at(1.0));
+        scene(&mut m, &at(2.0));
+        let views = |x: f64| at(x).camera.tilt_bands(1600.0, 1000.0).iter().map(|b| b.ground[0].x.to_bits()).collect::<Vec<_>>();
+        let (oldest, last) = (views(0.0), [views(1.0), views(2.0)].concat());
+        let now = kept();
+        for slot in 0..bands {
+            assert_eq!(now.iter().filter(|(s, _, _)| *s == slot).count(), 2, "band {slot} keeps two views");
+        }
+        assert!(now.iter().all(|(_, g, _)| !oldest.contains(g) && last.contains(g)), "the last two views");
+    }
+
+    /// A long band, drawn at a lower pixel density, brings its strokes to the view's as they are
+    /// drawn (`CmdClip::px`), not by writing its meshes: the same view again shares the meshes
+    /// the last scene kept, not copies of them.
+    #[test]
+    fn a_long_bands_kept_meshes_are_shared_not_copied() {
+        super::clear();
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        let mut d = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        for n in 0u32..20 {
+            let k = f64::from(n);
+            d.push(Some(Geometry::Line(vec![vec![Coord::new(-14.0 + k, -9.0), Coord::new(12.0 - k, 11.0)]])), vec![]);
+        }
+        m.add_dataset(d);
+        let view = View {
+            width: 1600.0,
+            height: 1000.0,
+            pixels_per_point: 4.0,
+            camera: Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.0, -2.0)), res: 400.0, bearing: 0.0, pitch: 60.0 },
+            sky: false,
+        };
+        let first = scene(&mut m, &view);
+        assert!(first.clips.iter().any(|c| c.px > 1.0), "a band at a lower density: {:?}", first.clips);
+        let again = scene(&mut m, &view);
+        let shared = |s: &GpuScene| meshes(s).into_iter().map(|m| m.0).collect::<Vec<_>>();
+        assert!(!shared(&first).is_empty());
+        assert_eq!(shared(&again), shared(&first), "the kept meshes, not copies");
     }
 
     /// A scene stopped by a memory warning may still be drawing: what it makes after the release
@@ -504,11 +826,13 @@ mod tests {
             map_per_px: view.camera.res,
             ppp: 1.0,
             wireframe: false,
+            band: None,
         };
         let mesh = |n: usize| DrawCmd::Mesh {
             origin: [0.0; 2],
             vertices: Arc::new(vec![bytemuck::Zeroable::zeroed(); n]),
             indices: Arc::new(Vec::new()),
+            square: None,
         };
         let one = bytes_of(&[mesh(4096)]) + ENTRY_BYTES + 1;
         // Room for two of the three.
@@ -521,9 +845,9 @@ mod tests {
                 .into_iter()
                 .zip(sizes)
                 .filter(|(id, n)| {
-                    let taken = take(&mut Vec::new(), &look(m, *id), &made, &[true]).is_some();
+                    let taken = take(&mut Vec::new(), &look(m, *id), &made, &[true], usize::MAX).is_some();
                     if !taken {
-                        keep_within(max, live(m, *id), look(m, *id), made.clone(), &[true], &[mesh(*n)], *n, 0);
+                        keep_within(max, live(m, *id), look(m, *id), made.clone(), &[true], &[mesh(*n)], Vec::new(), *n, 0);
                     }
                     taken
                 })
@@ -552,7 +876,7 @@ mod tests {
         // Nothing in view: nothing kept, nothing put out.
         let _scene = Scene::begin();
         let bytes = kept_bytes();
-        keep_within(max, live(&m, a), look(&m, a), made.clone(), &[true], &[], 0, 0);
+        keep_within(max, live(&m, a), look(&m, a), made.clone(), &[true], &[], Vec::new(), 0, 0);
         assert_eq!(kept_bytes(), bytes);
     }
 
@@ -574,20 +898,23 @@ mod tests {
             map_per_px: view.camera.res,
             ppp: 1.0,
             wireframe: false,
+            band: None,
         };
         let mesh = |n: usize| DrawCmd::Mesh {
             origin: [0.0; 2],
             vertices: Arc::new(vec![bytemuck::Zeroable::zeroed(); n]),
             indices: Arc::new(Vec::new()),
+            square: None,
         };
         let size = |n: usize| bytes_of(&[mesh(n)]) + ENTRY_BYTES + 1;
         let max = size(6000) + size(3000) + size(500);
         let layer = |m: &Map, id: u32| m.layers.iter().find(|l| l.id == id).expect("layer").clone();
         let (la, lb) = (layer(&m, a), layer(&m, b));
         let look = |l: &rustgis_map::Layer| LayerLook::of(l).expect("look");
-        let keep_at =
-            |l: &rustgis_map::Layer, dx: f64, n: usize| keep_within(max, l.instance_id(), look(l), at(dx), &[true], &[mesh(n)], n, 0);
-        let has = |l: &rustgis_map::Layer, dx: f64| take(&mut Vec::new(), &look(l), &at(dx), &[true]);
+        let keep_at = |l: &rustgis_map::Layer, dx: f64, n: usize| {
+            keep_within(max, l.instance_id(), look(l), at(dx), &[true], &[mesh(n)], Vec::new(), n, 0)
+        };
+        let has = |l: &rustgis_map::Layer, dx: f64| take(&mut Vec::new(), &look(l), &at(dx), &[true], usize::MAX);
         {
             let _old = Scene::begin();
             keep_at(&la, 0.0, 500);
@@ -612,6 +939,18 @@ mod tests {
         keep_at(&other, 0.0, 400);
         keep_at(&other, 1.0, 400);
         assert_eq!((has(&la, 0.0), has(&other, 0.0)), (Some(500), Some(400)));
+        drop(_scene);
+        // One past the room a scene has for the layer isn't taken, nor counted as used by it: the
+        // mesh made in its place within the room is kept instead.
+        clear();
+        {
+            let _old = Scene::begin();
+            keep_at(&la, 0.0, 500);
+        }
+        let _scene = Scene::begin();
+        assert_eq!(take(&mut Vec::new(), &look(&la), &at(0.0), &[true], 499), None);
+        keep_at(&la, 0.0, 300);
+        assert_eq!(take(&mut Vec::new(), &look(&la), &at(0.0), &[true], 499), Some(300));
     }
 
     /// A map closed lets go of its layers' meshes with the next frame drawn, of any map and on

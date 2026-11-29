@@ -280,6 +280,8 @@ impl GpkgSource {
         // Columns: the primary key, the geometry and the attribute fields.
         let mut pk = None;
         let mut fields = Vec::new();
+        // The columns with no field type (BLOB), which reading leaves out.
+        let mut left_out = Vec::new();
         {
             let mut st = conn.prepare(&format!("PRAGMA table_info({})", quote(&table))).map_err(err)?;
             let cols = st
@@ -294,8 +296,9 @@ impl GpkgSource {
                     pk = Some(name);
                     continue;
                 }
-                if let Some(ty) = field_type(&decl) {
-                    fields.push(Field::new(name, ty));
+                match field_type(&decl) {
+                    Some(ty) => fields.push(Field::new(name, ty)),
+                    None => left_out.push((name, "binary".to_string())),
                 }
             }
         }
@@ -354,7 +357,7 @@ impl GpkgSource {
             "POLYGON" | "MULTIPOLYGON" | "SURFACE" | "MULTISURFACE" => GeometryType::Polygon,
             _ => GeometryType::None,
         };
-        let info = SourceInfo {
+        let mut info = SourceInfo {
             name: table.clone(),
             format: "GeoPackage",
             geometry_type,
@@ -368,6 +371,10 @@ impl GpkgSource {
             notes,
             zm_dropped: false,
         };
+        info.note_columns(
+            &left_out,
+            ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
+        );
         let file = Some((path.to_path_buf(), id));
         let mut src = GpkgSource {
             info,
@@ -464,13 +471,14 @@ impl GpkgSource {
         req: &Request,
         unread_dates: &mut Vec<usize>,
         rounded_dates: &mut Vec<usize>,
+        not_utf8: &mut Vec<usize>,
     ) -> rusqlite::Result<Row> {
         // Integer keys, negative ones too, map to distinct ids.
         let Some(id) = r.get::<_, Option<i64>>(0)?.map(|i| i as u64) else { return Ok(Row::Bad) };
         let mut attrs = || {
             let mut out = Vec::with_capacity(self.info.fields.len());
             for (k, f) in self.info.fields.iter().enumerate() {
-                out.push(match r.get_ref(k + 2).map(|v| value(v, f.ty, unread_dates, Some(&mut *rounded_dates), k)) {
+                out.push(match r.get_ref(k + 2).map(|v| value(v, f.ty, unread_dates, Some(&mut *rounded_dates), &mut *not_utf8, k)) {
                     Ok(v) => v,
                     // The select list holds a column for every field, so there is no column to miss.
                     Err(_) => Value::Null,
@@ -511,12 +519,32 @@ enum Row {
 }
 
 impl FeatureSource for GpkgSource {
+    /// Text that isn't valid UTF-8 is said as GeoPackage text ([`super::not_utf8_note`]).
+    fn text_encoding(&self) -> &'static str {
+        super::GEOPACKAGE_TEXT
+    }
     fn info(&self) -> &SourceInfo {
         &self.info
     }
 
     fn reads_own_box(&self) -> bool {
         true
+    }
+
+    /// Asked only of a count GDAL keeps (`count_kept`), which may be past the rows or short of
+    /// them: whether the table has a row past the first `n`. SQLite steps over `n` rows to answer,
+    /// without counting the rest. A file that can't answer is taken to hold more, so what depends
+    /// on it says it may not have every feature rather than going by a count that may be wrong.
+    fn holds_more_than(&self, n: u64) -> Option<bool> {
+        if !self.count_kept {
+            return None;
+        }
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {} LIMIT 1 OFFSET ?1)", quote(&self.table));
+        let asked = |offset: i64| {
+            let guard = self.conn.lock().ok()?;
+            guard.as_ref()?.query_row(&sql, [offset], |r| r.get(0)).ok()
+        };
+        Some(i64::try_from(n).ok().and_then(asked).unwrap_or(true))
     }
 
     /// Its own system, in which it gives its features as the file holds them.
@@ -589,7 +617,9 @@ impl FeatureSource for GpkgSource {
                     let mut st = conn.prepare(&sql).map_err(err)?;
                     let mut rows = st.query(params_from_iter(chunk.iter())).map_err(err)?;
                     while let Some(r) = rows.next().map_err(err)? {
-                        let row = self.feature(r, native.as_ref(), req, &mut out.unread_dates, &mut out.rounded_dates).map_err(err)?;
+                        let row = self
+                            .feature(r, native.as_ref(), req, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8)
+                            .map_err(err)?;
                         push(row, &mut out);
                     }
                     if out.features.len() >= limit {
@@ -630,7 +660,10 @@ impl FeatureSource for GpkgSource {
                     if known && !sample.wants() {
                         continue;
                     }
-                    match self.feature(r, native.as_ref(), req, &mut out.unread_dates, &mut out.rounded_dates).map_err(err)? {
+                    match self
+                        .feature(r, native.as_ref(), req, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8)
+                        .map_err(err)?
+                    {
                         Row::Feature(f) if known || sample.wants() => sample.keep(f),
                         Row::Feature(_) | Row::Skip => {}
                         Row::Bad => out.skipped += 1,
@@ -681,7 +714,7 @@ impl FeatureSource for GpkgSource {
         crate::progress::begin(self.progress_total());
         while let Some(r) = rows.next().map_err(err)? {
             crate::progress::step(1)?;
-            match self.feature(r, native.as_ref(), &req, &mut out.unread_dates, &mut out.rounded_dates).map_err(err)? {
+            match self.feature(r, native.as_ref(), &req, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8).map_err(err)? {
                 Row::Feature(f) => {
                     out.matched += 1;
                     chunks.push(f)?;
@@ -1498,6 +1531,9 @@ fn sql_value(v: &Value, ty: FieldType) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
     match (v, ty) {
         (Value::Null, _) => Sql::Null,
+        // A yes/no field holds a yes/no value, read as a yes/no field reads one; other values are
+        // null, as `io::unheld_yes_no` counts them.
+        (v, FieldType::Boolean) => v.as_yes_no().map_or(Sql::Null, |b| Sql::Integer(i64::from(b))),
         (Value::Int(x), _) => Sql::Integer(*x),
         (Value::Float(x), _) if x.is_finite() => Sql::Real(*x),
         (Value::Float(_), _) => Sql::Null,
@@ -1563,9 +1599,17 @@ fn to_millisecond(t: crate::date::DateTime) -> crate::date::DateTime {
 }
 
 /// An attribute value of a field's type, for the field `k`. One a date field can't hold is null,
-/// and counted in `unread` ([`Batch::unread_dates`]); with `rounded`, a date-time with digits past
-/// the microsecond is rounded and counted there ([`Batch::rounded_dates`]), else it isn't a date.
-fn value(v: ValueRef<'_>, ty: FieldType, unread: &mut Vec<usize>, rounded: Option<&mut Vec<usize>>, k: usize) -> Value {
+/// and counted in `unread` ([`Batch::unread_dates`]): text that isn't a number in a number field,
+/// a blob. With `rounded`, a date-time with digits past the microsecond, or a whole number past 2^53
+/// in a Double field, is rounded and counted there ([`Batch::rounded_dates`]), else the date-time isn't a date.
+fn value(
+    v: ValueRef<'_>,
+    ty: FieldType,
+    unread: &mut Vec<usize>,
+    rounded: Option<&mut Vec<usize>>,
+    not_utf8: &mut Vec<usize>,
+    k: usize,
+) -> Value {
     match (v, ty) {
         (ValueRef::Null, _) => Value::Null,
         (v, FieldType::Date | FieldType::DateTime) => {
@@ -1573,13 +1617,20 @@ fn value(v: ValueRef<'_>, ty: FieldType, unread: &mut Vec<usize>, rounded: Optio
             super::gpkg_blob::temporal(text.as_deref(), ty, unread, rounded, k)
         }
         (ValueRef::Integer(i), FieldType::Boolean) => Value::Bool(i != 0),
-        (ValueRef::Integer(i), FieldType::Double) => Value::Float(i as f64),
+        (ValueRef::Integer(i), FieldType::Double) => super::int_as_double(i, rounded, k),
         (ValueRef::Integer(i), _) => Value::Int(i),
         (ValueRef::Real(f), FieldType::Integer) if f.fract() == 0.0 && f.abs() < 9e15 => Value::Int(f as i64),
         (ValueRef::Real(f), _) => Value::Float(f),
-        (ValueRef::Text(t), FieldType::Text) => Value::Text(String::from_utf8_lossy(t).into_owned()),
-        (ValueRef::Text(t), ty) => Value::parse_source(&String::from_utf8_lossy(t), ty),
-        (ValueRef::Blob(_), _) => Value::Null,
+        (ValueRef::Text(t), FieldType::Text) => super::utf8_text(t, not_utf8, k),
+        (ValueRef::Text(t), FieldType::Boolean) => super::yes_no_text(&String::from_utf8_lossy(t), unread, k),
+        (ValueRef::Text(t), ty) => super::number_text(&String::from_utf8_lossy(t), ty, unread, rounded, k),
+        // A blob in a text column is its text, as SQLite stores text either way.
+        (ValueRef::Blob(b), FieldType::Text) => super::utf8_text(b, not_utf8, k),
+        // A blob isn't a value another attribute column holds.
+        (ValueRef::Blob(_), _) => {
+            super::unread_date(unread, k);
+            Value::Null
+        }
     }
 }
 

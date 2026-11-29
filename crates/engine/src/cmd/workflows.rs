@@ -473,6 +473,7 @@ fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rus
 /// cell with a value.
 #[derive(Default)]
 struct Remaps {
+    terrain: Vec<(String, rasterops::TerrainEdges)>,
     empty: Vec<(String, f64, f64)>,
     emptied: Option<String>,
 }
@@ -483,6 +484,13 @@ impl Remaps {
     fn then(self) -> Then {
         let mut notes: Vec<String> = rasterops::empty_ranges_note(&self.empty).into_iter().collect();
         notes.extend(self.emptied.map(|name| format!("{name}: the remap left no cells with values")));
+        for (stage, (name, edges)) in self.terrain.into_iter().enumerate() {
+            if edges.clamped > 0 || edges.filled > 0 {
+                let limit = if edges.at_most { "at most " } else { "" };
+                let margin = if edges.at_most { "; counts include repeated intermediate tile margins" } else { "" };
+                notes.push(format!("{name}, terrain step {}: {limit}{} output cells used clamped boundary neighbours; {limit}{} output cells used the centre height for invalid neighbours{margin}", stage + 1, edges.clamped, edges.filled));
+            }
+        }
         notices(notes)
     }
 }
@@ -588,7 +596,10 @@ impl RasterRun {
                 rustgis_analysis::run_under(name, control, || reading_files(name, work))
             })
         }))
-        .unwrap_or_else(|_| Err(format!("{name} failed unexpectedly")))
+        .unwrap_or_else(|payload| {
+            let incident = rustgis_data::incident::caught(payload.as_ref());
+            Err(rustgis_data::incident::message(name, false, &incident.id))
+        })
         .map(|m| Made {
             ran: Some((name, map)),
             continuation: Some(continuation),
@@ -1356,24 +1367,31 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
 
 /// A model as a `*.model.json` file: written to `path`, or its text returned.
 fn export_model(s: &mut Session, p: &Value) -> CmdResult {
-    let written = s.notice_mark();
-    let (name, g, _) = model_graph(s, p)?;
-    let (text, report) =
-        crate::durable::output_owned(g, |g| serde_json::to_string_pretty(&crate::model::to_file(&name, g)).map_err(|e| e.to_string()))?;
-    crate::durable::notify(s, &report);
-    let file: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    match ps(p, "path") {
-        Some(path) => {
-            rustgis_data::io::write_atomic(std::path::Path::new(path), text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
-            note_passed_graph(s, p);
-            s.retain_written_notices(written);
-            Ok(json!({"model": name, "path": path}))
-        }
-        None => {
-            note_passed_graph(s, p);
-            Ok(json!({"model": name, "fileName": format!("{file}.model.json"), "text": text}))
-        }
+    if ps(p, "path").is_some() {
+        return super::exports::file_command(s, "model.export", p, |s, out| {
+            let (name, text) = model_file(s, p, out)?;
+            // What the graph passed left out is said once the file is out, and not at all of one
+            // that couldn't be written.
+            let (_, left_out) = s.holding_notices(|s| note_passed_graph(s, p));
+            let left_out = left_out.into_iter().map(|n| rustgis_data::loss::Note { loss: n.loss(), text: n.text, tally: None });
+            let answer = json!({"model": name, "path": out.path});
+            Ok(super::exports::Made { notes: left_out.collect(), ..super::exports::Made::new(text, answer) })
+        });
     }
+    let (name, text) = model_file(s, p, super::exports::Output::UNLIMITED)?;
+    let text = String::from_utf8(text).map_err(|e| e.to_string())?;
+    let file: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    note_passed_graph(s, p);
+    Ok(json!({"model": name, "fileName": format!("{file}.model.json"), "text": text}))
+}
+
+/// The model `p` names, and its `*.model.json` file for `out`, with what writing it leaves out
+/// said.
+fn model_file(s: &mut Session, p: &Value, out: super::exports::Output<'_>) -> Result<(String, Vec<u8>), String> {
+    let (name, g, _) = model_graph(s, p)?;
+    let (text, report) = crate::durable::output_owned(g, |g| out.json_pretty(&crate::model::to_file(&name, g)))?;
+    crate::durable::notify(s, &report);
+    Ok((name, text))
 }
 
 /// Runs a model saved as steps (no graph) in order, putting each step's output layer name in place
@@ -1606,30 +1624,37 @@ fn apply_function(
     target: Option<&Raster>,
     remaps: &mut Remaps,
     ground: Option<&rustgis_geom::Extent>,
+    core: Option<([usize; 4], bool)>,
 ) -> Result<Vec<f32>, String> {
     let band = band_of(p, r)?;
     let zf = f(p, "zFactor").unwrap_or(1.0).clamp(0.0001, 100_000.0);
-    match ps(p, "function").ok_or("function is required")? {
-        "slope" => match p.get("units") {
-            None => rasterops::slope_on(r, band, zf, ground),
-            Some(Value::String(units)) if units == "degrees" => rasterops::slope_on(r, band, zf, ground),
-            // A part read with a margin: its cells past Float32's range are counted where they're
-            // kept ([`super::in_blocks::Shape::overflow`]).
-            Some(Value::String(units)) if units == "percent" && ground.is_some() => {
-                rasterops::slope_percent_cells_on(r, band, zf, ground).map(|(p, _)| p)
-            }
-            Some(Value::String(units)) if units == "percent" => rasterops::slope_percent_on(r, band, zf, ground),
-            _ => Err("slope units must be degrees or percent".into()),
-        },
-        "aspect" => rasterops::aspect_on(r, band, ground),
-        "hillshade" => rasterops::hillshade_on(
-            r,
-            band,
-            f(p, "azimuth").unwrap_or(315.0),
-            f(p, "altitude").unwrap_or(45.0).clamp(0.0, 90.0),
-            zf,
-            ground,
-        ),
+    let function = ps(p, "function").ok_or("function is required")?;
+    let terrain = match function {
+        "slope" => Some(match p.get("units") {
+            None => rasterops::TerrainFunction::Slope,
+            Some(Value::String(units)) if units == "degrees" => rasterops::TerrainFunction::Slope,
+            Some(Value::String(units)) if units == "percent" => rasterops::TerrainFunction::SlopePercent,
+            _ => return Err("slope units must be degrees or percent".into()),
+        }),
+        "aspect" => Some(rasterops::TerrainFunction::Aspect),
+        "hillshade" => Some(rasterops::TerrainFunction::Hillshade {
+            azimuth: f(p, "azimuth").unwrap_or(315.0),
+            altitude: f(p, "altitude").unwrap_or(45.0).clamp(0.0, 90.0),
+        }),
+        _ => None,
+    };
+    if let Some(terrain) = terrain {
+        let (core, at_most) = core.unwrap_or(([0, 0, r.width as usize, r.height as usize], false));
+        let zf = if function == "aspect" { 1.0 } else { zf };
+        let (pixels, mut edges, overflow) = rasterops::terrain_reported(r, band, zf, ground, Some(core), terrain)?;
+        if overflow > 0 && ground.is_none() {
+            return Err(format!("{overflow} {}", rasterops::PERCENT_OVERFLOW));
+        }
+        edges.at_most = at_most;
+        remaps.terrain.push((format!("{} ({function})", r.name), edges));
+        return Ok(pixels);
+    }
+    match function {
         "ndvi" => {
             let (nir, red) = (p.get("nir").and_then(Value::as_u64).unwrap_or(4), p.get("red").and_then(Value::as_u64).unwrap_or(3));
             rasterops::band_math(r, &format!("(b{nir} - b{red}) / (b{nir} + b{red})"))
@@ -1710,10 +1735,10 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         let shape = function_shape(&p);
         return Ok(Box::new(move || {
             let met = std::cell::RefCell::new(BlockRemaps::default());
-            let made = blocks.with_halo(halo).run(
-                |block, ground| {
+            let made = blocks.with_halo(halo).run_window(
+                |block, ground, core| {
                     let mut remaps = Remaps::default();
-                    let pixels = apply_function(block, &p, None, &mut remaps, Some(ground))?;
+                    let pixels = apply_function(block, &p, None, &mut remaps, Some(ground), Some((core, false)))?;
                     met.borrow_mut().add(remaps);
                     Ok(pixels)
                 },
@@ -1727,10 +1752,11 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         let src = src.read()?;
         let target = read_target(target.as_ref())?;
         let mut remaps = Remaps::default();
-        let pixels = apply_function(&src, &p, target.as_deref(), &mut remaps, None)?;
+        let pixels = apply_function(&src, &p, target.as_deref(), &mut remaps, None, None)?;
         // Only a resample takes another raster's grid.
         let raster = derive_function(target.as_deref().unwrap_or(&src), &name, &p, pixels)?;
-        if is_hillshade(&p) { made_hillshade(raster, &defaults) } else { made_then(raster, None, Some(remaps.then())) }
+        let made = made_then(raster, None, Some(remaps.then()))?;
+        Ok(if is_hillshade(&p) { hillshade_look(made, &defaults) } else { made })
     }))
 }
 
@@ -1812,6 +1838,7 @@ pub(crate) fn also(mut m: Made, then: Then) -> Made {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct BlockRemaps {
+    terrain: Vec<(String, rasterops::TerrainEdges)>,
     /// The ranges that match nothing, as every block so far found them; `None` before the first.
     empty: Option<Vec<(String, f64, f64)>>,
     /// Whether every block so far was left with no value, and the raster it was said of.
@@ -1822,6 +1849,15 @@ struct BlockRemaps {
 impl BlockRemaps {
     /// Adds what one block's remaps met.
     fn add(&mut self, r: Remaps) {
+        for (i, (name, edges)) in r.terrain.into_iter().enumerate() {
+            if let Some((_, total)) = self.terrain.get_mut(i) {
+                total.clamped = total.clamped.saturating_add(edges.clamped);
+                total.filled = total.filled.saturating_add(edges.filled);
+                total.at_most |= edges.at_most;
+            } else {
+                self.terrain.push((name, edges));
+            }
+        }
         self.empty = Some(match self.empty.take() {
             None => r.empty,
             Some(mut e) => {
@@ -1840,7 +1876,7 @@ impl BlockRemaps {
 
     /// What every block's remaps met together.
     fn met(self) -> Remaps {
-        Remaps { empty: self.empty.unwrap_or_default(), emptied: self.emptied.flatten() }
+        Remaps { terrain: self.terrain, empty: self.empty.unwrap_or_default(), emptied: self.emptied.flatten() }
     }
 }
 
@@ -1881,13 +1917,26 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
             let shape = function_shape(&last);
             return Ok(Box::new(move || {
                 let met = std::cell::RefCell::new(BlockRemaps::default());
-                let made = blocks.with_halo(halo).run(
-                    |block, ground| {
+                let made = blocks.with_halo(halo).run_window(
+                    |block, ground, core| {
                         let mut remaps = Remaps::default();
                         let mut cur: Option<Raster> = None;
                         for (i, st) in steps.iter().enumerate() {
                             let input = cur.as_ref().unwrap_or(block);
-                            let pixels = apply_function(input, st, None, &mut remaps, Some(ground))
+                            // Earlier outputs in the remaining halo feed later terrain steps.
+                            let halo: usize = steps
+                                .iter()
+                                .skip(i + 1)
+                                .filter_map(|st| ps(st, "function").and_then(super::in_blocks::function_halo))
+                                .map(|v| v as usize)
+                                .sum();
+                            let kept = [
+                                core[0].saturating_sub(halo),
+                                core[1].saturating_sub(halo),
+                                core[2].saturating_add(halo).min(input.width as usize),
+                                core[3].saturating_add(halo).min(input.height as usize),
+                            ];
+                            let pixels = apply_function(input, st, None, &mut remaps, Some(ground), Some((kept, halo > 0)))
                                 .map_err(|e| format!("step {} ({}): {e}", i + 1, func(st)))?;
                             cur = Some(derive_function(input, &input.name, st, pixels)?);
                         }
@@ -1914,7 +1963,7 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
             let target = read_target(target.as_ref()).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
             let input = cur.as_ref().unwrap_or(&src);
             let pixels =
-                apply_function(input, st, target.as_deref(), &mut remaps, None).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
+                apply_function(input, st, target.as_deref(), &mut remaps, None, None).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
             // Only a resample takes another raster's grid; otherwise the grid is the current one.
             let next = derive_function(target.as_deref().unwrap_or(input), &input.name, st, pixels)?;
             cur = Some(next);
@@ -2019,7 +2068,7 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
     let dem_name = dem.held().name.clone();
     Ok(Box::new(move || {
         let dem = dem.read()?;
-        let (cx, cy) = dem.cell_size_m();
+        let (cx, cy) = dem.cell_size_ground_m();
         // The whole raster by default, however large: its diagonal reaches every cell from any
         // observer, and only the raster's cells are worked out. A radius given past the diagonal
         // covers the same cells, so it is taken as the diagonal: nothing is left out.
@@ -2457,6 +2506,20 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
                 && polygons.features.row(r).is_some_and(|f| f.geometry().is_none())
         })
         .count();
+    // Polygons `random_points` skips for an empty, zero-area or non-finite extent, counted to be
+    // said; the scan looks at Cancel as it goes.
+    let mut unusable = 0usize;
+    for (i, &r) in rows.iter().enumerate() {
+        if i & 1023 == 0 {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        let skipped = polygons
+            .features
+            .row(r)
+            .and_then(|f| f.geometry())
+            .is_some_and(|g| matches!(g, Geometry::Polygon(_)) && !network::usable_polygon_extent(g.extent()));
+        unusable += usize::from(skipped);
+    }
     let source = l.name.clone();
     let seed = f(p, "seed").map_or(42, |v| v.max(0.0) as u64);
     let pts: Vec<(usize, Coord)> = match ps(p, "field") {
@@ -2497,13 +2560,20 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(notice) = query_notice {
         s.notify_text(notice, false);
     }
-    if unplaced > 0 {
+    // One notice for the polygons left without points, whichever the reason (the two are apart:
+    // an unplaced polygon has no geometry left to measure).
+    let dropped = unplaced + unusable;
+    if dropped > 0 {
+        let why = match (unplaced > 0, unusable > 0) {
+            (true, false) => "have a place that can't be given in longitude/latitude".to_string(),
+            (false, true) => "have an empty, zero-area or non-finite extent".to_string(),
+            _ => format!(
+                "can't be used ({unplaced} with a place that can't be given in longitude/latitude, {unusable} with an empty, zero-area or non-finite extent)"
+            ),
+        };
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedFeature,
-            format!(
-                "{}: {unplaced} polygon(s) of {source} have a place that can't be given in longitude/latitude, so no points are simulated in them",
-                ds.name
-            ),
+            format!("{}: {dropped} polygon(s) of {source} {why}, so no points are simulated in them", ds.name),
         ));
     }
     let nid = super::layer::add_dataset(s, ds);
@@ -2625,7 +2695,8 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let construction_notes = s.constructions.export_notes(s.map().instance_id(), layer)?;
     let mut ds = Cow::Borrowed(feature_ds(s, p)?);
     let report = rustgis_data::export::filter_dataset(&mut ds, layer.definition_query.as_deref()).map_err(|e| e.to_string())?;
-    let (text, notes) = converted(&ds, p)?;
+    let (text, notes) = converted(&ds, p, None)?;
+    let text = String::from_utf8(text).map_err(|e| e.to_string())?;
     let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, conversion_format(p)?);
     let target = ds.name.clone();
     let query_note = super::share::query_export_note(&target, &layer.name, &report);
@@ -2653,10 +2724,14 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
     conversion_format(p)?;
     let params = p.clone();
     let (constructions, map) = (s.constructions.clone(), s.map().instance_id());
+    let download = s.download_room()?;
     Ok(Box::new(move || {
         let construction_notes = constructions.export_notes(map, &layer)?;
         let format = conversion_format(&params)?;
-        let chunks = if layer.is_streamed() && matches!(format, "geojson" | "csv") { layer.chunk_export()? } else { None };
+        // A download is made whole, in memory.
+        let chunks =
+            if download.is_none() && layer.is_streamed() && matches!(format, "geojson" | "csv") { layer.chunk_export()? } else { None };
+        let mut held = None;
         let query = layer.definition_query.as_deref();
         let (mut notes, null_numbers, query_report) = if let Some((source, ds)) = chunks {
             let result = rustgis_data::export::write_source_as_filtered(
@@ -2701,24 +2776,30 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             (notes, result.null_numbers, result.query)
         } else {
             let (mut ds, unreadable) = if layer.is_streamed() {
-                let (ds, unreadable) = layer.load_all_counted()?;
+                let (ds, unreadable) = match download {
+                    Some(room) => super::exports::read_for_download(&layer, room)?,
+                    None => layer.load_all_counted()?,
+                };
                 (Cow::Owned(ds), unreadable)
             } else {
                 (Cow::Borrowed(&layer.dataset), rustgis_map::Unreadable::default())
             };
             let report = rustgis_data::export::filter_dataset(&mut ds, query).map_err(|e| e.to_string())?;
             rustgis_data::progress::begin(ds.features.len());
-            let (text, notes) = converted(&ds, &params)?;
+            let (text, notes) = converted(&ds, &params, download)?;
             let mut notes: rustgis_data::loss::Notes = notes;
             super::share::coalesce_read_zm(&mut notes, &path, &ds, &unreadable);
-            rustgis_data::io::write_atomic(std::path::Path::new(&path), text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+            held = super::exports::place(download.is_some(), &path, text)?;
             if unreadable.rows > 0 {
                 notes.push(super::whole::unread_note(&path, unreadable.rows));
             }
             notes.extend(super::share::read_notes(&path, &ds.name, &unreadable));
             (notes, rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, format), report)
         };
-        let bytes = std::fs::metadata(&path).map_err(|e| format!("{path}: {e}"))?.len();
+        let bytes = match &held {
+            Some(bytes) => bytes.len() as u64,
+            None => std::fs::metadata(&path).map_err(|e| format!("{path}: {e}"))?.len(),
+        };
         notes.extend(construction_notes);
         notes.push(format!("Exported {path}"));
         let target = path.clone();
@@ -2737,6 +2818,7 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             diagnostics: Vec::new(),
             refused_notes,
             written_path: Some(path),
+            download: held,
             then,
             #[cfg(not(target_arch = "wasm32"))]
             owner: None,
@@ -2754,38 +2836,34 @@ fn conversion_format(p: &Value) -> Result<&str, String> {
     }
 }
 
-/// Serializes a complete dataset and collects its loss notices for delivery after success.
-fn converted(ds: &Dataset, p: &Value) -> Result<(String, rustgis_data::loss::Notes), String> {
+/// Serializes a complete dataset and collects its loss notices for delivery after success. For a
+/// `download`, the text is stopped as soon as it passes that room.
+fn converted(ds: &Dataset, p: &Value, download: Option<super::exports::Room>) -> Result<(Vec<u8>, rustgis_data::loss::Notes), String> {
     let name_field =
         ps(p, "nameField").and_then(|n| ds.field_index(n)).or_else(|| ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case("name")));
     let format = conversion_format(p)?;
     // Every format here is longitude/latitude, whatever system the layer holds its coordinates
-    // in: the text and what it loses are read from the copy there. A feature with a place that
-    // can't be given there is written without its geometry, and said.
-    let (lonlat, unplaced) = ds.in_lonlat_leaving_out()?;
-    let text = match format {
-        "geojson" => rustgis_data::io::to_geojson_text(&lonlat).map_err(|e| e.to_string())?,
-        "csv" => rustgis_data::io::to_csv(&lonlat).map_err(|e| e.to_string())?,
-        "kml" => rustgis_data::interop::to_kml(&lonlat, name_field).map_err(|e| e.to_string())?,
-        "gpx" => rustgis_data::interop::to_gpx(&lonlat, name_field).map_err(|e| e.to_string())?,
-        _ => rustgis_data::interop::to_wkt_csv(&lonlat).map_err(|e| e.to_string())?,
+    // in: each feature is converted as it is written, with no converted copy of the layer. One
+    // with a place that can't be given there is written without its geometry, and said.
+    // (A system that can't be converted at all is refused in its own words, not as the file's.)
+    ds.lonlat_conversion()?;
+    let encode = |limit: &rustgis_data::capped::Limit| rustgis_data::io::text_bytes_in_lonlat_within(ds, format, name_field, limit);
+    let made = match download {
+        Some(room) => room.encode(ps(p, "path").unwrap_or(&ds.name), encode)?,
+        None => encode(&rustgis_data::capped::Limit::none()).map_err(|e| e.to_string())?,
     };
     let target = ps(p, "path").unwrap_or(&ds.name);
     let mut notes = rustgis_data::export_notes([(ds, ds.lonlat_extent())], target, rustgis_data::raster::Crs::LonLat);
-    notes.extend(rustgis_data::unplaced_note(target, &ds.name, unplaced));
+    notes.extend(rustgis_data::unplaced_note(target, &ds.name, made.unplaced));
     // CSV holds a point a row, GPX a name for each feature and no areas; reading text back, CSV reads blanks as null and KML and GPX trim it.
-    notes.extend(rustgis_data::io::export_losses_notes(&lonlat, format, name_field, target).map_err(|e| e.to_string())?);
+    notes.extend(rustgis_data::io::export_losses_notes_in_lonlat(ds, format, name_field, target).map_err(|e| e.to_string())?);
     // KML and GPX hold features with geometry only: counted in what is written, so a feature
     // whose geometry is left out above is counted as left out too.
     if let ext @ ("kml" | "gpx") = format {
-        let without = if ext == "gpx" {
-            rustgis_data::io::gpx_left_out(&lonlat)
-        } else {
-            lonlat.features.iter().filter(|f| f.geometry.is_none()).count()
-        };
+        let without = if ext == "gpx" { made.gpx_left_out } else { made.without_geometry };
         notes.extend(rustgis_data::io::left_out_note(target, ext, without));
     }
-    Ok((text, notes))
+    Ok((made.bytes, notes))
 }
 
 /// Binds the extent layer, or all full-extent layers, without computing a view or loading pixels.

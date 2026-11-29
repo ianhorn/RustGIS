@@ -16,7 +16,21 @@ pub enum Val {
     Int(i64),
     Real(f64),
     Text(String),
+    /// Text whose bytes aren't valid UTF-8, kept as they are: a reader that says so can count it
+    /// ([`Val::text`] reads it with U+FFFD in their place).
+    BadText(Vec<u8>),
     Blob(Vec<u8>),
+}
+
+impl Val {
+    /// The text this holds, a [`Val::BadText`]'s with U+FFFD in place of the bytes that aren't UTF-8.
+    pub fn text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Val::Text(t) => Some(std::borrow::Cow::Borrowed(t)),
+            Val::BadText(b) => Some(String::from_utf8_lossy(b)),
+            _ => None,
+        }
+    }
 }
 
 /// A column of a table, as its `CREATE TABLE` declares it.
@@ -279,16 +293,18 @@ impl<B: AsRef<[u8]>> Db<B> {
         let mut out = Vec::new();
         let mut err = None;
         self.scan(1, |_, row| {
-            if let [Val::Text(kind), Val::Text(name), _, Val::Int(root), Val::Text(sql), ..] = row.as_slice()
+            // Text that isn't UTF-8 reads with U+FFFD, as it always did: such a table is still listed.
+            if let [kind, name, _, Val::Int(root), sql, ..] = row.as_slice()
+                && let (Some(kind), Some(name), Some(sql)) = (kind.text(), name.text(), sql.text())
                 && kind == "table"
             {
                 // Unparsable tables are passed over; another may be wanted.
-                if let Ok(p) = parse_table(sql) {
+                if let Ok(p) = parse_table(&sql) {
                     match u32::try_from(*root) {
                         // A virtual table (an R-tree index, say) has no pages of its own.
                         Ok(0) => {}
                         Ok(root) => out.push(Table {
-                            name: name.clone(),
+                            name: name.to_string(),
                             root,
                             columns: p.columns,
                             rowid_column: p.rowid_column,
@@ -399,7 +415,14 @@ fn record(p: &[u8]) -> Result<Vec<Val>, String> {
             t => {
                 let n = usize::try_from((t - 12) / 2).map_err(|_| bad("record"))?;
                 let s = p.get(body..body.checked_add(n).ok_or_else(|| bad("record"))?).ok_or_else(|| bad("a record past its payload"))?;
-                (if t % 2 == 0 { Val::Blob(s.to_vec()) } else { Val::Text(String::from_utf8_lossy(s).into_owned()) }, n)
+                (
+                    match (t % 2 == 0, std::str::from_utf8(s)) {
+                        (true, _) => Val::Blob(s.to_vec()),
+                        (false, Ok(text)) => Val::Text(text.to_string()),
+                        (false, Err(_)) => Val::BadText(s.to_vec()),
+                    },
+                    n,
+                )
             }
         };
         body += len;
@@ -586,36 +609,71 @@ fn column_list(sql: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Splits on commas outside parentheses and quotes.
+/// Splits on commas outside parentheses, quotes and SQL comments.
 fn split_top(s: &str) -> Vec<String> {
+    let cs: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
-    for c in s.chars() {
+    let mut i = 0;
+    while let Some(&c) = cs.get(i) {
         match quote {
             Some(q) => {
                 cur.push(c);
-                if c == q || (q == '[' && c == ']') {
+                let close = if q == '[' { ']' } else { q };
+                if c == close {
+                    if close != ']' && cs.get(i + 1) == Some(&close) {
+                        cur.push(close);
+                        i += 2;
+                        continue;
+                    }
                     quote = None;
                 }
+                i += 1;
             }
-            None => match c {
-                '"' | '\'' | '`' | '[' => {
-                    quote = Some(c);
+            None => {
+                if c == '-' && cs.get(i + 1) == Some(&'-') {
+                    while let Some(&d) = cs.get(i) {
+                        cur.push(d);
+                        i += 1;
+                        if d == '\n' {
+                            break;
+                        }
+                    }
+                } else if c == '/' && cs.get(i + 1) == Some(&'*') {
                     cur.push(c);
+                    cur.push('*');
+                    i += 2;
+                    while let Some(&d) = cs.get(i) {
+                        cur.push(d);
+                        i += 1;
+                        if d == '*' && cs.get(i) == Some(&'/') {
+                            cur.push('/');
+                            i += 1;
+                            break;
+                        }
+                    }
+                } else {
+                    match c {
+                        '"' | '\'' | '`' | '[' => {
+                            quote = Some(c);
+                            cur.push(c);
+                        }
+                        '(' => {
+                            depth += 1;
+                            cur.push(c);
+                        }
+                        ')' => {
+                            depth = depth.saturating_sub(1);
+                            cur.push(c);
+                        }
+                        ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+                        c => cur.push(c),
+                    }
+                    i += 1;
                 }
-                '(' => {
-                    depth += 1;
-                    cur.push(c);
-                }
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    cur.push(c);
-                }
-                ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
-                c => cur.push(c),
-            },
+            }
         }
     }
     if !cur.trim().is_empty() {
@@ -727,6 +785,21 @@ mod tests {
         let p = parse_table("CREATE TABLE shallow (data BLOB, z INTEGER, x INTEGER, y INTEGER, PRIMARY KEY (z ASC, x, y)) WITHOUT ROWID")
             .unwrap();
         assert_eq!(p.stored_order.as_deref(), Some(&[1, 2, 3, 0][..]));
+    }
+
+    #[test]
+    fn create_table_with_comments_containing_commas_parens_and_quotes() {
+        let sql = "CREATE TABLE t (
+            a INTEGER, -- don't, split (here)
+            /* block, comment with 'apostrophe and (paren */
+            b TEXT DEFAULT 'don''t, split',
+            c REAL /* trailing, (comment) */
+        )";
+        let (cols, _) = parse_create_table(sql).unwrap();
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        let decls: Vec<&str> = cols.iter().map(|c| c.decl.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(decls, ["INTEGER", "TEXT", "REAL"]);
     }
 
     #[test]

@@ -292,6 +292,19 @@ pub(super) fn long_commands(boundaries: bool) {
         </symbol></symbols></renderer-v2></qgis>"#;
     std::fs::write(out("pin.qml"), marker).unwrap();
     read(&s, "style.importQgis", &json!({"layer": "Cities", "path": out("pin.qml")}));
+    // A QGIS project: imported on a copy of the session, Cancel looked at between its layers and
+    // within each layer's read (#2476).
+    let place = json!({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"name": "A"}, "geometry": {"type": "Point", "coordinates": [10.01, 45.01]}}]});
+    std::fs::write(out("place.geojson"), place.to_string()).unwrap();
+    std::fs::write(out("place.csv"), "name,x,y\nB,10.02,45.02\n").unwrap();
+    let project = r#"<qgis version="4.2.3"><title>Imported</title><layer-tree-group>
+        <layer-tree-layer id="Place" checked="Qt::Checked"/><layer-tree-layer id="Table" checked="Qt::Checked"/></layer-tree-group><projectlayers>
+        <maplayer type="vector"><id>Place</id><datasource>./place.geojson</datasource><layername>Place</layername><provider>ogr</provider></maplayer>
+        <maplayer type="vector"><id>Table</id><datasource>file:./place.csv?type=csv&amp;xField=x&amp;yField=y</datasource><layername>Table</layername><provider>delimitedtext</provider></maplayer>
+        </projectlayers></qgis>"#;
+    std::fs::write(out("import.qgs"), project).unwrap();
+    read(&s, "project.importQgis", &json!({"path": out("import.qgs")}));
 
     s.run("layer.addDataText", &json!({"fileName": "calc.csv", "text": "n,day\n1,01/02/2024\n2,02/03/2024\n"})).unwrap();
     s.run("edit.enable", &json!({"on": true})).unwrap();
@@ -357,8 +370,11 @@ pub(super) fn long_commands(boundaries: bool) {
         ("convexHull", json!({"input": "Countries", "group": "None", "output": "Hulls_each"})),
         ("convexHull", json!({"input": "Countries", "group": "All", "output": "Hulls_all"})),
         ("kernelDensity", json!({"input": "Cities", "crs": "EPSG:3857", "pixelSize": if boundaries { 2000 } else { 1000000 }})),
+        ("idwInterpolation", json!({"input": "Cities", "field": "pop_max", "pixelSize": if boundaries { 0.01 } else { 1.0 }})),
         ("kriging", json!({"input": "Cities", "field": "pop_max", "pixelSize": if boundaries { 0.01 } else { 1.0 }})),
         ("tabulateArea", json!({"raster": dem, "zones": "Countries"})),
+        ("checkDem", json!({"input": dem})),
+        ("textureShading", json!({"input": dem})),
         ("tabulateIntersection", json!({"zones": "Countries", "classes": "Squares", "includeEmptyZones": true})),
         ("serviceArea", json!({"network": "Rivers", "facilities": "Cities", "breaks": "50", "snapDistance": 100000})),
         ("odCostMatrix", json!({"network": "Rivers", "origins": "Cities", "destinations": "Cities", "count": 1, "snapDistance": 100000})),
@@ -366,6 +382,12 @@ pub(super) fn long_commands(boundaries: bool) {
         ("a5Grid", json!({"system": "Hexagon", "resolution": 3, "area": "Input Layer", "input": "Countries"})),
         ("a5Aggregate", json!({"system": "H3", "input": "Cities", "resolution": 3})),
         ("a5Grid", json!({"system": "H3", "resolution": 3, "area": "Input Layer", "input": "Countries"})),
+        ("joinField", json!({"target": "Cities", "joinTable": "ranks", "targetField": "name", "joinField": "name"})),
+        ("merge", json!({"inputs": ["Countries", "Squares"], "attributes": true})),
+        ("polygonToLine", json!({"input": "Countries"})),
+        ("featureEnvelopeToPolygon", json!({"input": "Countries"})),
+        ("splitLineAtVertices", json!({"input": "Rivers"})),
+        ("unsplitLine", json!({"input": "Rivers"})),
     ];
     for (tool, params) in &tools {
         exercise(&s, tool, params, Kind::Tool, &dir.0, boundaries);
