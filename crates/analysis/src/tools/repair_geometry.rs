@@ -124,9 +124,9 @@ fn run_with_room(
     for (i, row) in rows.iter().enumerate() {
         crate::control::check()?;
         crate::control::reached(i);
-        let Some(f) = ds.features.get(*row) else { continue };
-        tally.extra += usize::from(f.attrs.len() > width);
-        let (repairs, geometry) = match repair(f.geometry.as_ref(), rule) {
+        let Some(f) = ds.features.row(*row) else { continue };
+        tally.extra += usize::from(f.values().skip(width).any(|v| !v.is_null()));
+        let (repairs, geometry) = match repair(f.geometry(), rule) {
             Outcome::Valid => (String::new(), Written::Same),
             Outcome::Repaired(r) => {
                 tally.repaired += 1;
@@ -191,13 +191,13 @@ fn run_with_room(
         let need = items
             .iter()
             .filter_map(|item| {
-                let f = ds.features.get(item.row)?;
+                let f = ds.features.row(item.row)?;
                 let geometry = match &item.geometry {
-                    Written::Same => f.geometry.as_ref(),
+                    Written::Same => f.geometry(),
                     Written::Without => None,
                     Written::Repaired(g) => Some(g),
                 };
-                Some(row_bytes(&f.attrs, width, out.fields.len(), &[&item.repairs], geometry))
+                Some(row_bytes(f.values(), width, out.fields.len(), &[&item.repairs], geometry))
             })
             .fold(0u64, u64::saturating_add);
         if !has_room(need) {
@@ -214,21 +214,21 @@ fn run_with_room(
     for item in items {
         // The copies can take a while for many large features: a cancel still stops them.
         crate::control::check()?;
-        let Some(f) = ds.features.get(item.row) else { continue };
+        let Some(f) = ds.features.row(item.row) else { continue };
         let mut attrs = Vec::new();
         attrs.try_reserve_exact(width.saturating_add(1)).map_err(no_memory)?;
-        for v in f.attrs.iter().take(width) {
+        for v in f.values().take(width) {
             attrs.push(try_clone_value(v).map_err(no_memory)?);
         }
         attrs.resize(width, Value::Null);
         attrs.push(Value::Text(item.repairs));
         let geometry = match item.geometry {
-            Written::Same => f.geometry.as_ref().map(crate::merge::clone_geometry).transpose().map_err(no_memory)?,
+            Written::Same => f.geometry().map(crate::merge::clone_geometry).transpose().map_err(no_memory)?,
             Written::Without => None,
             Written::Repaired(g) => Some(g),
         };
         // The input's id, so a row leads back to its feature.
-        list.push(Feature { id: f.id, geometry, attrs });
+        list.push(Feature::new(f.id(), geometry, attrs));
     }
     out.features = list.into();
 
@@ -304,7 +304,7 @@ fn notices(t: &Tally, field: &str, rule: Rule, units: &str) -> Vec<String> {
     }
     if t.failed > 0 {
         messages.push(format!(
-            "{TOOL}: {} couldn't be repaired, because geo's geometry operations failed on {}, and {} written unchanged, with repair_failed in {field}",
+            "{TOOL}: {} couldn't be repaired, because the geometry operations failed on {}, and {} written unchanged, with repair_failed in {field}",
             features(t.failed),
             if t.failed == 1 { "it" } else { "them" },
             is(t.failed)
@@ -364,7 +364,7 @@ fn notices(t: &Tally, field: &str, rule: Rule, units: &str) -> Vec<String> {
     }
     if t.overlaid > 0 {
         messages.push(format!(
-            "{TOOL}: {} {} rebuilt by geo's boolean overlay, which rounds coordinates to a fine grid: they may have moved by up to {} {units}, and vertices in the middle of straight edges were left out",
+            "{TOOL}: {} {} rebuilt by the boolean overlay, which rounds coordinates to a fine grid: they may have moved by up to {} {units}, and vertices in the middle of straight edges were left out",
             features(t.overlaid),
             was(t.overlaid),
             rounded_up(t.moved)
@@ -482,7 +482,7 @@ mod tests {
             notices(&t, "repairs", Rule::default(), DEGREES),
             [
                 "Repair Geometry: repaired 0 of 9 features",
-                "Repair Geometry: 1 feature couldn't be repaired, because geo's geometry operations failed on it, and is written unchanged, with repair_failed in repairs",
+                "Repair Geometry: 1 feature couldn't be repaired, because the geometry operations failed on it, and is written unchanged, with repair_failed in repairs",
             ]
         );
         let t = Tally { processed: 9, work: 2, memory: 3, failed: 2, ..Tally::default() };
@@ -491,7 +491,7 @@ mod tests {
             [
                 "Repair Geometry: 2 features were too complex to repair within the work limit and are written unchanged, with too_complex in repairs_2",
                 "Repair Geometry: 3 features couldn't be repaired, because there wasn't enough memory to repair them, and are written unchanged, with too_complex in repairs_2",
-                "Repair Geometry: 2 features couldn't be repaired, because geo's geometry operations failed on them, and are written unchanged, with repair_failed in repairs_2",
+                "Repair Geometry: 2 features couldn't be repaired, because the geometry operations failed on them, and are written unchanged, with repair_failed in repairs_2",
             ]
         );
         assert_eq!(notices(&Tally::default(), "repairs", Rule::default(), DEGREES), ["Repair Geometry: no features to repair"]);

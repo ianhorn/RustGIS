@@ -1,6 +1,6 @@
 use super::{
     Effect, Effects,
-    decide::{self, Decision},
+    decide::{self, Decision, DecisionContext},
     scope::{Owner, Scope},
 };
 use crate::{CommandSpec, Session};
@@ -77,14 +77,43 @@ pub struct Review {
     pub explanation: (&'static str, Vec<(&'static str, String)>),
     /// Script line numbers and command ids needing review, for translated reason prefixes.
     pub lines: Vec<(usize, String)>,
+    /// What is shown has secrets taken out (a key, a password, a `CREATE SECRET`'s options), which
+    /// the request still runs with: a card says so, so the text isn't taken for all of it.
+    pub sql_hidden: bool,
 }
 pub(super) const MAX_NODES: usize = 1_000;
 const MAX_DEPTH: usize = 4;
 const MAX_REVIEW: usize = 4_096;
 const MAX_PLAN_BYTES: usize = 64 * 1024;
 
+pub(super) enum PlanError {
+    TooLarge,
+    Refused(String),
+}
+
+impl From<String> for PlanError {
+    fn from(why: String) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl From<&str> for PlanError {
+    fn from(why: &str) -> Self {
+        Self::Refused(why.into())
+    }
+}
+
+impl From<PlanError> for String {
+    fn from(error: PlanError) -> Self {
+        match error {
+            PlanError::TooLarge => "this operation is too large to freeze for review; run it yourself or request fewer steps".into(),
+            PlanError::Refused(why) => why,
+        }
+    }
+}
+
 /// Measures serialized shape without allocating a second unbounded copy of hostile content.
-fn bounded_size(value: &impl serde::Serialize, limit: usize) -> Result<usize, String> {
+fn bounded_size(value: &impl serde::Serialize, limit: usize) -> Result<usize, PlanError> {
     struct Size {
         bytes: usize,
         limit: usize,
@@ -103,8 +132,12 @@ fn bounded_size(value: &impl serde::Serialize, limit: usize) -> Result<usize, St
         }
     }
     let mut size = Size { bytes: 0, limit };
-    serde_json::to_writer(&mut size, value)
-        .map_err(|_| "this operation is too large to freeze for review; run it yourself or request fewer steps".to_string())?;
+    match serde_json::to_writer(&mut size, value) {
+        Ok(()) => {}
+        // Size is the writer's only I/O failure.
+        Err(error) if error.is_io() => return Err(PlanError::TooLarge),
+        Err(error) => return Err(PlanError::Refused(error.to_string())),
+    }
     Ok(size.bytes)
 }
 #[derive(Clone, PartialEq)]
@@ -306,6 +339,11 @@ pub(crate) struct Node {
     pub(super) effects: Effects,
     pub(super) targets: Vec<Target>,
     pub(super) places: Vec<Value>,
+    pub(super) file_places: Option<Vec<std::path::PathBuf>>,
+    /// The file the call names ([`crate::cmd::Inputs::file_given`]).
+    pub(super) file_given: Option<std::path::PathBuf>,
+    /// Why `file_places` is `None` ([`crate::cmd::Inputs::unlisted`]).
+    pub(super) unlisted: crate::cmd::Unlisted,
     pub(super) display: ReviewDetail,
     pub(super) children: Vec<Node>,
     pub(super) item: Option<(&'static str, String, bool, Value)>,
@@ -315,6 +353,19 @@ pub(crate) struct Node {
     pub(super) graph_output: bool,
     pub(super) fixed_tool: Option<ToolPin>,
     pub(super) auth: Option<Arc<super::scope::RuntimeAccounts>>,
+    /// Set by its review and admission ([`super::decide::open_guard`]).
+    pub(super) open_guard: OpenGuard,
+}
+/// The guard a node's run opens its files under, fixed when it is admitted (#4005): a file then
+/// swapped for a link into RustGIS's own folders is refused as it is opened, even where a later
+/// check (a read's landing) would find it there and run it unguarded. It isn't part of what is
+/// planned or approved: nodes compare equal whatever it holds.
+#[derive(Clone, Default)]
+pub(crate) struct OpenGuard(pub(super) Option<rustgis_data::open_guard::Guard>);
+impl PartialEq for OpenGuard {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 /// An in-memory layer incarnation qualified by its owning map; numeric ids repeat across maps.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -393,10 +444,12 @@ struct Builder<'a> {
     outputs: std::collections::BTreeSet<(u64, String)>,
     table_outputs: std::collections::BTreeSet<String>,
     dataset_outputs: std::collections::BTreeMap<String, (u16, u64)>,
+    /// Whether the caller is an agent, for its relative paths ([`Session::given_paths`]).
+    agent: bool,
 }
 impl Session {
     /// Expands a bounded ordered plan and binds project/defaults, namespaces and private identities.
-    pub(super) fn plan(&self, scope: &Scope, call: &Call) -> Result<Plan, String> {
+    pub(super) fn plan(&self, scope: &Scope, call: &Call) -> Result<Plan, PlanError> {
         let mut b = Builder {
             s: self,
             selection: crate::cmd::InputSource::input_context(self).selection(),
@@ -412,6 +465,7 @@ impl Session {
             outputs: Default::default(),
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
+            agent: scope.kind.is_agent(),
         };
         b.charge(&self.connections)?;
         let accounts = self.policy_accounts();
@@ -468,8 +522,10 @@ impl Session {
             outputs: Default::default(),
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
+            agent: self.policy_agent(),
         }
         .call(scope, call)
+        .map_err(String::from)
     }
     /// Resolves one dispatch stage; only explicit approval planning expands automation recursively.
     pub(super) fn command_node(&self, id: &str, params: &Value) -> Result<Node, String> {
@@ -488,8 +544,10 @@ impl Session {
             outputs: Default::default(),
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
+            agent: self.policy_agent(),
         }
         .command(id, params, 0)
+        .map_err(String::from)
     }
     /// Resolves a single checked tool stage from its immutable runtime schema.
     pub(super) fn tool_node(&self, name: &str, params: &Value) -> Result<Node, String> {
@@ -508,8 +566,10 @@ impl Session {
             outputs: Default::default(),
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
+            agent: self.policy_agent(),
         }
         .tool(name, params)
+        .map_err(String::from)
     }
 }
 impl<'a> Builder<'a> {
@@ -518,7 +578,7 @@ impl<'a> Builder<'a> {
         crate::cmd::InputContext::at(self.s, self.selection)
     }
     /// Records only actual targets/defaults as possible later default sources, never a namespace.
-    fn capture_source(&mut self, key: LayerKey) -> Result<(), String> {
+    fn capture_source(&mut self, key: LayerKey) -> Result<(), PlanError> {
         if !self.sources.iter().any(|(k, _)| *k == key)
             && let Some(layer) = key.get(self.s)
         {
@@ -529,7 +589,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
     /// The same raw layer selection as the executor, qualified by map and incarnation.
-    fn default_target(&mut self) -> Result<Target, String> {
+    fn default_target(&mut self) -> Result<Target, PlanError> {
         let s = self.context();
         let active = s.active_layer.and_then(|id| s.map().layer(id)).map(|l| LayerKey::of(s.map(), l));
         let selected =
@@ -543,7 +603,8 @@ impl<'a> Builder<'a> {
         Ok(Target::Default { active, selected })
     }
     /// Shares execution parsing and whole-script refusal preflight with the approval planner.
-    fn call(&mut self, scope: &Scope, call: &Call) -> Result<Node, String> {
+    fn call(&mut self, scope: &Scope, call: &Call) -> Result<Node, PlanError> {
+        self.agent = scope.kind.is_agent();
         Ok(match &call.kind {
             CallKind::Command { id, params } => self.command(id, params, 0)?,
             CallKind::Script(script) => {
@@ -560,38 +621,21 @@ impl<'a> Builder<'a> {
             }
             CallKind::Adapter { what, effects, params } => {
                 self.charge(params)?;
-                let effects = if matches!(*what, "snapshot" | "view_map") {
-                    // A layout's look reaches what its frames' maps do, as exporting it does.
-                    let context = self.context();
-                    match (*what == "view_map").then(|| crate::cmd::layout::view_inputs(&context, params)).flatten() {
-                        Some(Ok(inputs)) => inputs
-                            .maps
-                            .iter()
-                            .filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id))
-                            .fold(*effects, |reach, map| reach.union(crate::cmd::tiles::render_reach(map))),
-                        // An unknown layout reaches nothing: a strict plan refuses it with the
-                        // inputs below, and view_map itself otherwise.
-                        Some(Err(_)) => *effects,
-                        None => effects.union(crate::cmd::tiles::render_reach(context.map())),
-                    }
-                } else {
-                    *effects
-                };
-                let mut node = self.adapter(what, effects, params.clone());
+                let mut node = self.adapter(what, *effects, params.clone());
                 self.bind(&mut node, params, None)?;
                 node
             }
         })
     }
     /// Charges borrowed content before freezing copies, including repeatedly expanded items.
-    fn charge(&mut self, value: &impl serde::Serialize) -> Result<(), String> {
+    fn charge(&mut self, value: &impl serde::Serialize) -> Result<(), PlanError> {
         if self.strict {
             self.bytes += bounded_size(value, MAX_PLAN_BYTES.saturating_sub(self.bytes))?;
         }
         Ok(())
     }
     /// Bounds expanded operations and nesting before traversing another composite.
-    fn count(&mut self, depth: usize) -> Result<(), String> {
+    fn count(&mut self, depth: usize) -> Result<(), PlanError> {
         if self.strict && self.unresolved_transition {
             return Err("a later step follows a map change whose targets cannot be frozen; split the request or run it yourself".into());
         }
@@ -611,6 +655,9 @@ impl<'a> Builder<'a> {
             effects,
             targets: Vec::new(),
             places: Vec::new(),
+            file_places: None,
+            file_given: None,
+            unlisted: crate::cmd::Unlisted::Unknown,
             display: ReviewDetail { operation: String::new(), targets: Vec::new(), places: Vec::new() },
             children: Vec::new(),
             item: None,
@@ -620,21 +667,25 @@ impl<'a> Builder<'a> {
             graph_output: false,
             fixed_tool: None,
             auth: None,
+            open_guard: OpenGuard::default(),
         }
     }
     /// Parses each line through the execution parser and preserves its order in the plan.
-    fn script(&mut self, text: &str, depth: usize) -> Result<Vec<Node>, String> {
+    fn script(&mut self, text: &str, depth: usize) -> Result<Vec<Node>, PlanError> {
         crate::cmd::workflows::script_commands(text)?
             .into_iter()
             .map(|(line, id, p)| {
-                let mut node = self.command(&id, &p, depth + 1).map_err(|e| format!("line {line} ({id}): {e}"))?;
+                let mut node = self.command(&id, &p, depth + 1).map_err(|error| match error {
+                    PlanError::Refused(why) => PlanError::Refused(format!("line {line} ({id}): {why}")),
+                    PlanError::TooLarge => error,
+                })?;
                 node.line = Some(line);
                 Ok(node)
             })
             .collect()
     }
     /// Captures a registration or plugin command, then expands only reviewed composite vehicles.
-    fn command(&mut self, id: &str, params: &Value, depth: usize) -> Result<Node, String> {
+    fn command(&mut self, id: &str, params: &Value, depth: usize) -> Result<Node, PlanError> {
         self.count(depth)?;
         self.charge(params)?;
         if id.starts_with(rustgis_plugins::PREFIX) {
@@ -648,6 +699,10 @@ impl<'a> Builder<'a> {
             return Ok(n);
         }
         let spec = *self.s.registry.get(id).ok_or_else(|| format!("unknown command '{id}'"))?;
+        // `~` and a relative path are resolved first, so the node's effects, its bound files and
+        // the access check all see the file the command will use (#3390).
+        let resolved = self.s.given_paths(self.agent, id, params)?;
+        let params = &*resolved;
         if self.strict && self.selection.names_changed && (spec.inputs.is_some() || params.get("map").is_some()) {
             return Err(
                 "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself".into()
@@ -730,11 +785,11 @@ impl<'a> Builder<'a> {
         Ok(n)
     }
     /// Captures a tool without symbolic wiring.
-    fn tool(&mut self, name: &str, params: &Value) -> Result<Node, String> {
+    fn tool(&mut self, name: &str, params: &Value) -> Result<Node, PlanError> {
         self.tool_wired(name, params, Vec::new())
     }
     /// Freezes effective defaults and explicit in-run output references before binding inputs.
-    fn tool_wired(&mut self, name: &str, params: &Value, wires: Vec<Wire>) -> Result<Node, String> {
+    fn tool_wired(&mut self, name: &str, params: &Value, wires: Vec<Wire>) -> Result<Node, PlanError> {
         self.count(0)?;
         let pin = ToolPin::resolve(name)?;
         let params = pin.resolved.resolve_params(params)?;
@@ -775,8 +830,39 @@ impl<'a> Builder<'a> {
         n.display.operation = n.id().to_string();
         Ok(n)
     }
+    /// Binds the maps the picture draws and applies the same render reach as Export Map.
+    fn image_inputs(&self, n: &mut Node, params: &Value) -> Result<crate::cmd::Inputs, String> {
+        let context = self.context();
+        let mut inputs = if n.id() == "view_map" {
+            crate::cmd::layout::view_inputs(&context, params).unwrap_or_else(|| Ok(crate::cmd::tiles::render_inputs(context.map())))?
+        } else {
+            crate::cmd::tiles::render_inputs(context.map())
+        };
+        let render = inputs
+            .maps
+            .iter()
+            .filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id))
+            .fold(Effects::NONE, |reach, map| reach.union(crate::cmd::tiles::render_reach(map)));
+        n.effects = n.effects.union(render);
+        if n.id() == "snapshot"
+            && let Some(path) = super::snapshot_save_path(params)
+        {
+            n.effects = n.effects.with(Effect::Files);
+            inputs.review_places.push(crate::sources::redact(path));
+            // The destination is bound either way (#4005): alone when the render reads no files,
+            // and as the file the call names when its tile reads can't all be listed.
+            if render.contains(Effect::Files) {
+                inputs.file_given = Some(path.into());
+            } else {
+                inputs.file_places = Some(vec![path.into()]);
+            }
+        }
+        Ok(inputs)
+    }
+
     /// Binds dataset identities through executor resolvers and keeps private places separate from review.
-    fn bind(&mut self, n: &mut Node, params: &Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Result<(), String> {
+    fn bind(&mut self, n: &mut Node, params: &Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Result<(), PlanError> {
+        let image = matches!(n.op, Op::Adapter("view_map" | "snapshot")).then(|| self.image_inputs(n, params));
         let reads = n.effects.iter().any(|e| matches!(e, Effect::Files | Effect::Network | Effect::Plugin));
         let session = self.s;
         if reads {
@@ -843,7 +929,7 @@ impl<'a> Builder<'a> {
                         } else if let Some(&(producer, map)) = self.dataset_outputs.get(&name.to_ascii_lowercase()) {
                             n.targets.push(Target::ProducedDataset { producer, map, name: name.into() });
                         } else if self.strict && !self.outputs.contains(&(self.context().map().instance_id(), name.to_ascii_lowercase())) {
-                            return Err(format!("no layer or table named '{name}' and no earlier output"));
+                            return Err(format!("no layer or table named '{name}' and no earlier output").into());
                         } else {
                             n.targets.push(Target::MadeLayer { map: self.context().map().instance_id(), name: name.into() });
                         }
@@ -855,19 +941,19 @@ impl<'a> Builder<'a> {
             // Their caller-supplied effects can add reach, but cannot remove these owner inputs.
             let selected = match &n.op {
                 Op::Command(spec) => spec.inputs.map(|select| select(&self.context(), params)),
-                Op::Adapter("view_map") => Some(
-                    crate::cmd::layout::view_inputs(&self.context(), params)
-                        .unwrap_or_else(|| Ok(crate::cmd::tiles::render_inputs(self.context().map()))),
-                ),
-                Op::Adapter("snapshot") => Some(Ok(crate::cmd::tiles::render_inputs(self.context().map()))),
+                Op::Adapter("view_map" | "snapshot") => image,
                 _ => None,
             };
             let owner_selected = selected.is_some();
             if let Some(inputs) = selected {
                 let inputs = match inputs {
                     Ok(inputs) => inputs,
-                    Err(_) if !self.strict => crate::cmd::Inputs::unresolved(),
-                    Err(e) => return Err(e),
+                    Err(e) if !self.strict => {
+                        let mut inputs = crate::cmd::Inputs::unresolved();
+                        inputs.unlisted = crate::cmd::Unlisted::Refused(e);
+                        inputs
+                    }
+                    Err(e) => return Err(e.into()),
                 };
                 if self.strict && inputs.unresolved {
                     return Err("this operation's targets cannot be resolved before reading its file; run it yourself".into());
@@ -876,6 +962,23 @@ impl<'a> Builder<'a> {
                 self.charge(&inputs.state)?;
                 n.places.push(inputs.state);
                 n.display.places.extend(inputs.review_places);
+                if !inputs.unresolved && n.wires.is_empty() {
+                    for path in inputs.file_places.iter().flatten() {
+                        self.charge(&path.to_string_lossy())?;
+                    }
+                    n.file_places = inputs.file_places;
+                    if let crate::cmd::Unlisted::Style { files: Some(files), .. } = &inputs.unlisted {
+                        for path in files {
+                            self.charge(&path.to_string_lossy())?;
+                        }
+                    }
+                }
+                // Why the files aren't listed holds for an unresolved call too (its resolver's
+                // refusal); a wired call's paths are known only when it runs.
+                if n.wires.is_empty() {
+                    n.file_given = inputs.file_given;
+                    n.unlisted = inputs.unlisted;
+                }
                 let uses_default = inputs.uses_default;
                 for name in inputs.future_layers {
                     if let Some(target) = self.symbol(&name) {
@@ -889,7 +992,7 @@ impl<'a> Builder<'a> {
                     } else if self.outputs.contains(&(self.context().map().instance_id(), name.to_ascii_lowercase())) {
                         n.targets.push(Target::MadeLayer { map: self.context().map().instance_id(), name });
                     } else if self.strict {
-                        return Err(format!("no layer '{name}' and no earlier output"));
+                        return Err(format!("no layer '{name}' and no earlier output").into());
                     }
                 }
                 for id in inputs.tables {
@@ -948,6 +1051,14 @@ impl<'a> Builder<'a> {
                     Ok(i) => {
                         if let Some(t) = self.s.project.tables.get(i) {
                             n.targets.push(Target::Table { id: t.id, source: reads.then(|| json!(t.dataset.source)) });
+                            // Export Table writes the resident rows through the same writer as
+                            // Export Features. A table produced by this plan is not bound yet.
+                            if n.id() == "share.exportTable" && n.wires.is_empty() {
+                                n.file_places = crate::cmd::share::export_file_places(params);
+                                for path in n.file_places.iter().flatten() {
+                                    self.charge(&path.to_string_lossy())?;
+                                }
+                            }
                         }
                     }
                     Err(e)
@@ -957,7 +1068,7 @@ impl<'a> Builder<'a> {
                                 .and_then(Value::as_str)
                                 .is_some_and(|n| self.table_outputs.contains(&n.to_ascii_lowercase())) =>
                     {
-                        return Err(e);
+                        return Err(e.into());
                     }
                     Err(_) => {
                         if let Some(name) = params.get("table").and_then(Value::as_str) {
@@ -990,6 +1101,17 @@ impl<'a> Builder<'a> {
             if let Some(key) = key {
                 self.capture_source(key)?;
             }
+        }
+        // The file an export writes is bound even where its other files can't all be listed
+        // (#4005). A refusal keeps its reason: the file's place doesn't replace it.
+        if !self.s.downloads_files()
+            && n.file_given.is_none()
+            && !matches!(n.unlisted, crate::cmd::Unlisted::Refused(_))
+            && let Some((key, path)) = crate::cmd::exports::destination(n.id(), params, tool)
+            && !n.wires.iter().any(|w| w.key == key)
+        {
+            self.charge(&path)?;
+            n.file_given = Some(path.into());
         }
         if n.id() == "locator.find" {
             let path = crate::cmd::sharing::locator_path(self.s, params)?;
@@ -1099,7 +1221,7 @@ impl<'a> Builder<'a> {
         self.context().layer_id(params).ok().and_then(|id| self.context().map().layer(id))
     }
     /// Uses Session's real name-before-id and numeric/default selector semantics.
-    fn layer_target_value(&self, value: &Value, reads: bool) -> Result<Target, String> {
+    fn layer_target_value(&self, value: &Value, reads: bool) -> Result<Target, PlanError> {
         if let Some(t) = value.as_str().and_then(|name| self.symbol(name)) {
             return Ok(self.bound_symbol(t, reads));
         }
@@ -1111,12 +1233,13 @@ impl<'a> Builder<'a> {
                         .as_str()
                         .is_some_and(|n| self.outputs.contains(&(self.context().map().instance_id(), n.to_ascii_lowercase()))) =>
             {
-                Err(error)
+                Err(error.into())
             }
-            Err(_) => value
+            // An id names a layer already there: its error is the resolver's (#3509).
+            Err(error) => value
                 .as_str()
                 .map(|n| Target::MadeLayer { map: self.context().map().instance_id(), name: n.into() })
-                .ok_or("unresolved layer target".into()),
+                .ok_or_else(|| error.into()),
         }
     }
     /// An approved rename retains the original incarnation and adds its source when later read.
@@ -1135,7 +1258,7 @@ impl<'a> Builder<'a> {
         }
     }
     /// Freezes selected task/cell/model content and provenance with bounded cycle-aware expansion.
-    fn item(&mut self, n: &mut Node, id: &str, params: &Value, depth: usize) -> Result<(), String> {
+    fn item(&mut self, n: &mut Node, id: &str, params: &Value, depth: usize) -> Result<(), PlanError> {
         let kind = id.split('.').next().unwrap_or("");
         let kind: &'static str = match kind {
             "task" => "task",
@@ -1180,7 +1303,7 @@ impl<'a> Builder<'a> {
                     .filter(|(i, _)| params.get("step").filter(|v| !v.is_null()).is_none_or(|v| v.as_u64() == Some(*i as u64)))
                 {
                     if st.command.starts_with("task.") {
-                        return Err(format!("step {} would run another task", i + 1));
+                        return Err(format!("step {} would run another task", i + 1).into());
                     }
                     n.children.push(self.command(&st.command, &st.params, depth + 1)?);
                 }
@@ -1248,7 +1371,7 @@ impl<'a> Builder<'a> {
                                 {
                                     OutputRef::ExistingTable(t.id)
                                 } else {
-                                    return Err(format!("no model input layer or table '{name}'"));
+                                    return Err(format!("no model input layer or table '{name}'").into());
                                 };
                                 outputs.insert(node.id.clone(), from);
                             }
@@ -1300,27 +1423,44 @@ impl<'a> Builder<'a> {
 impl Node {
     /// Checks every known child before a script's first irreversible operation, using one engine table.
     pub(super) fn decision(&self, s: &Session, scope: &Scope) -> Result<Decision, String> {
+        self.decision_with(s, scope, &DecisionContext::default())
+    }
+
+    pub(super) fn decision_with(&self, s: &Session, scope: &Scope, context: &DecisionContext) -> Result<Decision, String> {
         /// Visits ordered children under their content-bound item restriction.
-        fn visit(s: &Session, scope: &Scope, n: &Node) -> Result<Decision, String> {
-            let own = decide::decide(s, scope, n);
+        fn visit(s: &Session, scope: &Scope, n: &Node, context: &DecisionContext) -> Result<Decision, String> {
+            let own = decide::decide(s, scope, n, context);
             let mut d = Decision::Allow;
-            let scope = if let Some((kind, name, false, _)) = &n.item {
-                let mut scope = scope.clone();
-                scope.kind = super::scope::Kind::Item { kind, name: name.clone(), within: Box::new(scope.kind) };
-                scope
-            } else {
-                scope.clone()
-            };
+            let scope = n.children_scope(scope);
             // Report the actual pinned child operation before its vehicle's broad effects.
             // Both decisions still finish before the vehicle's first effect.
             for c in &n.children {
-                let child =
-                    visit(s, &scope, c).map_err(|e| c.line.map_or_else(|| e.clone(), |line| format!("line {line} ({}): {e}", c.id())))?;
+                let child = visit(s, &scope, c, context)
+                    .map_err(|e| c.line.map_or_else(|| e.clone(), |line| format!("line {line} ({}): {e}", c.id())))?;
                 d = d.max(child);
             }
             Ok(d.max(own?))
         }
-        visit(s, scope, self)
+        visit(s, scope, self, context)
+    }
+    /// The scope this node's children are decided in: an untrusted item's content-bound restriction.
+    fn children_scope(&self, scope: &Scope) -> Scope {
+        let mut scope = scope.clone();
+        if let Some((kind, name, false, _)) = &self.item {
+            scope.kind = super::scope::Kind::Item { kind, name: name.clone(), within: Box::new(scope.kind) };
+        }
+        scope
+    }
+    /// Fixes, as the plan is reviewed, the guard each step opens its files under, so a file
+    /// swapped for a link into RustGIS's own folders between the approval and the run is refused
+    /// as it is opened; the step's admission keeps it ([`Session::admit`], #4005).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn guard_opens(&mut self, context: &DecisionContext, scope: &Scope) {
+        self.open_guard = OpenGuard(decide::open_guard(context, scope, self, None));
+        let scope = self.children_scope(scope);
+        for c in &mut self.children {
+            c.guard_opens(context, &scope);
+        }
     }
 }
 impl Plan {
@@ -1328,8 +1468,9 @@ impl Plan {
     pub(super) fn decision(&self, s: &Session, scope: &Scope) -> Result<Decision, String> {
         self.root.decision(s, scope)
     }
-    /// Produces a bounded sanitized display copy; raw equality data remains private.
-    pub(super) fn review(&self, remember: bool) -> Result<Review, String> {
+    /// Produces a bounded sanitized display copy; raw equality data remains private. At the
+    /// assistant's full access (`full_access`) the reason is one of the few that still ask there.
+    pub(super) fn review(&self, remember: bool, full_access: bool) -> Result<Review, String> {
         /// Refuses parameters too large to present before constructing an approval card.
         fn raw_size(n: &Node) -> usize {
             n.params.to_string().len().saturating_add(n.children.iter().map(raw_size).sum::<usize>())
@@ -1338,12 +1479,20 @@ impl Plan {
             return Err("too long to show in full; run it yourself or ask for a smaller request".into());
         }
         /// Lists every asking node and counts project-only edits without exposing private bindings.
-        fn shown(n: &Node, steps: &mut Vec<String>, edits: &mut usize, details: &mut Vec<ReviewDetail>) -> Result<(), String> {
+        fn shown(
+            n: &Node,
+            steps: &mut Vec<String>,
+            edits: &mut usize,
+            details: &mut Vec<ReviewDetail>,
+            sql_hidden: &mut bool,
+        ) -> Result<(), String> {
             if !n.display.targets.is_empty() || !n.display.places.is_empty() {
                 details.push(n.display.clone());
             }
             if n.effects.iter().any(|e| !matches!(e, Effect::Edits | Effect::History)) {
-                let mut line = format!("{} {}", n.id(), crate::project_log::review_params(&n.params)?);
+                let (reviewed, hidden) = shown_params(n)?;
+                *sql_hidden |= hidden;
+                let mut line = format!("{} {}", n.id(), reviewed);
                 if let Op::Plugin(_, p) = &n.op {
                     line.push_str(&format!(
                         " — {} {:?}, SHA-256 {}, permissions {:?}",
@@ -1369,14 +1518,15 @@ impl Plan {
                 *edits += 1;
             }
             for c in &n.children {
-                shown(c, steps, edits, details)?;
+                shown(c, steps, edits, details, sql_hidden)?;
             }
             Ok(())
         }
         let mut steps = Vec::new();
         let mut edits = 0;
         let mut details = Vec::new();
-        shown(&self.root, &mut steps, &mut edits, &mut details)?;
+        let mut sql_hidden = false;
+        shown(&self.root, &mut steps, &mut edits, &mut details, &mut sql_hidden)?;
         let defaults = self.picked.as_ref().map(|(active, selection)| {
             let name = |id: &u32| {
                 rustgis_data::diagnostics::Redacted::new(
@@ -1386,12 +1536,20 @@ impl Plan {
             };
             (active.as_ref().map(name), selection.iter().map(name).collect())
         });
-        let what = format!("{} {}", self.root.id(), crate::project_log::review_params(&self.root.params)?);
+        let (shown_root, root_hidden) = shown_params(&self.root)?;
+        sql_hidden |= root_hidden;
+        let what = format!("{} {}", self.root.id(), shown_root);
         /// Finds the strongest reason across all frozen steps, including nested tools.
         fn all_effects(n: &Node) -> Effects {
             n.children.iter().fold(n.effects, |e, c| e.union(all_effects(c)))
         }
-        let explanation = self.root.explanation(all_effects(&self.root));
+        let all = all_effects(&self.root);
+        // At full access, an effect alone may not explain why approval is needed.
+        let explanation = match full_access {
+            true if all.contains(Effect::Replaces) => (decide::reason(Effects::NONE.with(Effect::Replaces)), vec![]),
+            true => ("this operation needs approval at Full access", vec![]),
+            false => self.root.explanation(all),
+        };
         let mut why = explanation.0.to_string();
         for (key, value) in &explanation.1 {
             why = why.replace(&format!("{{{key}}}"), value);
@@ -1414,7 +1572,7 @@ impl Plan {
         if bounded_size(&(&what, &why, &steps, &details, &defaults, &explanation, &lines), MAX_REVIEW).is_err() {
             return Err("too long to show in full; run it yourself or ask for a smaller request".into());
         }
-        Ok(Review { what, why, steps, remember, edits, defaults, explanation, details, lines })
+        Ok(Review { what, why, steps, remember, edits, defaults, explanation, details, lines, sql_hidden })
     }
 }
 
@@ -1515,6 +1673,81 @@ pub(super) fn tool_effect_node(name: &str, params: &Value) -> Result<Effects, St
     Ok(e)
 }
 
+/// A node's parameters as a review shows them, and whether anything was taken out of them for
+/// showing (a key, a password, a credential in an address or a query). A query is shown with what
+/// the SQL secret remover takes out too (a `SET … TO` key). Laying JSON in the text out again
+/// isn't taking anything out.
+fn shown_params(n: &Node) -> Result<(Value, bool), String> {
+    let mut params = n.params.clone();
+    if matches!(n.id(), "sql.query" | "layer.addSql")
+        && let Some(raw) = n.params.get("sql").and_then(Value::as_str)
+    {
+        params["sql"] = Value::String(crate::roles::sql_secrets_removed(raw));
+    }
+    // A script's queries likewise, line by line: the script's text is what the card heads with.
+    if let Some(script) = n.params.get("script").and_then(Value::as_str)
+        && let Ok(lines) = crate::cmd::workflows::script_commands(script)
+    {
+        // Each line keeps its own ending, and only a line with something taken out is written
+        // again: the rest stay as they were.
+        let mut text: Vec<String> = script.split_inclusive('\n').map(str::to_string).collect();
+        for (line, id, mut line_params) in lines {
+            let Some(raw) = line_params.get("sql").and_then(Value::as_str).filter(|_| matches!(id.as_str(), "sql.query" | "layer.addSql"))
+            else {
+                continue;
+            };
+            let clean = crate::roles::sql_secrets_removed(raw);
+            if clean != raw
+                && let Some(slot) = text.get_mut(line.saturating_sub(1))
+            {
+                let ending = &slot[slot.trim_end_matches(['\r', '\n']).len()..];
+                let ending = ending.to_string();
+                line_params["sql"] = Value::String(clean);
+                *slot = format!("{id} {line_params}{ending}");
+            }
+        }
+        params["script"] = Value::String(text.concat());
+    }
+    let reviewed = crate::project_log::review_params(&params)?;
+    let hidden = reviewed != laid_out_value(&n.params);
+    Ok((reviewed, hidden))
+}
+
+/// [`laid_out`] for each text in `v`.
+fn laid_out_value(v: &Value) -> Value {
+    match v {
+        Value::String(t) => Value::String(laid_out(t)),
+        Value::Array(a) => Value::Array(a.iter().map(laid_out_value).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), laid_out_value(v))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `text` with the JSON in it laid out as a review shows it, nothing taken out: what a review's
+/// text is compared with to tell secrets removed from layout.
+fn laid_out(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(['{', '[']) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let mut values = serde_json::Deserializer::from_str(from).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(value @ (Value::Object(_) | Value::Array(_)))) => {
+                out.push_str(&value.to_string());
+                rest = from.get(values.byte_offset()..).unwrap_or("");
+            }
+            _ => {
+                let Some(first) = from.chars().next() else { break };
+                out.push(first);
+                rest = from.get(first.len_utf8()..).unwrap_or("");
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 impl Node {
     /// Preserves the established operation-specific explanation; values are display-only.
     fn explanation(&self, effects: Effects) -> (&'static str, Vec<(&'static str, String)>) {
@@ -1527,7 +1760,10 @@ impl Node {
                 ),
                 None => ("it runs an SQL query, which can read files on this computer and addresses on the internet", vec![]),
             },
-            "snapshot" if effects.contains(Effect::Files) => ("it writes a file on this computer", vec![]),
+            "snapshot" if super::snapshot_save_path(&self.params).is_some() => ("it writes a file on this computer", vec![]),
+            "snapshot" if effects.contains(Effect::Files) && !effects.contains(Effect::Network) => {
+                ("it reads files on this computer", vec![])
+            }
             "project.importGeolibre" => ("it adds the files and web addresses a GeoLibre project names", vec![]),
             "project.importQgis" => ("it adds the files and web addresses a QGIS project names", vec![]),
             "layer.addDownload" => ("it completes a download that may import a project and its referenced sources", vec![]),

@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 
 use egui::{Color32, Painter, Pos2, Rect, Stroke, vec2};
-use rustgis_engine::data::{Dataset, Feature, Geometry, VertexId};
+use rustgis_engine::data::{Dataset, Geometry, VertexId};
 use rustgis_engine::geom::Coord;
 use serde_json::json;
 
@@ -98,7 +98,7 @@ pub(crate) struct DragOwner {
     map_name: String,
     /// The map's projection: a drag's place is in its view coordinates ([`VertexDrag::at`]).
     projection: Projection,
-    rows: std::sync::Weak<Vec<Feature>>,
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
     shared: bool,
     /// Bounded geographic edges captured once, discarded with this gesture's row identity.
     preview: Option<SharedPreview>,
@@ -123,7 +123,7 @@ impl DragOwner {
                 let flat = map.flat();
                 let placing = Placing::of(&flat, map.projection == Projection::Globe, layer)?;
                 let view = |c: Coord| placing.point(c);
-                let edges = shared_edges(layer.dataset.features.iter(), original);
+                let edges = shared_edges(layer.dataset.features.rows().map(|f| f.geometry()), original);
                 Some(SharedPreview {
                     original: view(original)?,
                     edges: edges.into_iter().filter_map(|(a, b)| Some((view(a)?, view(b)?))).collect(),
@@ -273,6 +273,13 @@ fn own_placing(app: &RustGisApp, id: u32) -> bool {
     !on_globe(app) && m.layer(id).and_then(|l| Placing::of(&flat, false, l)).is_some_and(|p| p.is_identity())
 }
 
+/// The layers whose selected features Edit Vertices handles: visible feature layers with a
+/// selection, held in memory. `targets`, `unplaced_targets` and `unplaced_signature` all read
+/// them from here, so the unplaced count matches the handles.
+fn edited_layers(m: &rustgis_engine::map::Map) -> impl Iterator<Item = &rustgis_engine::map::Layer> {
+    m.layers.iter().filter(|l| m.shows(l) && !l.selection.is_empty() && !l.is_raster() && !l.graphics && !l.is_streamed())
+}
+
 /// The features whose vertices the tool edits: the selected features of visible feature layers
 /// held in memory (a layer read in place from its file can't be edited), when editing is on, in
 /// view coordinates ([`Placing`]).
@@ -283,13 +290,13 @@ fn targets(app: &RustGisApp) -> Vec<(u32, usize, Cow<'_, Geometry>)> {
     }
     let (flat, globe) = (m.flat(), on_globe(app));
     let mut out = Vec::new();
-    for l in m.layers.iter().filter(|l| m.shows(l) && !l.selection.is_empty() && !l.is_raster() && !l.graphics && !l.is_streamed()) {
+    for l in edited_layers(m) {
         let Some(placing) = Placing::of(&flat, globe, l) else { continue };
         for r in &l.selection {
             if out.len() >= MAX_FEATURES {
                 return out;
             }
-            if let Some(g) = l.dataset.features.get(*r).and_then(|f| f.geometry.as_ref())
+            if let Some(g) = l.dataset.features.geometry(*r)
                 && let Some(g) = placing.geometry(g)
             {
                 out.push((l.id, *r, g));
@@ -325,7 +332,7 @@ fn unplaced_targets(app: &RustGisApp) -> Unplaced {
     let mut found = Unplaced { rows: Vec::new(), more: false, visited: Vec::new() };
     let mut placed = 0usize;
     let (flat, globe) = (m.flat(), on_globe(app));
-    for l in m.layers.iter().filter(|l| m.shows(l) && !l.selection.is_empty() && !l.is_raster() && !l.graphics && !l.is_streamed()) {
+    for l in edited_layers(m) {
         let placing = Placing::of(&flat, globe, l);
         let mut visited = 0;
         for r in &l.selection {
@@ -364,7 +371,7 @@ fn unplaced_signature(app: &RustGisApp) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.session.project.active_map.hash(&mut h);
     m.projection.hash(&mut h);
-    for l in m.layers.iter().filter(|l| m.shows(l) && !l.selection.is_empty() && !l.is_raster() && !l.graphics && !l.is_streamed()) {
+    for l in edited_layers(m) {
         let rows = l.dataset.features.allocation_key().as_ptr() as usize;
         let revisions = (l.instance_id(), l.replacement_revision(), l.geometry_rev, rows);
         let visited = app.map.vertex_unplaced_visited.iter().find(|(id, _)| *id == l.instance_id()).map_or(0, |(_, n)| *n);
@@ -586,8 +593,7 @@ fn commit(app: &mut RustGisApp, d: VertexDrag) {
             .session
             .map()
             .layer(d.layer)
-            .and_then(|l| l.dataset.features.get(d.row))
-            .and_then(|f| f.geometry.as_ref())
+            .and_then(|l| l.dataset.features.geometry(d.row))
             .is_some_and(|g| matches!(g, Geometry::Polygon(_)));
     // On a map in the layer's own system, a vertex placed by the pointer is written where it is,
     // in the layer's coordinates. A snapped one goes by longitude/latitude, so the place snapped
@@ -672,7 +678,7 @@ fn shared_origin(app: &RustGisApp, d: VertexDrag) -> Option<Coord> {
     if !app.map.move_shared_vertices || d.insert {
         return None;
     }
-    let g = app.session.map().layer(d.layer)?.dataset.features.get(d.row)?.geometry.as_ref()?;
+    let g = app.session.map().layer(d.layer)?.dataset.features.geometry(d.row)?;
     matches!(g, Geometry::Polygon(_)).then(|| g.vertex(d.vertex)).flatten()
 }
 
@@ -686,9 +692,9 @@ struct SharedPreview {
 /// Collects incident polygon edges once at press, stopping the lazy traversal at the overlay
 /// cap even within a large ring. Ring closure and short paths follow `Geometry::for_each_edge`.
 /// This cap never supplies or restricts the command's independently collected propagation set.
-fn shared_edges<'a>(features: impl Iterator<Item = &'a Feature>, original: Coord) -> Vec<(Coord, Coord)> {
+fn shared_edges<'a>(features: impl Iterator<Item = Option<&'a Geometry>>, original: Coord) -> Vec<(Coord, Coord)> {
     features
-        .filter_map(|f| match &f.geometry {
+        .filter_map(|f| match f {
             Some(Geometry::Polygon(polys)) => Some(polys),
             _ => None,
         })
@@ -799,7 +805,10 @@ pub fn draw(app: &RustGisApp, p: &Painter, rect: Rect, accent: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustgis_engine::{Project, Session, data::Dataset};
+    use rustgis_engine::{
+        Project, Session,
+        data::{Dataset, Feature},
+    };
 
     std::thread_local! {
         /// Deterministic traversal evidence, confined to the current test thread.
@@ -852,7 +861,7 @@ mod tests {
         let layer = app.session.map_mut().layer_mut(id).unwrap();
         let far =
             |x: f64| Geometry::Polygon(vec![vec![vec![Coord::new(x, 0.), Coord::new(1e9, 0.), Coord::new(x, 1.), Coord::new(x, 0.)]]]);
-        layer.dataset.features[0].geometry = Some(far(500_000.));
+        layer.dataset.features.set_geometry(0, Some(far(500_000.)));
         layer.touch_geometry();
         let mark = app.session.notice_mark();
         say_unplaced(&mut app);
@@ -863,7 +872,7 @@ mod tests {
         assert!(targets(&app).is_empty());
         // Two of them, selected: counted, once.
         let layer = app.session.map_mut().layer_mut(id).unwrap();
-        layer.dataset.features[1].geometry = Some(far(500_100.));
+        layer.dataset.features.set_geometry(1, Some(far(500_100.)));
         layer.touch_geometry();
         layer.selection = vec![0, 1, 2];
         let mark = app.session.notice_mark();
@@ -895,7 +904,7 @@ mod tests {
         ]]]);
         let layer = app.session.map_mut().layer_mut(id).unwrap();
         layer.dataset.hold_in(utm).unwrap();
-        layer.dataset.features[0].geometry = Some(far.clone());
+        layer.dataset.features.set_geometry(0, Some(far.clone()));
         layer.touch_geometry();
         app.run("map.projection", json!({"type": "EPSG:32631"})).unwrap();
         let cam = &mut app.session.map_mut().camera;
@@ -1137,7 +1146,7 @@ mod tests {
             assert_eq!(SCANNED_EDGES.get(), 2008, "no layer scan on movement or redraw");
             assert_eq!(app.map.vertex_drag_owner.as_ref().unwrap().preview.as_ref().unwrap().edges.as_ptr(), allocation);
         }
-        app.session.map_mut().layers[0].dataset.features[1].id = 999;
+        app.session.map_mut().layers[0].dataset.features.set_id(1, 999);
         cancel_stale_drag(&mut app);
         assert!(app.map.vertex_drag_owner.is_none());
         assert!(app.map.vertex_drag.is_none());
@@ -1188,10 +1197,10 @@ mod tests {
             Feature { id: 0, geometry: Some(g), attrs: vec![] },
             Feature { id: 1, geometry: Some(Geometry::Line(vec![vec![o, a]])), attrs: vec![] },
         ];
-        assert_eq!(shared_edges(features.iter(), o), expected);
+        assert_eq!(shared_edges(features.iter().map(|f| f.geometry.as_ref()), o), expected);
         let dense = Feature { id: 2, geometry: Some(Geometry::Polygon(vec![vec![vec![o; MAX_HANDLES * 2]]])), attrs: vec![] };
         SCANNED_EDGES.set(0);
-        assert_eq!(shared_edges(std::iter::once(&dense), o).len(), MAX_HANDLES);
+        assert_eq!(shared_edges(std::iter::once(dense.geometry.as_ref()), o).len(), MAX_HANDLES);
         assert_eq!(SCANNED_EDGES.get(), MAX_HANDLES, "also stop inside one large ring");
     }
 }

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import warnings
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
@@ -53,7 +54,8 @@ class DataLossWarning(UserWarning):
 
     Raised through :mod:`warnings` for each notice that carries a loss code, so
     ``warnings.filterwarnings("error", category=rustgis.DataLossWarning)`` turns a loss into
-    an exception. The notice also stays in :meth:`Session.notices`.
+    an exception. The notice also stays in :meth:`Session.notices`. Losses whose notices the
+    session no longer keeps (past its last 200) are warned once per code, with their count.
 
     Attributes:
         code: The loss code, such as ``"dropped.ring"``: never translated, renamed or reused.
@@ -317,6 +319,19 @@ class Layer:
             The layer.
         """
         self.session.run("layer.transparency", layer=self.id, value=value)
+        return self
+
+    def set_credit(self, credit: Optional[str]) -> "Layer":
+        """Sets who the layer's data is from, shown in the map's credits and map exports.
+
+        Args:
+            credit: Text of at most 500 characters; ``""`` for none; None for what the file
+                says (a GeoTIFF's copyright).
+
+        Returns:
+            The layer.
+        """
+        self.session.run("layer.credit", layer=self.id, credit=credit)
         return self
 
     def filter(self, where: Optional[str]) -> "Layer":
@@ -696,7 +711,14 @@ class _Api:
         """The active map's layers, top first."""
         return iter([Layer._of(self, int(entry["id"])) for entry in self.layers()])
 
-    def add_data(self, path: PathLike, name: Optional[str] = None, **params: Any) -> Any:
+    def add_data(
+        self,
+        path: PathLike,
+        name: Optional[str] = None,
+        *,
+        encoding: Optional[Union[str, int]] = None,
+        **params: Any,
+    ) -> Any:
         """Adds a file as a layer, or as a standalone table when it has no geometry.
 
         Args:
@@ -706,8 +728,12 @@ class _Api:
             name: The layer's name (the file's name when left out). Native multi-layer imports
                 apply it only to the first layer. GDAL or DuckDB files split into several layers keep
                 their generated names and report the ignored name in a notice.
+            encoding: A dBASE code page name or number (e.g. ``"Shift_JIS"`` or ``932``) for
+                Shapefiles and dBASE tables, including ZIP members. Overrides file metadata.
             **params: More ``layer.addData`` parameters, e.g. ``layer=`` for one table of a
-                GeoPackage, ``x=`` and ``y=`` for a CSV's coordinate columns.
+                GeoPackage, ``x=`` and ``y=`` for a CSV's coordinate columns, ``scaled=False``
+                to keep a raster's values as stored rather than applying its bands' scale and
+                offset.
 
         Returns:
             The new :class:`Layer`, a list of them when the file adds several (the tables
@@ -716,6 +742,8 @@ class _Api:
         command, args = self._data_command(path)
         if name is not None:
             params["name"] = name
+        if encoding is not None:
+            params["encoding"] = encoding
         return self._outputs(self.run(command, {**args, **params}))
 
     def add_geojson(self, data: Union[Dict[str, Any], str, PathLike], name: str = "GeoJSON") -> Any:
@@ -891,6 +919,13 @@ class _Api:
         return self.run("map.zoomToExtent", extent=box)
 
 
+# The two settings are process-wide. Serialize the setting commands and startup
+# bookkeeping, leaving project loading free to run concurrently or start another session.
+_PROCESS_SETTINGS = {"gp.threads": "threads", "gp.readBudget": "mib"}
+_SETTINGS_LOCK = threading.RLock()
+_STARTING: Dict[str, List[Tuple[Optional[object], Optional[int], int]]] = {}
+
+
 class Session(_Api):
     """A RustGIS project open in memory: its maps, layers, symbology, layouts and undo history.
 
@@ -915,6 +950,12 @@ class Session(_Api):
             leaves it as it is, at first the cores up to 16. The same as
             ``s.run("gp.threads", threads=n)``, which also takes ``threads=None`` to go back to
             the default.
+        read_budget_mib: Cap in MiB for complete chunked feature reads, given up to
+            three-quarters of the computer's memory less what RustGIS holds, and no more
+            than is free; a larger cap is lowered to that, and ``notices()`` says so.
+            Applies to every session in the process. ``None`` leaves the setting as it
+            is, initially Automatic. Use ``s.run("gp.readBudget", mib=None)`` to restore
+            Automatic.
 
     Example:
         >>> s = rustgis.Session(data=["parcels.gpkg"])
@@ -931,17 +972,30 @@ class Session(_Api):
         plugins: bool = False,
         use_saved_secrets: bool = False,
         threads: Optional[int] = None,
+        read_budget_mib: Optional[int] = None,
     ) -> None:
         """Starts a session, optionally opening a project, the sample and data files."""
         if plugins:
             for problem in load_plugins():
                 warnings.warn(problem, RuntimeWarning, stacklevel=2)
         self._engine = _Engine(use_saved_secrets)
-        previous = None
-        if threads is not None:
-            previous = self.run("gp.threads")["threads"]
-            self.run("gp.threads", threads=threads)
+        settings = []
+        for command, value in (("gp.threads", threads), ("gp.readBudget", read_budget_mib)):
+            if value is not None:
+                key = _PROCESS_SETTINGS[command]
+                encoded = self._encode_params(command, {key: value})
+                settings.append((command, key, json.loads(encoded)[key], encoded))
+        token = object()
         try:
+            if settings:
+                with _SETTINGS_LOCK:
+                    for command, key, value, encoded in settings:
+                        previous, before, written = self._write_setting(key, encoded)
+                        prior = _STARTING.get(command)
+                        if prior is None or prior[-1][2] != before:
+                            prior = [(None, previous, before)]
+                        prior.append((token, value, written))
+                        _STARTING[command] = prior
             if sample:
                 self.run("project.sample")
             if project is not None:
@@ -949,12 +1003,50 @@ class Session(_Api):
             if data is not None:
                 for path in [data] if isinstance(data, (str, os.PathLike)) else data:
                     self.add_data(path)
-        except BaseException:
-            # A session that failed to start leaves the process's setting as it found it, unless
-            # it was changed again meanwhile.
-            if threads is not None and self.run("gp.threads")["threads"] == threads:
-                self.run("gp.threads", threads=previous)
+        except BaseException as failure:
+            if settings:
+                self._finish_start(token, failure)
             raise
+        else:
+            if settings:
+                self._finish_start(token)
+
+    def _finish_start(self, token: object, failure: Optional[BaseException] = None) -> None:
+        with _SETTINGS_LOCK:
+            for command, key in _PROCESS_SETTINGS.items():
+                starts = _STARTING.get(command)
+                if starts is None:
+                    continue
+                for index, (owner, value, generation) in enumerate(starts):
+                    if owner is token:
+                        if failure is None:
+                            # A committed value supersedes earlier starts, even for the same value.
+                            starts[:index + 1] = [(None, value, generation)]
+                        else:
+                            starts.pop(index)
+                            # Forget failed starts underneath a newer owner too, so a later
+                            # rollback cannot bring a failed start's setting back.
+                            if index == len(starts):
+                                try:
+                                    previous_owner, previous, _ = starts[-1]
+                                    restored = self._write_setting(key, json.dumps({key: previous}), generation)
+                                    if restored is None:
+                                        starts.clear()
+                                    else:
+                                        # Reactivate the prior start with the restore's generation.
+                                        starts[-1] = (previous_owner, previous, restored[2])
+                                except BaseException as restore_error:
+                                    BaseException.add_note(failure, f"Could not restore {command}: {restore_error}")
+                                    # The current setting is uncertain. No earlier start owns it.
+                                    starts.clear()
+                        if len(starts) <= 1:
+                            del _STARTING[command]
+                        break
+
+    def _write_setting(
+        self, key: str, encoded: str, expected: Optional[int] = None,
+    ) -> Optional[Tuple[Optional[int], int, int]]:
+        return self._engine._write_setting(key, encoded, expected)
 
     def run(self, command: str, params: Optional[Dict[str, Any]] = None, /, **kwargs: Any) -> Any:
         """Runs a RustGIS command by id.
@@ -980,10 +1072,24 @@ class Session(_Api):
         """
         merged: Dict[str, Any] = dict(params or {})
         merged.update(kwargs)
+        encoded = self._encode_params(command, merged)
+        key = _PROCESS_SETTINGS.get(command)
+        if key is not None:
+            with _SETTINGS_LOCK:
+                result = self._run_encoded(command, encoded)
+                if key in merged:
+                    _STARTING.pop(command, None)
+                return result
+        return self._run_encoded(command, encoded)
+
+    @staticmethod
+    def _encode_params(command: str, merged: Dict[str, Any]) -> str:
         try:
-            encoded = json.dumps(merged, default=_jsonable, allow_nan=False) if merged else ""
+            return json.dumps(merged, default=_jsonable, allow_nan=False) if merged else ""
         except ValueError as e:
             raise ValueError(f"{command}: parameters must be finite numbers, text, lists and dicts ({e})") from e
+
+    def _run_encoded(self, command: str, encoded: str) -> Any:
         return json.loads(_native(self._engine, self._engine.run, command, encoded))
 
     def notices(self) -> List[Tuple[str, bool]]:

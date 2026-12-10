@@ -22,7 +22,7 @@ use crate::theme::c32;
 
 /// How far past its band each picture reaches on every side, as a fraction of its size: the map
 /// can move this far before the drape is drawn again.
-const MARGIN: f64 = 0.3;
+const MARGIN: f64 = render::TILT_DRAPE_MARGIN;
 /// Zooming in past this factor of the drape's scale draws it again, sharper.
 const MAX_ZOOM_IN: f64 = 2.0;
 /// Seconds between drawing the drape again for tiles that have arrived meanwhile.
@@ -180,6 +180,8 @@ impl TiltDrape {
     fn start_with(&mut self, ctx: &egui::Context, key: DrapeKey, work: impl FnOnce() -> (Drawn, Map) + Send + 'static) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
+        let detail = render::rustgis_tiles::template::detail(ctx.pixels_per_point());
+        let work = move || render::rustgis_tiles::template::with_optional_detail(Some(detail), work);
         let work = std::panic::AssertUnwindSafe(work);
         let diagnostics = rustgis_engine::data::diagnostics::Capture::current();
         let spawned = std::thread::Builder::new().name("rustgis-tilt-drape".into()).spawn(move || {
@@ -600,11 +602,26 @@ fn draw(map: &mut Map, view: &View, max_side: u32, key: DrapeKey, tiles: u64, ti
     }
     // A turned flat map's band is a square over the circle round the view: what stands on it is
     // taken over all of it, as the view turns there.
-    let reach = match render::turned_band(view) {
-        Some(b) => View { width: b.width, height: b.height, camera: b.camera, ..*view },
-        None => *view,
+    let (reach, margin) = match render::turned_band(view) {
+        Some(b) => (View { width: b.width, height: b.height, camera: b.camera, ..*view }, 0.0),
+        None => (*view, MARGIN),
     };
-    let shapes = render::extruded_shapes(map, &reach);
+    // A masked layer's mask that couldn't be read: no drape, rather than one without that layer's
+    // features, so the view's own frame draws it and says why.
+    let Some(shapes) = render::extruded_shapes_on_drape(map, &reach, margin, max_side) else {
+        return Drawn {
+            key,
+            ppp,
+            camera: cam,
+            tiles,
+            built: time,
+            patches: Vec::new(),
+            relief: None,
+            shapes: Vec::new(),
+            markers: Vec::new(),
+            archives,
+        };
+    };
     let markers = render::upright_markers(map, &reach, MARGIN);
     // The ground's height under each vertex, read once.
     let relief = render::terrain::Ground::of(map, &cam).map(|g| {
@@ -692,6 +709,58 @@ mod tests {
         m
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_worker_keeps_captured_detail_when_sharp_tiles_change() {
+        if crate::isolate_account_test("tilt_drape::tests::a_worker_keeps_captured_detail_when_sharp_tiles_change") {
+            return;
+        }
+        use render::rustgis_tiles::template;
+        template::set_sharp(true);
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.0);
+        let mut output = ctx.run_ui(input, |_| {});
+        output.textures_delta.clear();
+        assert_eq!(ctx.pixels_per_point(), 2.0);
+        let map = tilted(45.0);
+        let camera = map.camera;
+        let mut d = TiltDrape::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        template::with_display_scale(2.0, || {
+            let key = DrapeKey::new(0, 0);
+            assert_eq!(template::detail(1.0), 2.0);
+            template::set_sharp(false);
+            assert!(d.start_with(&ctx, key, move || {
+                tx.send(template::detail(1.0)).unwrap();
+                (nothing(key, camera), map)
+            }));
+        });
+        let (_, job) = d.job.take().unwrap();
+        let _done = job.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        template::set_sharp(true);
+        assert_eq!(rx.recv().unwrap(), 2.0, "the worker must retain its captured source detail");
+    }
+
+    #[test]
+    fn changing_display_detail_rebuilds_the_drape() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::isolate_account_test("tilt_drape::tests::changing_display_detail_rebuilds_the_drape") {
+            return;
+        }
+        render::rustgis_tiles::template::set_sharp(true);
+        let ctx = egui::Context::default();
+        let mut m = tilted(45.0);
+        let mut d = TiltDrape::default();
+        for (display, time) in [(1.0, 0.0), (2.0, 1.0), (1.0, 2.0)] {
+            render::rustgis_tiles::template::with_display_scale(display, || {
+                let key = DrapeKey::new(0, 0);
+                assert!(d.prepare(&ctx, &mut m, key, 0, 200.0, 150.0, display, time));
+                assert_eq!(d.drape.as_ref().map(|d| d.built), Some(time), "a new source detail redraws the drape");
+            });
+        }
+    }
+
     fn fog() -> rustgis_engine::map::Rgba {
         rustgis_engine::map::Rgba::rgb(200, 210, 220)
     }
@@ -700,7 +769,7 @@ mod tests {
     fn extrusions_stand_up_on_the_drape() {
         use rustgis_engine::data::{Dataset, Geometry, GeometryType};
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(55.0);
         let mut ds = Dataset::new("blocks", GeometryType::Polygon, vec![]);
         let ring =
@@ -733,14 +802,14 @@ mod tests {
                 Coord::new(10.0, 48.5),
                 Coord::new(10.0, 20.0),
             ];
-            l.dataset.features.clear();
+            l.dataset.features.truncate_rows(0);
             l.dataset.push(Some(Geometry::Polygon(vec![vec![long]])), vec![]);
             l.touch_geometry();
         }
         let behind = rustgis_engine::geom::lonlat_to_merc(Coord::new(10.0, 20.0));
         assert!(m.camera.try_to_screen(behind, 800.0, 600.0).is_none(), "the first point is behind the eye");
         let mut d2 = TiltDrape::default();
-        assert!(d2.prepare(&ctx, &mut m, DrapeKey { rev: 1, sources: 0 }, 0, 800.0, 600.0, 1.0, 0.0));
+        assert!(d2.prepare(&ctx, &mut m, DrapeKey::new(1, 0), 0, 800.0, 600.0, 1.0, 0.0));
         assert!(d2.extrusions(rect, &m.camera, fog()).is_some_and(|mesh| mesh.is_valid() && !mesh.indices.is_empty()));
         // Its roof stands above its foot on screen.
         let foot = m.camera.to_screen(rustgis_engine::geom::lonlat_to_merc(Coord::new(10.0, 47.0)), 800.0, 600.0).1 as f32;
@@ -763,7 +832,7 @@ mod tests {
                 l.extrusion = Some(rustgis_engine::map::effects::Extrusion { height: 100_000.0, base, ..Default::default() });
             }
             let mut d = TiltDrape::default();
-            assert!(d.prepare(&ctx, &mut m, DrapeKey { rev: 0, sources: 0 }, 0, 800.0, 600.0, 1.0, 0.0));
+            assert!(d.prepare(&ctx, &mut m, DrapeKey::new(0, 0), 0, 800.0, 600.0, 1.0, 0.0));
             let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
             let mesh = d.extrusions(rect, &m.camera, fog()).expect("the block stands up");
             assert!(mesh.is_valid());
@@ -799,7 +868,7 @@ mod tests {
                     Some(rustgis_engine::map::effects::Extrusion { height: 100_000.0, base, shadows: true, ..Default::default() });
             }
             let mut d = TiltDrape::default();
-            assert!(d.prepare(&ctx, &mut m, DrapeKey { rev: 0, sources: 0 }, 0, 800.0, 600.0, 1.0, 0.0));
+            assert!(d.prepare(&ctx, &mut m, DrapeKey::new(0, 0), 0, 800.0, 600.0, 1.0, 0.0));
             let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
             let mesh = d.extrusions(rect, &m.camera, fog()).expect("the block stands up");
             mesh.vertices.len()
@@ -822,7 +891,7 @@ mod tests {
             l.selection = vec![0];
         }
         let mut d = TiltDrape::default();
-        assert!(d.prepare(&ctx, &mut m, DrapeKey { rev: 0, sources: 0 }, 0, 800.0, 600.0, 1.0, 0.0));
+        assert!(d.prepare(&ctx, &mut m, DrapeKey::new(0, 0), 0, 800.0, 600.0, 1.0, 0.0));
         let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let mesh = d.markers(rect, &m.camera, fog()).expect("the marker stands up");
         assert!(mesh.is_valid());
@@ -869,7 +938,7 @@ mod tests {
                 });
             }
             let mut d = TiltDrape::default();
-            assert!(d.prepare(&ctx, &mut m, DrapeKey { rev: 0, sources: 0 }, 0, 800.0, 600.0, 1.0, 0.0));
+            assert!(d.prepare(&ctx, &mut m, DrapeKey::new(0, 0), 0, 800.0, 600.0, 1.0, 0.0));
             let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
             let meshes = d.meshes(rect, &m.camera, 800.0, 600.0);
             assert!(!meshes.is_empty() && meshes.iter().all(|mesh| mesh.is_valid()));
@@ -887,7 +956,7 @@ mod tests {
     #[test]
     fn the_drape_covers_the_view_and_is_kept_while_it_does() {
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(60.0);
         let mut d = TiltDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
@@ -919,7 +988,7 @@ mod tests {
         assert!(covers(&m.camera, 800.0, 600.0, d.drape.as_ref().map(|d| &d.bands[..]).unwrap_or_default()));
         // A change to the map draws its drape at once.
         let built = d.drape.as_ref().map(|d| d.built);
-        let changed = DrapeKey { rev: 1, sources: 0 };
+        let changed = DrapeKey::new(1, 0);
         assert!(d.prepare(&ctx, &mut m, changed, 0, 800.0, 600.0, 1.0, 0.4));
         assert!(d.drape.as_ref().is_some_and(|d| d.key == changed && Some(d.built) != built));
     }
@@ -929,7 +998,7 @@ mod tests {
     #[test]
     fn a_turning_flat_map_keeps_its_drape() {
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(0.0);
         let mut d = TiltDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
@@ -957,7 +1026,7 @@ mod tests {
     fn a_turning_flat_map_keeps_the_markers_it_turns_to() {
         use rustgis_engine::data::{Dataset, Geometry, GeometryType};
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let (w, h) = (1600.0, 400.0);
         let mut m = tilted(0.0);
         m.camera.bearing = 0.5;
@@ -982,7 +1051,7 @@ mod tests {
     #[test]
     fn a_drape_that_cant_be_drawn_off_the_ui_thread_is_drawn_on_it() {
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(60.0);
         let mut d = TiltDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
@@ -995,7 +1064,7 @@ mod tests {
         }
         assert!(d.failed == Some(key));
         // A job for an earlier map change isn't waited for: the next prepare lets it go.
-        let other = DrapeKey { rev: 7, sources: 0 };
+        let other = DrapeKey::new(7, 0);
         let (release, held) = std::sync::mpsc::channel::<()>();
         assert!(d.start_with(&ctx, other, move || {
             let _ = held.recv();
@@ -1040,7 +1109,7 @@ mod tests {
                 let _ = g.recv_timeout(std::time::Duration::from_secs(30));
             }
         });
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(60.0);
         let mut d = TiltDrape::default();
         assert!(d.start_with(&ctx, key, || panic!("the renderer failed")));
@@ -1055,7 +1124,7 @@ mod tests {
     #[test]
     fn a_drape_that_cant_be_drawn_at_all_keeps_the_last() {
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(60.0);
         let mut d = TiltDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
@@ -1064,7 +1133,7 @@ mod tests {
         m.camera.pan_px(5_000.0, 0.0);
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.1), "the last drape stays");
         assert!(!d.busy());
-        let next = DrapeKey { rev: 1, sources: 0 };
+        let next = DrapeKey::new(1, 0);
         assert!(d.prepare(&ctx, &mut m, next, 0, 800.0, 600.0, 1.0, 0.2));
         assert!(covers(&m.camera, 800.0, 600.0, d.drape.as_ref().map(|d| &d.bands[..]).unwrap_or_default()), "a change draws again");
     }
@@ -1074,7 +1143,7 @@ mod tests {
     #[test]
     fn an_empty_drape_from_the_worker_is_drawn_again_for_the_view() {
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(60.0);
         let mut d = TiltDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
@@ -1090,7 +1159,7 @@ mod tests {
     #[test]
     fn a_resting_map_with_nothing_to_drape_isnt_drawn_again() {
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(60.0);
         let mut d = TiltDrape::default();
         let (copy, cam) = (m.clone(), m.camera);
@@ -1117,7 +1186,7 @@ mod tests {
     #[test]
     fn a_large_turning_view_stays_on_its_coarser_drape() {
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let (w, h, ppp) = (8000.0, 5000.0, 0.75);
         let mut m = tilted(0.0);
         m.camera.bearing = 0.5;
@@ -1137,7 +1206,7 @@ mod tests {
     #[test]
     fn an_older_drape_from_the_worker_doesnt_replace_a_newer_one() {
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(60.0);
         let mut d = TiltDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 1.0));
@@ -1154,7 +1223,7 @@ mod tests {
     #[test]
     fn an_empty_drape_for_a_view_left_since_doesnt_hold_up_the_next() {
         let ctx = egui::Context::default();
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut m = tilted(60.0);
         let mut d = TiltDrape::default();
         let (copy, cam) = (m.clone(), m.camera);

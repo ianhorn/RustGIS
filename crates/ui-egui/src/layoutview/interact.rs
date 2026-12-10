@@ -210,8 +210,9 @@ pub(super) fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response,
         })
     {
         app.layout.selected = layout.hit(p.0, p.1);
-        // A click on the element already selected brings back the pane closed over it.
-        if app.layout.selected.is_some_and(|id| app.layout.formatted == Some((li, id))) {
+        // A click on the element already selected brings back the pane closed over it (in the
+        // layout's window the pane is always there).
+        if !super::window::detached(app) && app.layout.selected.is_some_and(|id| app.layout.formatted == Some((layout.instance_id(), id))) {
             app.ui.open_right(crate::RightPane::Format);
         }
     }
@@ -294,14 +295,32 @@ pub(super) fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response,
             (Some(Drag::Move(_, start)), Some(end)) => {
                 // A press that hardly moved is a click, not a move.
                 if ((end.0 - start.0).abs() > 0.2 || (end.1 - start.1).abs() > 0.2)
-                    && let Some((id, (x, y, _, _), _, _)) = drag_landing(&app.layout, ui, layout, s, end)
+                    && let Some((id, (x, y, w, h), _, _)) = drag_landing(&app.layout, ui, layout, s, end)
                 {
-                    let _ = app.run("layout.update", json!({"layout": li, "element": id, "x": x, "y": y}));
+                    // An anchored element's drop is a place on its frame's map: its anchor moves,
+                    // not its box, and one dropped where the frame shows no place stays.
+                    let moved = match layout.element(id).filter(|e| e.anchor.is_some()) {
+                        Some(e) => anchor_at(layout, &app.session.project.maps, e, (x + w / 2.0, y + h / 2.0)),
+                        None => Some(json!({"x": x, "y": y})),
+                    };
+                    if let Some(mut p) = moved {
+                        p["layout"] = json!(li);
+                        p["element"] = json!(id);
+                        let _ = app.run("layout.update", p);
+                    } else {
+                        say_no_place(&mut app.session);
+                    }
                 }
             }
             (Some(Drag::Resize(..)), Some(end)) => {
                 if let Some((id, (x, y, w, hh), _, _)) = drag_landing(&app.layout, ui, layout, s, end) {
-                    let _ = app.run("layout.update", json!({"layout": li, "element": id, "x": x, "y": y, "w": w, "h": hh}));
+                    // An anchored element is sized about its anchor: its box isn't moved.
+                    let p = if layout.element(id).is_some_and(|e| e.anchor.is_some()) {
+                        json!({"layout": li, "element": id, "w": w, "h": hh})
+                    } else {
+                        json!({"layout": li, "element": id, "x": x, "y": y, "w": w, "h": hh})
+                    };
+                    let _ = app.run("layout.update", p);
                 }
             }
             (Some(Drag::NewGuide(v)), _) => {
@@ -359,24 +378,20 @@ pub(super) fn zoom_frame(app: &mut RustGisApp, layout: &Layout, li: usize, id: u
     let Some(m) = app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)) else { return };
     let cam = frame_camera(m, *center, *scale, *bearing, *pitch);
     let new_scale = (scale * k).clamp(MIN_FRAME_SCALE, MAX_FRAME_SCALE);
-    // A turned or tilted frame zooms as the map view does, about the anchor.
-    if cam.bearing != 0.0 || cam.pitch != 0.0 {
-        let (w, h) = (e.w * PT_PER_MM, e.h * PT_PER_MM);
-        let mut c = cam;
-        c.zoom_at(*scale / new_scale, (ax - e.x) * PT_PER_MM, (ay - e.y) * PT_PER_MM, w, h);
-        if let Some(ll) = m.to_lonlat(c.center) {
-            let _ = app.run("layout.update", json!({"layout": li, "element": id, "scale": new_scale, "center": [ll.x, ll.y]}));
-        }
-        return;
-    }
-    // The anchor's offset from the frame's centre, in points; times the resolution, map units.
-    let (px, py) = ((ax - (e.x + e.w / 2.0)) * PT_PER_MM, -(ay - (e.y + e.h / 2.0)) * PT_PER_MM);
-    let target = rustgis_engine::geom::Coord::new(cam.center.x + px * cam.res, cam.center.y + py * cam.res);
+    let (w, h) = (e.w * PT_PER_MM, e.h * PT_PER_MM);
+    let (sx, sy) = ((ax - e.x) * PT_PER_MM, (ay - e.y) * PT_PER_MM);
+    // Over the sky of a tilted frame, about the centre.
+    let (sx, sy) = if cam.try_to_map(sx, sy, w, h).is_some() { (sx, sy) } else { (w / 2.0, h / 2.0) };
+    let target = cam.to_map(sx, sy, w, h);
+    // At fixed bearing/pitch and screen position, the ground offset scales with resolution.
+    // These offsets let the same latitude solve keep a rotated or tilted anchor fixed too.
+    let (px, py) = ((target.x - cam.center.x) / cam.res, (target.y - cam.center.y) / cam.res);
     // Centre the frame so the anchor's map point stays put. The resolution for a scale depends on
     // the centre's latitude (Web Mercator stretches away from the equator), so solve for the
     // centre's y by Newton's method, then place x with the resolution there.
-    let res_at =
-        |x: f64, y: f64| m.to_lonlat(rustgis_engine::geom::Coord::new(x, y)).map(|ll| frame_camera(m, ll, new_scale, 0.0, 0.0).res);
+    let res_at = |x: f64, y: f64| {
+        m.to_lonlat(rustgis_engine::geom::Coord::new(x, y)).map(|ll| frame_camera(m, ll, new_scale, cam.bearing, cam.pitch).res)
+    };
     let mut cx = cam.center.x;
     let mut cy = target.y - py * cam.res * new_scale / scale;
     for _ in 0..3 {
@@ -396,7 +411,16 @@ pub(super) fn zoom_frame(app: &mut RustGisApp, layout: &Layout, li: usize, id: u
         let Some(r) = res_at(cx, cy) else { return };
         cx = target.x - px * r;
     }
-    let Some(ll) = m.to_lonlat(rustgis_engine::geom::Coord::new(cx, cy)) else { return };
+    let mut center = rustgis_engine::geom::Coord::new(cx, cy);
+    if cam.bearing != 0.0 || cam.pitch != 0.0 {
+        // Retain the turned frame's map-boundary clamp. Its map-view resolution limit is
+        // irrelevant here: only the centre is saved, and a frame may be coarser (#3362).
+        let mut c = cam;
+        c.center = center;
+        c.clamp();
+        center = c.center;
+    }
+    let Some(ll) = m.to_lonlat(center) else { return };
     let _ = app.run("layout.update", json!({"layout": li, "element": id, "scale": new_scale, "center": [ll.x, ll.y]}));
 }
 

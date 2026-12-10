@@ -158,9 +158,45 @@ pub(crate) fn load_into(l: &mut Layer) -> Result<Unread, String> {
     l.dataset = ds;
     l.dataset.windowed = false;
     l.source = None;
-    l.selection = l.dataset.features.iter().enumerate().filter(|(_, f)| selected.contains(&f.id)).map(|(i, _)| i).collect();
+    l.selection = l.dataset.features.rows().enumerate().filter(|(_, f)| selected.contains(&f.id())).map(|(i, _)| i).collect();
     l.touch_geometry();
     Ok(Unread::of(name, unread))
+}
+
+/// Local files a whole read can open. Only bound readers can run without asking under Full access.
+/// An in-memory layer can retain an original filename as provenance without reading it again.
+pub(super) fn file_places(l: &Layer) -> Option<Vec<std::path::PathBuf>> {
+    let Some(source) = &l.source else { return Some(Vec::new()) };
+    if source.gdal.is_some() || source.duckdb.is_some() {
+        return None;
+    }
+    if let Some(path) = source.path.as_deref() {
+        if rustgis_data::source::is_remote_name(path) {
+            return Some(Vec::new());
+        }
+        return direct_file_places(std::path::Path::new(path));
+    }
+    source.embedded.as_ref().map(|_| Vec::new())
+}
+
+/// Readers with a single file or a fixed set of companion paths.
+pub(super) fn direct_file_places(path: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+    use rustgis_data::formats::{LinkedFiles, by_extension};
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match by_extension(&ext)?.linked_files {
+        LinkedFiles::Single => Some(vec![path.to_path_buf()]),
+        LinkedFiles::GeoPackage => Some(super::gpkg::file_places(path)),
+        LinkedFiles::Unbound => None,
+    }
+}
+
+/// Like the executor, a whole read selects the given layer or the session default.
+pub(super) fn read_inputs(s: &super::InputContext<'_>, p: &serde_json::Value) -> Result<super::Inputs, String> {
+    let mut inputs = super::Inputs::single_layer(s, p)?;
+    if let Some(layer) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)) {
+        inputs.file_places = file_places(layer);
+    }
+    Ok(inputs)
 }
 
 /// The notice, with its code, that `unread` rows of `layer`'s source couldn't be read and are left
@@ -184,7 +220,7 @@ pub(crate) fn layers_read_whole<'a>(s: &super::InputContext<'a>, command: &str, 
         "dl.train" | "dl.classify" | "raster.classifySupervised" => {
             super::ps(params, "training").and_then(|n| s.map().layer_by_name(n)).into_iter().collect()
         }
-        "labels.convert" => s.layer_id(params).ok().and_then(|id| s.map().layer(id)).into_iter().collect(),
+        "labels.convert" | "share.exportLayer" => s.layer_id(params).ok().and_then(|id| s.map().layer(id)).into_iter().collect(),
         "report.export" => super::report::index(s, params)
             .map(|i| super::report::reported_layers(s, i))
             .unwrap_or_default()

@@ -757,7 +757,7 @@ fn geopackage_edit_dialogs_refuse_map_and_project_identity_changes() {
                 let index = other.active_map;
                 let layer = other.maps[index].layer_mut(id).unwrap();
                 layer.gpkg.as_mut().unwrap().path = b.to_string_lossy().into_owned();
-                layer.dataset.features[0].attrs[0] = Value::Text("B pending".into());
+                layer.dataset.features.set_value(0, 0, Value::Text("B pending".into()));
                 let mut session = rustgis_engine::Session::new(other);
                 session.run("project.saveAs", &json!({"path": project})).unwrap();
             } else {
@@ -1586,13 +1586,13 @@ fn the_active_view_tab_scrolls_into_view_however_it_is_activated() {
     h.state_mut().run("layout.activate", json!({"name": "Tab Layout 2"})).unwrap();
     settle(&mut h);
     assert!(view_tab_in_sight(&h, "Tab Layout 2"));
-    // ModelBuilder's tab, after the layouts.
+    // Model Designer's tab, after the layouts.
     activate_world(&mut h);
-    h.state_mut().run("ui.modelBuilder", json!(null)).unwrap();
+    h.state_mut().run("ui.modelDesigner", json!(null)).unwrap();
     settle(&mut h);
     let model = h.state().mb.name.trim().to_string();
-    assert!(!model.is_empty() && view_tab_in_sight(&h, &model), "ModelBuilder's tab {model:?}");
-    h.state_mut().run("ui.modelBuilder", json!({"close": true})).unwrap();
+    assert!(!model.is_empty() && view_tab_in_sight(&h, &model), "Model Designer's tab {model:?}");
+    h.state_mut().run("ui.modelDesigner", json!({"close": true})).unwrap();
     // A new map, and a copy of one, come into view.
     activate_world(&mut h);
     h.state_mut().run("map.new", json!({"name": "Tab Map 10"})).unwrap();
@@ -1716,7 +1716,7 @@ fn layout_names(h: &egui_kittest::Harness<'_, RustGisApp>) -> Vec<String> {
 }
 
 /// Dragging a map or layout tab to another place changes the project's order in one undo step;
-/// maps stay among maps and layouts among layouts, ModelBuilder's tab doesn't move, and a click
+/// maps stay among maps and layouts among layouts, Model Designer's tab doesn't move, and a click
 /// still opens a tab (#2802).
 #[test]
 fn dragging_a_view_tab_reorders_maps_or_layouts_in_one_undo_step() {
@@ -1762,8 +1762,8 @@ fn dragging_a_view_tab_reorders_maps_or_layouts_in_one_undo_step() {
     strip_tab(&h, "M2").click();
     settle(&mut h);
     assert_eq!(active_view(&h), "M2");
-    // ModelBuilder's tab doesn't move.
-    h.state_mut().run("ui.modelBuilder", json!(null)).unwrap();
+    // Model Designer's tab doesn't move.
+    h.state_mut().run("ui.modelDesigner", json!(null)).unwrap();
     settle(&mut h);
     let model = h.state().mb.name.clone();
     let depth = h.state().session.undo_depth();
@@ -2696,6 +2696,437 @@ fn saved_sources_from_a_newer_version_survive_recording_a_recent_one() {
             assert_eq!(stored["recent"][1]["opened"], 3);
         }
     }
+}
+
+/// Two windows of the desktop app keep the same data sources: each one's save reads what is
+/// stored again and lays its own changes over it, so neither writes over the other's favorites,
+/// and a source one removes stays removed.
+type PrefStore = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
+type PrefOutcomes = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<rustgis_ui_egui::PrefUpdate>>>;
+
+/// A desktop window over a shared preferences store, its saves going through `update_pref`
+/// as the desktop's do. `outcomes` scripts saves that don't happen (busy, failed), in turn.
+fn window_over(store: &PrefStore, outcomes: &PrefOutcomes) -> RustGisApp {
+    use rustgis_ui_egui::PrefUpdate;
+    let (load, update, outcomes) = (store.clone(), store.clone(), outcomes.clone());
+    let services = rustgis_ui_egui::Services {
+        load_pref: Some(Box::new(move |k| load.lock().unwrap().get(k).cloned())),
+        save_pref: Some(Box::new(|k, _| assert_ne!(k, "data_sources", "the desktop saves data sources through update_pref"))),
+        update_pref: Some(Box::new(move |k, value| {
+            if let Some(outcome) = outcomes.lock().unwrap().pop_front() {
+                return outcome;
+            }
+            let mut store = update.lock().unwrap();
+            match value(store.get(k).map(String::as_str)) {
+                Some(next) => {
+                    store.insert(k.to_string(), next);
+                    PrefUpdate::Saved
+                }
+                None => PrefUpdate::Unchanged,
+            }
+        })),
+        ..Default::default()
+    };
+    RustGisApp::with_sample().with_services(services)
+}
+
+fn stored_favorites(store: &PrefStore) -> Vec<String> {
+    let text = store.lock().unwrap()["data_sources"].clone();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v["favourites"].as_array().unwrap().iter().map(|f| f["address"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn two_windows_keep_each_others_data_sources() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([(
+        "data_sources".to_string(),
+        json!({"favourites": [{"kind": "file", "name": "Old", "address": "/old.csv"}]}).to_string(),
+    )])));
+    let outcomes = PrefOutcomes::default();
+    let window = || window_over(&store, &outcomes);
+    let favorite = |address: &str| json!({"kind": "file", "address": address});
+    let (mut a, mut b) = (window(), window());
+    a.run("sources.favourite", favorite("/a.csv")).unwrap();
+    b.run("sources.favourite", favorite("/b.csv")).unwrap();
+    let stored = || stored_favorites(&store);
+    // Each window's own additions come first, as reading the stored ones put them.
+    assert_eq!(stored(), ["/b.csv", "/a.csv", "/old.csv"]);
+    a.run("sources.remove", json!({"list": "favourites", "kind": "file", "address": "/old.csv"})).unwrap();
+    b.run("sources.favourite", favorite("/b2.csv")).unwrap();
+    assert_eq!(stored(), ["/b.csv", "/a.csv", "/b2.csv"]);
+    // The window that saved last lists the other's favorites too.
+    let listed: Vec<_> = b.session.sources.favourites.iter().map(|f| f.address.as_str()).collect();
+    assert_eq!(listed, ["/b.csv", "/a.csv", "/b2.csv"]);
+
+    // The stored sources removed or reset: the next save writes the window's whole list, not
+    // only the source it just added.
+    for reset in [None, Some(String::new())] {
+        match reset {
+            None => drop(store.lock().unwrap().remove("data_sources")),
+            Some(empty) => drop(store.lock().unwrap().insert("data_sources".into(), empty)),
+        }
+        let before: Vec<_> = b.session.sources.favourites.iter().map(|f| f.address.clone()).collect();
+        b.run("sources.favourite", favorite("/after.csv")).unwrap();
+        assert_eq!(stored(), [before, vec!["/after.csv".to_string()]].concat());
+        b.run("sources.favourite", json!({"kind": "file", "address": "/after.csv", "on": false})).unwrap();
+    }
+}
+
+/// A save of the data sources that doesn't happen (another copy busy, the file failing, the
+/// stored sources unreadable) loses nothing: the changes stay to save and are tried again
+/// later, without waiting, and the window's other sources stay with them.
+#[test]
+fn a_data_sources_save_that_does_not_happen_is_tried_again() {
+    use rustgis_ui_egui::PrefUpdate;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let stored = json!({"favourites": [{"kind": "file", "name": "", "address": "/kept.csv"}]}).to_string();
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), stored)])));
+    let outcomes = PrefOutcomes::default();
+    let mut app = window_over(&store, &outcomes);
+    let favorite = |address: &str| json!({"kind": "file", "address": address});
+    for outcome in [PrefUpdate::Busy, PrefUpdate::Failed] {
+        outcomes.lock().unwrap().push_back(outcome);
+        let address = format!("/{outcome:?}.csv");
+        let started = std::time::Instant::now();
+        app.run("sources.favourite", favorite(&address)).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "a save never waits");
+        assert!(!stored_favorites(&store).contains(&address), "{outcome:?}: not saved yet");
+        // Tried again once its wait is over (a quarter second busy, a second after a failure).
+        std::thread::sleep(std::time::Duration::from_millis(1100)); // test-wait: the retry delay the save sets
+        app.run("sources.list", json!({})).unwrap();
+        let listed = stored_favorites(&store);
+        assert!(listed.contains(&address) && listed.contains(&"/kept.csv".to_string()), "{outcome:?}: {listed:?}");
+    }
+    // Unreadable stored sources are never written over: the change waits, and is saved once
+    // they can be read again.
+    store.lock().unwrap().insert("data_sources".into(), "[\"not\", \"an object\"]".into());
+    app.run("sources.favourite", favorite("/waits.csv")).unwrap();
+    assert_eq!(store.lock().unwrap()["data_sources"], "[\"not\", \"an object\"]");
+    let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(said.iter().filter(|t| t.contains("couldn't be read")).count(), 1, "{said:?}");
+    store.lock().unwrap().remove("data_sources");
+    std::thread::sleep(std::time::Duration::from_millis(1100)); // test-wait: the retry delay the save sets
+    app.run("sources.list", json!({})).unwrap();
+    assert!(stored_favorites(&store).contains(&"/waits.csv".to_string()));
+}
+
+/// What can't be used of the stored data sources is said once a kind while as much is affected,
+/// and again when more is (another window stored more of it); a save that refuses to write over
+/// unreadable stored sources says so, though the same was said when they were read.
+#[test]
+fn data_sources_notices_are_said_again_only_for_more() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let newer = |n: usize| {
+        let rows: Vec<_> = (0..n).map(|i| json!({"kind": "file", "name": "", "address": format!("/{i}.csv"), "opened": i})).collect();
+        json!({"favourites": rows}).to_string()
+    };
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), newer(1))])));
+    let mut app = window_over(&store, &PrefOutcomes::default());
+    let favorite = |address: &str| json!({"kind": "file", "address": address});
+    let unknown = |app: &RustGisApp| -> Vec<String> {
+        let said = app.session.notices_since(0);
+        said.iter().map(|n| n.text.clone()).filter(|t| t.contains("settings this version doesn't know")).collect()
+    };
+    // Read, then saved over the same: said once.
+    app.run("sources.favourite", favorite("/a.csv")).unwrap();
+    store.lock().unwrap().insert("data_sources".into(), newer(1));
+    app.run("sources.favourite", favorite("/a2.csv")).unwrap();
+    assert_eq!(unknown(&app).len(), 1, "{:?}", unknown(&app));
+    // Another window stored more of it: said again, with the new count.
+    store.lock().unwrap().insert("data_sources".into(), newer(3));
+    app.run("sources.favourite", favorite("/b.csv")).unwrap();
+    let said = unknown(&app);
+    assert!(said.len() == 2 && said[1].starts_with("3 saved data sources"), "{said:?}");
+    // The other window's list wins for what this one didn't change (it dropped /a.csv, /a2.csv).
+    assert_eq!(stored_favorites(&store), ["/0.csv", "/1.csv", "/2.csv", "/b.csv"]);
+
+    // Unreadable when read and still when saved over: said both times.
+    let bad = "[\"not\", \"an object\"]".to_string();
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), bad.clone())])));
+    let mut app = window_over(&store, &PrefOutcomes::default());
+    app.run("sources.favourite", favorite("/c.csv")).unwrap();
+    let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(said.iter().filter(|t| t.contains("couldn't be read")).count(), 2, "{said:?}");
+    assert_eq!(store.lock().unwrap()["data_sources"], bad);
+}
+
+#[test]
+fn replaced_source_details_report_one_coded_loss() {
+    use rustgis_engine::data::loss::LossCode;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let config = |kind: &str| json!({"kind": "service", "name": "Service", "address": "https://h/wms", "extra": {"type": kind}});
+    let mut stored = config("wms");
+    stored["extra"]["layers"] = json!(["roads"]);
+    let newer = json!({"saved": [stored]}).to_string();
+    let empty = json!({"saved": []}).to_string();
+    for (load_first, initial, update, kind, expected) in [
+        (false, &newer, None, "wmts", 1),
+        (true, &newer, None, "wmts", 1),
+        (true, &empty, Some(&newer), "wmts", 1),
+        (true, &newer, None, "wms", 0),
+    ] {
+        let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), initial.clone())])));
+        let mut app = window_over(&store, &PrefOutcomes::default());
+        if load_first {
+            app.run("sources.list", json!({})).unwrap();
+        }
+        if let Some(update) = update {
+            store.lock().unwrap().insert("data_sources".into(), update.clone());
+        }
+        app.run("sources.save", config(kind)).unwrap();
+        let losses: Vec<_> =
+            app.session.notices_since(0).iter().filter(|notice| notice.loss() == Some(LossCode::DroppedSourceDetails)).collect();
+        assert_eq!(losses.len(), expected, "load_first={load_first} kind={kind} fresh={}: {losses:?}", update.is_some());
+        for loss in losses {
+            assert!(loss.text.contains("1 saved data source because"), "{loss:?}");
+        }
+        let saved: serde_json::Value = serde_json::from_str(&store.lock().unwrap()["data_sources"]).unwrap();
+        assert_eq!(saved["saved"][0]["extra"]["type"], kind);
+        assert_eq!(saved["saved"][0]["extra"]["layers"].is_array(), kind == "wms");
+    }
+}
+
+#[test]
+fn adopting_recent_source_details_reports_only_discarded_details() {
+    use rustgis_engine::data::loss::LossCode;
+    use rustgis_engine::sources::{MAX_RECENT, Source};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let mut rows: Vec<_> = (0..MAX_RECENT).map(|i| json!({"kind": "file", "name": "", "address": format!("/{i}.csv")})).collect();
+    let address = "https://h/wms";
+    rows.push(json!({"kind": "service", "name": "Service", "address": address, "extra": {"type": "wms", "layers": ["roads"]}}));
+    let stored = json!({"recent": rows}).to_string();
+    for (concurrent, kind, expected) in [(false, "wmts", 1), (false, "wms", 0), (true, "wmts", 1), (true, "wms", 0)] {
+        let initial = if concurrent { "{}".to_string() } else { stored.clone() };
+        let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), initial)])));
+        let mut app = window_over(&store, &PrefOutcomes::default());
+        app.run("sources.list", json!({})).unwrap();
+        if concurrent {
+            store.lock().unwrap().insert("data_sources".into(), stored.clone());
+        }
+        app.session.note_source(Source {
+            kind: "service".into(),
+            name: "Service".into(),
+            address: address.into(),
+            extra: json!({"type": kind}),
+        });
+        app.run("sources.list", json!({})).unwrap();
+        let count = app.session.notices_since(0).iter().filter(|notice| notice.loss() == Some(LossCode::DroppedSourceDetails)).count();
+        assert_eq!(count, expected, "{kind} concurrent={concurrent}");
+        let saved: serde_json::Value = serde_json::from_str(&store.lock().unwrap()["data_sources"]).unwrap();
+        assert_eq!(saved["recent"][0]["extra"]["type"], kind);
+        assert_eq!(saved["recent"][0]["extra"]["layers"].is_array(), kind == "wms");
+    }
+}
+
+/// As the app closes, data sources left to save are tried again whatever the retry delay,
+/// waiting a little while another copy keeps the preferences busy; what still can't be saved
+/// is said.
+#[test]
+fn data_sources_left_to_save_are_saved_at_exit() {
+    use rustgis_ui_egui::PrefUpdate;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), json!({"favourites": []}).to_string())])));
+    let outcomes = PrefOutcomes::default();
+    let mut app = window_over(&store, &outcomes);
+    outcomes.lock().unwrap().extend([PrefUpdate::Busy, PrefUpdate::Busy]);
+    app.run("sources.favourite", json!({"kind": "file", "address": "/exit.csv"})).unwrap();
+    assert!(stored_favorites(&store).is_empty());
+    // The retry delay hasn't passed; at exit it is tried anyway, through one more busy answer.
+    app.save_prefs_at_exit(std::time::Duration::from_millis(1500));
+    assert_eq!(stored_favorites(&store), ["/exit.csv"]);
+    // Still busy at the end of the wait: said, not lost silently.
+    outcomes.lock().unwrap().extend(std::iter::repeat_n(PrefUpdate::Busy, 1000));
+    app.run("sources.favourite", json!({"kind": "file", "address": "/late.csv"})).unwrap();
+    app.save_prefs_at_exit(std::time::Duration::from_millis(1500));
+    let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("weren't saved as RustGIS closed")), "{said:?}");
+    assert!(!stored_favorites(&store).contains(&"/late.csv".to_string()));
+}
+
+/// A refusal said, then a save that happens, then a refusal again: said again. At exit, data
+/// sources that weren't saved because the stored ones can't be read say so, and settings left
+/// because writing them failed say that, not that another copy was busy.
+#[test]
+fn refusals_after_a_save_and_why_at_exit_are_said() {
+    use rustgis_ui_egui::PrefUpdate;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), json!({"favourites": []}).to_string())])));
+    let outcomes = PrefOutcomes::default();
+    let mut app = window_over(&store, &outcomes);
+    let refusals =
+        |app: &RustGisApp| app.session.notices_since(0).iter().filter(|n| n.text.contains("a newer RustGIS saved them in a form")).count();
+    outcomes.lock().unwrap().push_back(PrefUpdate::Refused);
+    app.run("sources.favourite", json!({"kind": "file", "address": "/one.csv"})).unwrap();
+    assert_eq!(refusals(&app), 1);
+    app.run("sources.favourite", json!({"kind": "file", "address": "/two.csv"})).unwrap();
+    assert!(stored_favorites(&store).contains(&"/two.csv".to_string()));
+    outcomes.lock().unwrap().push_back(PrefUpdate::Refused);
+    app.run("sources.favourite", json!({"kind": "file", "address": "/three.csv"})).unwrap();
+    assert_eq!(refusals(&app), 2, "said again after a save");
+
+    let bad = "[\"not\", \"an object\"]".to_string();
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), bad)])));
+    let mut app = window_over(&store, &PrefOutcomes::default());
+    app.services.retry_prefs = Some(Box::new(|_| Some(rustgis_ui_egui::PrefsLeft::Failed)));
+    app.run("sources.favourite", json!({"kind": "file", "address": "/x.csv"})).unwrap();
+    app.save_prefs_at_exit(std::time::Duration::from_millis(100));
+    let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("weren't saved as RustGIS closed: the stored sources couldn't be read")), "{said:?}");
+    assert!(
+        said.iter().any(|t| t.contains("Some settings changed in this session weren't saved as RustGIS closed: they couldn't be written")),
+        "{said:?}"
+    );
+}
+
+/// A setting left to save by a save during `ui` (a pane's toggle, while another copy saves) is
+/// tried again in that frame's `ui`, not only at the next frame's `logic`, which an idle window
+/// might never draw; then not again until its backoff has passed.
+#[test]
+fn a_setting_left_to_save_during_ui_is_retried_after_it() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let store: PrefStore = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let mut app = window_over(&store, &PrefOutcomes::default());
+    let pending = Arc::new(AtomicBool::new(false));
+    let tried = Arc::new(AtomicUsize::new(0));
+    let (left, count) = (pending.clone(), tried.clone());
+    app.services.retry_prefs = Some(Box::new(move |_| {
+        if !left.load(Ordering::SeqCst) {
+            return None;
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        Some(rustgis_ui_egui::PrefsLeft::Busy)
+    }));
+    let during_ui = Arc::new(AtomicBool::new(false));
+    let during = during_ui.clone();
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).with_max_steps(64).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            // A pane's save while the window draws, after `logic`'s look.
+            if during.load(Ordering::SeqCst) {
+                pending.store(true, Ordering::SeqCst);
+            }
+            app.ui(ui);
+        },
+        app,
+    );
+    // The first frames only install fonts.
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(tried.load(Ordering::SeqCst), 0, "nothing left: nothing tried");
+    during_ui.store(true, Ordering::SeqCst);
+    h.step();
+    assert_eq!(tried.load(Ordering::SeqCst), 1, "left during ui: tried after it");
+    h.step();
+    assert_eq!(tried.load(Ordering::SeqCst), 1, "not again before its backoff");
+}
+
+/// The data sources and the other settings share one deadline at exit: however long the data
+/// sources wait for another copy, the other settings get only what is left of it, and what
+/// isn't saved of either is said.
+#[test]
+fn settings_left_to_save_share_one_deadline_at_exit() {
+    use rustgis_ui_egui::PrefUpdate;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), json!({"favourites": []}).to_string())])));
+    let outcomes = PrefOutcomes::default();
+    let mut app = window_over(&store, &outcomes);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let log = given.clone();
+    app.services.retry_prefs = Some(Box::new(move |wait| {
+        log.lock().unwrap().push(wait);
+        Some(rustgis_ui_egui::PrefsLeft::Busy)
+    }));
+    outcomes.lock().unwrap().extend(std::iter::repeat_n(PrefUpdate::Busy, 1000));
+    app.run("sources.favourite", json!({"kind": "file", "address": "/x.csv"})).unwrap();
+    let wait = std::time::Duration::from_millis(400);
+    let started = std::time::Instant::now();
+    app.save_prefs_at_exit(wait);
+    assert!(started.elapsed() < wait + std::time::Duration::from_millis(300), "{:?}", started.elapsed());
+    let given = given.lock().unwrap().last().copied();
+    assert!(given.is_some_and(|g| g < std::time::Duration::from_millis(100)), "the rest of the one deadline: {given:?}");
+    let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("data sources changed in this session weren't saved")), "{said:?}");
+    assert!(said.iter().any(|t| t.contains("Some settings changed in this session weren't saved")), "{said:?}");
+}
+
+/// What a save's fresh read of the stored sources leaves out is said, though more was said
+/// before: a password another window stored since is said at its own count; a save over what this
+/// window wrote says nothing again.
+#[test]
+fn secrets_another_window_stored_since_are_said_again() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let row = |address: &str, key: &str| json!({"kind": "file", "name": "", "address": address, key: "hidden"});
+    let stored = json!({"favourites": [row("/a.csv", "password"), row("/b.csv", "password")]}).to_string();
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), stored)])));
+    let mut app = window_over(&store, &PrefOutcomes::default());
+    let said = |app: &RustGisApp| -> Vec<String> {
+        app.session
+            .notices_since(0)
+            .iter()
+            .filter(|n| n.text.contains("a password, key or token: not kept"))
+            .map(|n| n.text.clone())
+            .collect()
+    };
+    app.run("sources.favourite", json!({"kind": "file", "address": "/c.csv"})).unwrap();
+    // Said once by the first read; the first save, over what that read found, doesn't say it again.
+    assert_eq!(said(&app).iter().filter(|t| t.starts_with("2 values")).count(), 1, "{:?}", said(&app));
+    assert_eq!(said(&app).len(), 1, "{:?}", said(&app));
+    // Another window stores one more with a key.
+    {
+        let mut store = store.lock().unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&store["data_sources"]).unwrap();
+        v["favourites"].as_array_mut().unwrap().push(row("/d.csv", "api_key"));
+        store.insert("data_sources".into(), v.to_string());
+    }
+    let before = said(&app).len();
+    app.run("sources.favourite", json!({"kind": "file", "address": "/e.csv"})).unwrap();
+    let now = said(&app);
+    assert_eq!(now.len(), before + 1, "{now:?}");
+    assert!(now.last().is_some_and(|t| t.starts_with("1 value ")), "{now:?}");
+    // Over what this window wrote: nothing new, nothing said.
+    app.run("sources.favourite", json!({"kind": "file", "address": "/f.csv"})).unwrap();
+    assert_eq!(said(&app).len(), before + 1, "{:?}", said(&app));
+    let mut kept = stored_favorites(&store);
+    kept.sort();
+    assert_eq!(kept, ["/a.csv", "/b.csv", "/c.csv", "/d.csv", "/e.csv", "/f.csv"]);
+}
+
+/// A data sources save refused because a newer RustGIS stored them in a form this version can't
+/// read is said once and not tried again on a timer, only after another change here.
+#[test]
+fn a_refused_data_sources_save_is_not_retried() {
+    use rustgis_ui_egui::PrefUpdate;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), json!({"favourites": []}).to_string())])));
+    let outcomes = PrefOutcomes::default();
+    let mut app = window_over(&store, &outcomes);
+    outcomes.lock().unwrap().push_back(PrefUpdate::Refused);
+    app.run("sources.favourite", json!({"kind": "file", "address": "/a.csv"})).unwrap();
+    // Well past any retry delay, nothing is tried: a try now would find the store free and save.
+    std::thread::sleep(std::time::Duration::from_millis(1100)); // test-wait: past the longest first retry delay
+    app.run("sources.list", json!({})).unwrap();
+    assert!(stored_favorites(&store).is_empty());
+    let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(said.iter().filter(|t| t.contains("a newer RustGIS saved them")).count(), 1, "{said:?}");
+    // Another change here tries again.
+    app.run("sources.favourite", json!({"kind": "file", "address": "/b.csv"})).unwrap();
+    assert_eq!(stored_favorites(&store), ["/a.csv", "/b.csv"]);
 }
 
 /// Saved connections from a newer RustGIS (#1405): a preference of a newer version is said, isn't
@@ -4794,7 +5225,7 @@ fn dialogs_can_be_moved() {
     assert!((after.left_top() - (before.left_top() + (to - from))).length() < 2.0, "{before:?} → {after:?}");
 }
 
-/// "Let your Agents Control RustGIS", in the AI Assistant settings: ticking it starts the relay,
+/// "Let your Agents Control RustGIS", in the assistant's "Connect my agent" view: ticking it starts the relay,
 /// lets attached agents use files and the network, shows what an agent needs to connect and is
 /// remembered; unticking it stops the relay.
 #[cfg(not(target_arch = "wasm32"))]
@@ -4809,9 +5240,8 @@ fn letting_agents_control_rustgis_starts_the_relay_and_shows_how_to_connect() {
             s.push((k.to_string(), v.to_string()));
         }
     }));
-    app.run("ui.pane.assistant", json!({})).expect("opens the assistant");
-    // The connection instructions expand below the checkbox: keep the settings above the
-    // bottom composer so both pointer clicks reach the checkbox.
+    app.run("ui.pane.assistant", json!({"connect": true})).expect("opens the assistant");
+    // A tall window, so the instructions below the checkbox are all laid out.
     let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 2000.0)).with_max_steps(64).build_ui_state(
         |ui, app: &mut RustGisApp| {
             let ctx = ui.ctx().clone();
@@ -4820,10 +5250,7 @@ fn letting_agents_control_rustgis_starts_the_relay_and_shows_how_to_connect() {
         },
         app,
     );
-    // The first frame loads the assistant's settings and closes the form when they're complete (a
-    // key in the environment): open it after that.
     h.step();
-    h.state_mut().assistant.settings = true;
     h.step();
     assert!(h.state().relay.is_none(), "off until the user turns it on");
     assert!(h.query_by_label("Add this MCP server to your agent:").is_none(), "nothing to connect to while it's off");
@@ -4888,13 +5315,13 @@ fn agents_on_this_computer_switches_tick_and_stick() {
     h.get_by_label("Let the assistant hand tasks to agents on this computer").click();
     h.step();
     h.step();
-    h.get_by_label("Approve agents' actions without asking").click();
+    h.get_by_label("Full access").click();
     h.step();
     h.step();
     let s = saved.lock().unwrap().clone();
     assert!(s.iter().any(|(k, v)| k == "assistant_local_agents" && v == "on"), "{s:?}");
-    assert!(s.iter().any(|(k, v)| k == "assistant_agents_auto" && v == "on"), "the override didn't take: {s:?}");
-    assert!(h.query_by_label("Agents then run commands, change files and use the web on this computer without asking you.").is_some());
+    assert!(!s.iter().any(|(k, _)| k == "assistant_agent_windows_access"), "full access lasts until RustGIS closes: {s:?}");
+    assert!(h.query_by_label("The agent's requests that offer a one-time approval are allowed automatically.").is_some());
 }
 
 #[path = "../../../tests/support/ogc_server.rs"]
@@ -5494,6 +5921,676 @@ fn a_selected_text_is_dragged_on_the_map() {
     assert_eq!(h.state().session.undo_label(), Some("Edit Graphic"));
 }
 
+/// A rectangle graphic around the middle of the map, selected when `select` (else with nothing
+/// selected in its layer): its layer and row, and the screen point of its centre.
+fn selected_rectangle(h: &mut egui_kittest::Harness<'_, RustGisApp>, select: bool) -> ((u32, usize), egui::Pos2) {
+    h.step();
+    let map = h.state().session.map();
+    let c = map.to_lonlat(map.camera.center).unwrap();
+    let r = h
+        .state_mut()
+        .run("graphics.add", json!({"shape": "rectangle", "points": [[c.x - 10.0, c.y - 6.0], [c.x + 10.0, c.y + 6.0]]}))
+        .unwrap();
+    let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+    if select {
+        h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+    } else {
+        h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection.clear();
+    }
+    h.run_steps(2);
+    let on_screen = h.state().lonlat_to_screen(c.x, c.y).unwrap();
+    (at, on_screen)
+}
+
+/// The west edge of the rectangle graphic, in the layer's own coordinates.
+fn rectangle_west(h: &egui_kittest::Harness<'_, RustGisApp>, (layer, row): (u32, usize)) -> f64 {
+    use rustgis_ui_egui::rustgis_engine::data::Geometry;
+    match h.state().session.map().layer(layer).unwrap().dataset.features.geometry(row) {
+        Some(Geometry::Polygon(p)) => p.iter().flatten().flatten().map(|c| c.x).fold(f64::MAX, f64::min),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A drag of the primary button from one screen point to another, in steps.
+fn drag_map(h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2) {
+    drag_map_with(h, from, to, egui::Modifiers::NONE);
+}
+
+/// The same, with modifier keys held.
+fn drag_map_with(h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2, modifiers: egui::Modifiers) {
+    h.input_mut().events.push(egui::Event::ModifiersChanged(modifiers));
+    h.input_mut().events.push(egui::Event::PointerMoved(from));
+    h.input_mut().events.push(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers });
+    h.step();
+    for i in 1..=3 {
+        h.input_mut().events.push(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 3.0)));
+        h.step();
+    }
+    h.input_mut().events.push(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers });
+    h.step();
+    h.step();
+    h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+}
+
+/// The selected shape, grabbed on it, is dragged to another place, as one undo step; the map stays
+/// where it was.
+#[test]
+fn a_selected_shape_is_dragged_on_the_map() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    drag_map(&mut h, centre, centre + egui::vec2(80.0, 0.0));
+    let after = rectangle_west(&h, shape);
+    assert!(after > before + 1e-6, "{before} → {after}");
+    assert_eq!(h.state().session.map().camera.center, camera, "the map didn't pan");
+    assert_eq!(h.state().session.undo_label(), Some("Edit Graphic"));
+}
+
+/// A drag that starts off the selected shape pans the map as usual, and leaves the shape.
+#[test]
+fn a_drag_off_the_selected_shape_pans_the_map() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    drag_map(&mut h, centre + egui::vec2(0.0, 300.0), centre + egui::vec2(80.0, 300.0));
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
+}
+
+/// A shape that isn't selected is not grabbed: the drag pans the map.
+#[test]
+fn a_shape_that_is_not_selected_is_not_dragged() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, false);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    drag_map(&mut h, centre, centre + egui::vec2(80.0, 0.0));
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
+}
+
+/// A selected shape the map doesn't draw (its layer hidden, or drawn at no opacity) is not grabbed:
+/// the drag pans the map, as for a text.
+#[test]
+fn a_selected_shape_the_map_does_not_draw_is_not_dragged() {
+    use rustgis_ui_egui::rustgis_engine::map::Layer;
+    let hides: [fn(&mut Layer); 2] = [|l| l.visible = false, |l| l.transparency = 100.0];
+    for hide in hides {
+        let mut h = harness();
+        let (shape, centre) = selected_rectangle(&mut h, true);
+        hide(h.state_mut().session.map_mut().layer_mut(shape.0).unwrap());
+        h.run_steps(2);
+        let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+        drag_map(&mut h, centre, centre + egui::vec2(80.0, 0.0));
+        assert_eq!(rectangle_west(&h, shape), before);
+        assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
+    }
+}
+
+/// A selected shape beyond the view clipping distance isn't drawn, so isn't grabbed: the drag pans.
+/// (Without the distance the same drag moves it.)
+#[test]
+fn a_selected_shape_beyond_the_view_distance_is_not_dragged() {
+    for (clip, moved) in [(None, true), (Some(1000.0), false)] {
+        let mut h = harness();
+        let (shape, _) = selected_rectangle(&mut h, true);
+        let c = h.state().session.map().to_lonlat(h.state().session.map().camera.center).unwrap();
+        // The view centre goes about 18° east: the rectangle's edge is then far past 1 km from it.
+        h.state_mut().session.map_mut().camera.center.x += 2_000_000.0;
+        h.state_mut().session.map_mut().view.clip_distance = clip;
+        h.run_steps(2);
+        let at = h.state().lonlat_to_screen(c.x, c.y).unwrap();
+        let before = rectangle_west(&h, shape);
+        drag_map(&mut h, at, at + egui::vec2(80.0, 0.0));
+        assert_eq!(rectangle_west(&h, shape) != before, moved, "clip {clip:?}");
+    }
+}
+
+/// What may grab the selected shape, in one table: the Select tool does; Shift or Ctrl (a box, a turn)
+/// and a touch do not; the outline is grabbed from 4 px outside it and not from 14 px.
+#[test]
+fn what_grabs_the_selected_shape() {
+    use egui::Modifiers;
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    // (tool, modifiers, touch, how far outside the west edge the press is, moves)
+    let cases = [
+        ("explore", Modifiers::NONE, false, 0.0, true),
+        ("select", Modifiers::NONE, false, 0.0, true),
+        ("explore", Modifiers::SHIFT, false, 0.0, false),
+        ("explore", ctrl, false, 0.0, false),
+        ("explore", Modifiers::NONE, true, 0.0, false),
+        ("explore", Modifiers::NONE, false, 4.0, true),
+        ("explore", Modifiers::NONE, false, 14.0, false),
+    ];
+    for (tool, modifiers, touch, outside, moves) in cases {
+        let mut h = harness();
+        let (shape, _) = selected_rectangle(&mut h, true);
+        h.state_mut().run("tool.set", json!({"tool": tool})).unwrap();
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let edge = h.state().lonlat_to_screen(c.x - 10.0, c.y).unwrap();
+        let at = edge - egui::vec2(outside, 0.0);
+        h.run_steps(2);
+        let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+        if touch {
+            h.input_mut().events.push(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(0),
+                phase: egui::TouchPhase::Start,
+                pos: at,
+                force: None,
+            });
+        }
+        drag_map_with(&mut h, at, at + egui::vec2(80.0, 0.0), modifiers);
+        let case = format!("{tool} {modifiers:?} touch {touch} outside {outside}");
+        assert_eq!(rectangle_west(&h, shape) != before, moves, "{case}");
+        // What isn't grabbed pans the map, as a plain drag does (a Shift box and a Ctrl turn don't).
+        if !moves && modifiers == Modifiers::NONE {
+            assert_ne!(h.state().session.map().camera.center, camera, "{case}: the map panned");
+        }
+    }
+}
+
+/// A shape held in another coordinate system is grabbed where the map draws it, and moves.
+#[test]
+fn a_shape_held_in_another_system_is_dragged_where_it_is_drawn() {
+    use rustgis_ui_egui::rustgis_engine::data::raster::Crs;
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    h.state_mut().session.map_mut().layer_mut(shape.0).unwrap().dataset.hold_in(Crs::WebMercator).unwrap();
+    h.run_steps(2);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    drag_map(&mut h, centre, centre + egui::vec2(80.0, 0.0));
+    assert!(rectangle_west(&h, shape) > before + 1.0, "the shape moved, in metres");
+    assert_eq!(h.state().session.map().camera.center, camera, "the map didn't pan");
+}
+
+/// A drop where the map shows no place (off the globe) is said, and the shape stays.
+#[test]
+fn a_shape_dropped_off_the_globe_says_so_and_stays() {
+    let mut h = harness();
+    let (shape, _) = selected_rectangle(&mut h, true);
+    h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+    h.run_steps(2);
+    let map = h.state().session.map();
+    let c = map.to_lonlat(map.camera.center).unwrap();
+    let centre = h.state().lonlat_to_screen(c.x, c.y).unwrap();
+    let (before, mark) = (rectangle_west(&h, shape), h.state().session.notice_mark());
+    drag_map(&mut h, centre, centre + egui::vec2(600.0, -330.0));
+    assert_eq!(rectangle_west(&h, shape), before);
+    let said: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
+    assert_eq!(said, ["No place there to move the graphic to; it stays where it was."], "said once, by its own branch");
+}
+
+/// What the drag holds is checked on release: with the selection changed meanwhile, nothing moves.
+#[test]
+fn a_shape_drag_whose_selection_changed_moves_nothing() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(80.0, 0.0)));
+    h.step();
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
+    h.state_mut().session.map_mut().layer_mut(shape.0).unwrap().selection.clear();
+    h.step();
+    h.input_mut().events.push(button(centre + egui::vec2(80.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_eq!(h.state().session.map().camera.center, camera, "the grab happened (a drag that missed would have panned)");
+}
+
+/// With another project shown meanwhile (the same layer id and selection in it), nothing moves.
+#[test]
+fn a_shape_drag_whose_project_changed_moves_nothing() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(80.0, 0.0)));
+    h.step();
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
+    h.state_mut().session.opened += 1;
+    h.step();
+    h.input_mut().events.push(button(centre + egui::vec2(80.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_eq!(h.state().session.map().camera.center, camera, "the grab happened (a drag that missed would have panned)");
+}
+
+/// The view moving under a drag (the arrow keys) takes the grab with it: the place pressed is the
+/// one that ends under the pointer.
+#[test]
+fn a_shape_drag_follows_the_place_grabbed_when_the_view_moves() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, c) = (rectangle_west(&h, shape), {
+        let map = h.state().session.map();
+        map.to_lonlat(map.camera.center).unwrap()
+    });
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let end = centre + egui::vec2(80.0, 0.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(end));
+    h.step();
+    h.state_mut().session.map_mut().camera.center.x += 3.0e5;
+    h.run_steps(2);
+    h.input_mut().events.push(button(end, false));
+    h.step();
+    h.step();
+    let moved = rectangle_west(&h, shape) - before;
+    assert!(moved != 0.0, "the shape moved");
+    let landed = h.state().lonlat_to_screen(c.x + moved, c.y).unwrap();
+    assert!((landed.x - end.x).abs() < 2.0, "the place grabbed ends under the pointer: {landed:?} not {end:?}");
+}
+
+/// A tool chosen and left again during a drag does not bring the old drag back.
+#[test]
+fn a_shape_drag_does_not_outlive_a_tool_change() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(80.0, 0.0)));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
+    h.state_mut().run("tool.set", json!({"tool": "measure"})).unwrap();
+    h.state_mut().run("tool.set", json!({"tool": "explore"})).unwrap();
+    h.input_mut().events.push(button(centre + egui::vec2(80.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_eq!(h.state().session.map().camera.center, camera, "the press grabbed the shape (a drag that missed would have panned)");
+}
+
+/// Undoing while a shape is held lets it go: the geometry history put back is not what was grabbed.
+#[test]
+fn a_shape_drag_does_not_outlive_an_undo() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let before = rectangle_west(&h, shape);
+    drag_map(&mut h, centre, centre + egui::vec2(60.0, 0.0));
+    let (moved, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    assert!(moved != before, "the first move happened");
+    let lat = {
+        let map = h.state().session.map();
+        map.to_lonlat(map.camera.center).unwrap().y
+    };
+    let at = h.state().lonlat_to_screen(moved + 10.0, lat).unwrap();
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.input_mut().events.push(button(at, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(at + egui::vec2(50.0, 0.0)));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
+    assert_eq!(h.state().session.map().camera.center, camera, "the second press grabbed the shape");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.input_mut().events.push(button(at + egui::vec2(50.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before, "the undone move stays undone");
+}
+
+/// A view that turns the grabbed place away (the globe's far side) ends the drag, and says so.
+#[test]
+fn a_shape_drag_whose_place_is_turned_away_says_so_and_moves_nothing() {
+    let mut h = harness();
+    let (shape, _) = selected_rectangle(&mut h, true);
+    h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+    h.run_steps(2);
+    let map = h.state().session.map();
+    let c = map.to_lonlat(map.camera.center).unwrap();
+    let centre = h.state().lonlat_to_screen(c.x, c.y).unwrap();
+    let (before, mark) = (rectangle_west(&h, shape), h.state().session.notice_mark());
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(40.0, 0.0)));
+    h.step();
+    // The far side of the globe faces us.
+    h.state_mut().session.map_mut().camera.center.x += 18_000_000.0;
+    h.run_steps(2);
+    h.input_mut().events.push(button(centre + egui::vec2(40.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+    let said: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
+    assert_eq!(said, ["The place grabbed went off the map; the graphic stays where it was."], "said once, by its own branch");
+}
+
+/// Presses on the selected shape and moves 60 px, the button held; the shape's preview is up (the
+/// grabbing cursor), which only a shape drag sets. Returns the point the pointer is at.
+fn hold_shape(h: &mut egui_kittest::Harness<'_, RustGisApp>, centre: egui::Pos2) -> egui::Pos2 {
+    let at = centre + egui::vec2(60.0, 0.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: centre,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
+    at
+}
+
+/// The primary button let go at `at`.
+fn release_primary(h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2) {
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    h.step();
+    h.step();
+}
+
+/// What the grab needs is checked while the shape is held, not only when it is grabbed: a layer
+/// hidden, made transparent or made unselectable meanwhile leaves the shape where it was.
+#[test]
+fn a_shape_held_while_the_map_stops_drawing_or_letting_it_be_picked_stays() {
+    use rustgis_ui_egui::rustgis_engine::map::Layer;
+    let changes: [fn(&mut Layer); 3] = [|l| l.visible = false, |l| l.transparency = 100.0, |l| l.selectable = false];
+    for change in changes {
+        let mut h = harness();
+        let (shape, centre) = selected_rectangle(&mut h, true);
+        let before = rectangle_west(&h, shape);
+        let at = hold_shape(&mut h, centre);
+        change(h.state_mut().session.map_mut().layer_mut(shape.0).unwrap());
+        h.run_steps(2);
+        release_primary(&mut h, at);
+        assert_eq!(rectangle_west(&h, shape), before);
+    }
+}
+
+/// A drag also ends, for egui, when another button is let go first: nothing is moved by that.
+#[test]
+fn letting_go_of_another_button_first_does_not_move_the_held_shape() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let before = rectangle_west(&h, shape);
+    let at = hold_shape(&mut h, centre);
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        h.step();
+    }
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before, "nothing moved while the primary button is still down");
+    release_primary(&mut h, at);
+    assert_eq!(rectangle_west(&h, shape), before);
+}
+
+/// The window losing focus with the button held ends the drag, moving nothing: the release may
+/// never be seen.
+#[test]
+fn a_shape_held_while_the_window_loses_focus_stays() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let before = rectangle_west(&h, shape);
+    let at = hold_shape(&mut h, centre);
+    h.input_mut().focused = false;
+    h.step();
+    h.input_mut().focused = true;
+    h.step();
+    release_primary(&mut h, at);
+    assert_eq!(rectangle_west(&h, shape), before);
+}
+
+/// The middle button pans the map even from a selected shape: the guide's way round a shape that fills the view.
+#[test]
+fn a_middle_button_drag_on_the_selected_shape_pans_the_map() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    for i in 1..=3 {
+        h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(25.0 * i as f32, 0.0)));
+        h.step();
+    }
+    h.input_mut().events.push(button(centre + egui::vec2(75.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
+}
+
+/// On a projection that draws the world once, a shape across its edge is not drawn as one ring, so it
+/// isn't grabbed as one: a drag far from both of its drawn pieces pans the map.
+#[test]
+fn a_shape_across_the_edge_of_a_world_drawn_once_is_not_grabbed_far_from_where_it_is_drawn() {
+    let mut h = harness();
+    h.step();
+    h.state_mut().run("map.projection", json!({"type": "ESRI:54030"})).unwrap();
+    let r = h.state_mut().run("graphics.add", json!({"shape": "rectangle", "points": [[178.0, 10.0], [182.0, 14.0]]})).unwrap();
+    let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+    h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+    h.state_mut().run("map.zoomToExtent", json!({"extent": [-179, -60, 179, 80]})).unwrap();
+    h.run_steps(3);
+    let far = h.state().lonlat_to_screen(0.0, 12.0).unwrap();
+    let (before, camera, mark) = (rectangle_west(&h, at), h.state().session.map().camera.center, h.state().session.notice_mark());
+    drag_map(&mut h, far, far + egui::vec2(60.0, 0.0));
+    assert_eq!(rectangle_west(&h, at), before);
+    assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
+    assert!(h.state().session.notices_since(mark).iter().all(|n| !n.error), "no refusal: nothing was grabbed");
+}
+
+/// A graphic of `shape` at the given longitudes and latitudes (relative to the map's middle), selected.
+fn selected_graphic(h: &mut egui_kittest::Harness<'_, RustGisApp>, shape: &str, around: &[(f64, f64)]) -> (u32, usize) {
+    h.step();
+    let map = h.state().session.map();
+    let c = map.to_lonlat(map.camera.center).unwrap();
+    let points: Vec<_> = around.iter().map(|(x, y)| json!([c.x + x, c.y + y])).collect();
+    let r = h.state_mut().run("graphics.add", json!({"shape": shape, "points": points})).unwrap();
+    let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+    h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+    h.run_steps(2);
+    at
+}
+
+/// A point is grabbed within 10 px, wider than a line's 6 px, and not beyond.
+#[test]
+fn a_selected_point_is_grabbed_within_ten_pixels_and_not_beyond() {
+    for (away, moves) in [(8.0, true), (13.0, false)] {
+        let mut h = harness();
+        let at = selected_graphic(&mut h, "point", &[(0.0, 0.0)]);
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let on = h.state().lonlat_to_screen(c.x, c.y).unwrap();
+        let (before, camera) = (point_x(&h, at), h.state().session.map().camera.center);
+        let press = on + egui::vec2(away, 0.0);
+        drag_map(&mut h, press, press + egui::vec2(80.0, 0.0));
+        assert_eq!(point_x(&h, at) != before, moves, "{away} px away");
+        assert_eq!(
+            h.state().session.map().camera.center != camera,
+            !moves,
+            "{away} px away: the map {}",
+            if moves { "stays" } else { "pans" }
+        );
+    }
+}
+
+/// The longitude of the point graphic.
+fn point_x(h: &egui_kittest::Harness<'_, RustGisApp>, (layer, row): (u32, usize)) -> f64 {
+    use rustgis_ui_egui::rustgis_engine::data::Geometry;
+    match h.state().session.map().layer(layer).unwrap().dataset.features.geometry(row) {
+        Some(Geometry::Point(c)) => c.x,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A line is grabbed on itself only: a press in the bend of a V, away from both arms, pans the map.
+#[test]
+fn a_selected_line_is_grabbed_on_itself_and_not_between_its_arms() {
+    use rustgis_ui_egui::rustgis_engine::data::Geometry;
+    let x_of = |h: &egui_kittest::Harness<'_, RustGisApp>, (layer, row): (u32, usize)| match h
+        .state()
+        .session
+        .map()
+        .layer(layer)
+        .unwrap()
+        .dataset
+        .features
+        .geometry(row)
+    {
+        Some(Geometry::Line(p)) => p[0][0].x,
+        other => panic!("{other:?}"),
+    };
+    // (where to press, relative to the middle; whether it grabs)
+    for ((px, py), moves) in [((-5.0, 0.0), true), ((0.0, 6.0), false)] {
+        let mut h = harness();
+        let at = selected_graphic(&mut h, "line", &[(-10.0, 6.0), (0.0, -6.0), (10.0, 6.0)]);
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let press = h.state().lonlat_to_screen(c.x + px, c.y + py).unwrap();
+        let (before, camera) = (x_of(&h, at), h.state().session.map().camera.center);
+        drag_map(&mut h, press, press + egui::vec2(60.0, 0.0));
+        assert_eq!(x_of(&h, at) != before, moves, "press at {px},{py}");
+        assert_eq!(h.state().session.map().camera.center != camera, !moves, "press at {px},{py}");
+    }
+}
+
+/// On the globe a line with a place behind the horizon is grabbed on the runs of places the map shows, not
+/// along a chord drawn across the visible map between the neighbours of the hidden place.
+#[test]
+fn a_line_with_a_place_behind_the_globe_is_not_grabbed_along_a_chord_across_the_map() {
+    // (where to press; whether it grabs): at the first shown place it does; half way along the chord
+    // between the two shown places, far from both, it doesn't.
+    for (half_way, grabs) in [(false, true), (true, false)] {
+        let mut h = harness();
+        h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+        h.run_steps(2);
+        selected_graphic(&mut h, "line", &[(-40.0, -20.0), (170.0, 0.0), (-40.0, 20.0)]);
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let first = h.state().lonlat_to_screen(c.x - 40.0, c.y - 20.0).expect("the first place is shown");
+        let last = h.state().lonlat_to_screen(c.x - 40.0, c.y + 20.0).expect("the last place is shown");
+        assert!(h.state().lonlat_to_screen(c.x + 170.0, c.y).is_none(), "the middle place is behind the globe");
+        assert!((last - first).length() > 60.0, "the two shown places are far apart on the screen");
+        let press = if half_way { first + (last - first) * 0.5 } else { first };
+        let camera = h.state().session.map().camera.center;
+        drag_map(&mut h, press, press + egui::vec2(20.0, 0.0));
+        assert_eq!(
+            h.state().session.map().camera.center == camera,
+            grabs,
+            "press {}",
+            if half_way { "on the chord" } else { "on the first place" }
+        );
+    }
+}
+
+/// A picture is drawn upright between two opposite corners of its extent whatever the map's turn, so it is
+/// grabbed there: where the turned outline lies outside that rectangle nothing is drawn to grab.
+#[test]
+fn a_picture_on_a_turned_map_is_grabbed_where_the_map_draws_it() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let contains = |poly: &[egui::Pos2], p: egui::Pos2| {
+        let mut inside = false;
+        for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+            if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+                inside = !inside;
+            }
+        }
+        inside
+    };
+    for upright in [true, false] {
+        let mut h = harness();
+        h.step();
+        h.state_mut().run("map.setBearing", json!({"bearing": 45.0})).unwrap();
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let r = h
+            .state_mut()
+            .run("graphics.add", json!({"shape": "picture", "image": PNG, "points": [[c.x - 10.0, c.y - 6.0], [c.x + 10.0, c.y + 6.0]]}))
+            .unwrap();
+        let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+        h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+        h.run_steps(3);
+        let sc = |lon: f64, lat: f64| h.state().lonlat_to_screen(lon, lat).unwrap();
+        let (nw, ne, se, sw) = (sc(c.x - 10.0, c.y + 6.0), sc(c.x + 10.0, c.y + 6.0), sc(c.x + 10.0, c.y - 6.0), sc(c.x - 10.0, c.y - 6.0));
+        let turned = [nw, ne, se, sw];
+        let drawn = egui::Rect::from_two_pos(nw, se);
+        // Upright: a point near a corner of the drawn rectangle that the turned outline misses. Turned: a
+        // point near a corner of the turned outline that the drawn rectangle misses.
+        let toward = |from: egui::Pos2, to: egui::Pos2| from + (to - from).normalized() * 6.0;
+        let press = if upright {
+            toward(egui::pos2(nw.x, se.y), drawn.center())
+        } else {
+            toward(if drawn.contains(ne) { sw } else { ne }, drawn.center())
+        };
+        if upright {
+            assert!(drawn.contains(press) && !contains(&turned, press), "the point is in the drawn rectangle only");
+        } else {
+            assert!(contains(&turned, press) && !drawn.contains(press), "the point is in the turned outline only");
+        }
+        let camera = h.state().session.map().camera.center;
+        drag_map(&mut h, press, press + egui::vec2(10.0, 0.0));
+        assert_eq!(
+            h.state().session.map().camera.center == camera,
+            upright,
+            "press {}",
+            if upright { "in the drawn rectangle" } else { "outside it" }
+        );
+    }
+}
+
+/// A move the engine refuses is said once, by the run, not again by the drag.
+#[test]
+fn a_shape_move_the_engine_refuses_is_said_once() {
+    let mut h = harness();
+    h.step();
+    // On a world drawn once, a shape carried across its edge is refused.
+    h.state_mut().run("map.projection", json!({"type": "ESRI:54030"})).unwrap();
+    let r = h.state_mut().run("graphics.add", json!({"shape": "rectangle", "points": [[150.0, 10.0], [170.0, 14.0]]})).unwrap();
+    let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+    h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+    h.state_mut().run("map.zoomToExtent", json!({"extent": [140, 5, 180, 20]})).unwrap();
+    h.run_steps(3);
+    let grab = h.state().lonlat_to_screen(160.0, 12.0).unwrap();
+    let drop = h.state().lonlat_to_screen(179.0, 12.0).unwrap();
+    let (before, mark) = (rectangle_west(&h, at), h.state().session.notice_mark());
+    drag_map(&mut h, grab, drop);
+    let errors: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).collect();
+    assert_eq!(rectangle_west(&h, at), before, "the refused move leaves the shape");
+    assert_eq!(errors.len(), 1, "said once: {errors:?}");
+    assert!(errors[0].text.contains("where the map doesn't show it"), "by the engine's refusal: {errors:?}");
+}
+
 /// The text of the one text graphic selected, if that is what is selected.
 fn selected_text(h: &egui_kittest::Harness<'_, RustGisApp>) -> Option<String> {
     use rustgis_ui_egui::rustgis_engine::map::graphics;
@@ -5902,7 +6999,7 @@ fn line_strokes_editor_edits_one_class() {
         h.state().session.map().layer_by_name("Rivers").unwrap().renderer.class_strokes(c).unwrap().len()
     };
     // The layer's strokes first; class 1 is marked as having its own.
-    h.query_all_by_role(egui::accesskit::Role::ComboBox).find(|n| n.value().as_deref() == Some("All classes")).unwrap().click();
+    h.query_all_by_role(egui::accesskit::Role::ComboBox).find(|n| n.value().as_deref() == Some("All classes")).unwrap().click_accesskit();
     h.step();
     // What it opened shows on the next frame.
     h.step();

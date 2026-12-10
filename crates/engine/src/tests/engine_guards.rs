@@ -134,6 +134,105 @@ fn s3_list_by_bucket_does_not_attach_reserved_credentials_for_agent_or_assistant
     let _ = s.run("s3.disconnect", &json!({"name": "signed-local"}));
 }
 
+/// #3299: a URL read from a scope without Reserved never goes out signed with the session's
+/// implicit connections, whichever command reads it; the user's own reads still do.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn url_reads_from_unreserved_scopes_are_never_signed_with_implicit_connections() {
+    if isolate_process_test("tests::engine_guards::url_reads_from_unreserved_scopes_are_never_signed_with_implicit_connections") {
+        return;
+    }
+    let (base, seen) = serve_s3();
+    let mut s = Session::new(Project::default());
+    s.run(
+        "s3.connect",
+        &json!({
+            "name": "signed-local",
+            "endpoint": base,
+            "buckets": ["s3-test-bucket"],
+            "accessKeyId": "fixture-id-0001",
+            "secretAccessKey": "fixture-secret-0001"
+        }),
+    )
+    .unwrap();
+    let signed = |seen: &std::sync::Mutex<Vec<String>>| {
+        let mut seen = seen.lock().unwrap();
+        let asked: Vec<String> = seen.drain(..).map(|r| r.to_ascii_lowercase()).collect();
+        assert!(asked.iter().any(|r| r.contains("/s3-test-bucket/data/places.geojson")), "the object was never asked for: {asked:?}");
+        asked.iter().any(|r| r.contains("authorization:") || r.contains("x-amz-"))
+    };
+    let url = json!({"url": format!("{base}/s3-test-bucket/data/places.geojson")});
+
+    // The user's own read is signed.
+    s.run("layer.addUrl", &url).unwrap();
+    assert!(signed(&seen), "the user's read should be signed");
+
+    // An agent (Allow) has Network but not Reserved: its read is not signed. (An `s3://` address
+    // would be read from AWS itself: the unit test in `rustgis-tiles` checks that form.)
+    let agent = agent_scope(AgentAccess::Allow, "s3-read-agent");
+    s.with_scope(agent, |s| s.run("layer.addUrl", &url)).unwrap().unwrap();
+    assert!(!signed(&seen), "an agent's read must not be signed");
+    // So is an Assistant approved for Network.
+    let assistant = assistant_scope(29002);
+    let call = Call::command("layer.addUrl", url.clone());
+    match s.review(&assistant, &call) {
+        Outcome::NeedsApproval(plan) => s.run_permitted(assistant, plan.allow(), &call).unwrap(),
+        Outcome::Allowed => s.run_scoped(assistant, &call).unwrap(),
+        Outcome::Refused(e) => panic!("the assistant was refused: {e}"),
+    };
+    assert!(!signed(&seen), "an assistant's read must not be signed");
+
+    let _ = s.run("s3.disconnect", &json!({"name": "signed-local"}));
+}
+
+/// #3299: an approved script is orchestration, not authority: its command that may use connections
+/// signs, and its command that may not stays unsigned, in the same script.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_approved_script_signs_only_the_commands_approved_for_connections() {
+    if isolate_process_test("tests::engine_guards::an_approved_script_signs_only_the_commands_approved_for_connections") {
+        return;
+    }
+    let (base, seen) = serve_s3();
+    let mut s = Session::new(Project::default());
+    s.run(
+        "s3.connect",
+        &json!({
+            "name": "signed-local",
+            "endpoint": base,
+            "buckets": ["s3-test-bucket"],
+            "accessKeyId": "fixture-id-0001",
+            "secretAccessKey": "fixture-secret-0001"
+        }),
+    )
+    .unwrap();
+    let script = format!(
+        "s3.list {}\nlayer.addUrl {}",
+        json!({"connection": "signed-local", "bucket": "s3-test-bucket"}),
+        json!({"url": format!("{base}/s3-test-bucket/data/places.geojson")})
+    );
+    // A session's first scoped read is cancelled by the policy generation it hasn't synced yet
+    // (not what this test is about): one throwaway read first, as the app's first command is.
+    let warm = assistant_scope(29004);
+    let listing = Call::command("s3.list", json!({"connection": "signed-local", "bucket": "s3-test-bucket"}));
+    if let Outcome::NeedsApproval(plan) = s.review(&warm, &listing) {
+        let _ = s.run_permitted(warm, plan.allow(), &listing);
+    }
+    seen.lock().unwrap().clear();
+    let assistant = assistant_scope(29003);
+    let call = Call::script(&script);
+    match s.review(&assistant, &call) {
+        Outcome::NeedsApproval(plan) => s.run_permitted(assistant, plan.allow(), &call).unwrap(),
+        Outcome::Allowed => s.run_scoped(assistant, &call).unwrap(),
+        Outcome::Refused(e) => panic!("the script was refused: {e}"),
+    };
+    let asked: Vec<String> = seen.lock().unwrap().iter().map(|r| r.to_ascii_lowercase()).collect();
+    let signed = |path: &str| asked.iter().find(|r| r.contains(path)).map(|r| r.contains("authorization:"));
+    assert_eq!(signed("list-type=2"), Some(true), "the approved listing signs: {asked:?}");
+    assert_eq!(signed("/data/places.geojson"), Some(false), "the read that may not use connections stays unsigned: {asked:?}");
+    let _ = s.run("s3.disconnect", &json!({"name": "signed-local"}));
+}
+
 /// Review fix: `open_peer_text(Peer::Embedder, ...)` runs under `Scope::peer()` and must never
 /// load remembered database or S3 credentials from the secret store.
 #[cfg(not(target_arch = "wasm32"))]
@@ -468,7 +567,7 @@ fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
     assert!(s.downloaded.iter().any(|(d, _)| *d == emb_id), "embeddings downloaded entry must remain intact");
 
     // layer.addZarr with "ran"
-    let zarr_p = json!({"path": "store.zarr", "ran": zarr_id});
+    let zarr_p = json!({"path": temp_path("store.zarr"), "ran": zarr_id});
     let err = s.run_scoped(agent.clone(), &Call::command("layer.addZarr", zarr_p.clone())).unwrap_err();
     assert!(err.contains("reserved for the app"), "layer.addZarr agent: {err}");
     let err = forward(&mut s, plug_id, "layer.addZarr", zarr_p).unwrap_err();
@@ -487,8 +586,9 @@ fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
     let sql_p = json!({"sql": "SELECT 1", "ran": sql_id});
     let err = s.run_scoped(agent, &Call::command("layer.addSql", sql_p.clone())).unwrap_err();
     assert!(err.contains("reserved for the app"), "layer.addSql agent: {err}");
+    // A plugin is refused SQL before the handoff is looked at.
     let err = forward(&mut s, plug_id, "layer.addSql", sql_p).unwrap_err();
-    assert!(err.contains("reserved for the app"), "layer.addSql plugin: {err}");
+    assert!(err.contains("plugins can't access databases or run SQL"), "layer.addSql plugin: {err}");
     assert!(s.sql_results.iter().any(|(k, ..)| *k == sql_id), "sql_results entry must remain intact");
 
     rustgis_plugins::unload(plug_id);
@@ -505,9 +605,11 @@ fn web_map_and_locator_notify_when_feature_limit_is_reached() {
 
     let make_session = |count: usize| -> Session {
         let mut ds = Dataset::new("Places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-        ds.features.reserve(count);
+        ds.features.edit_rows(|rows| {
+            rows.reserve(count);
+        });
         for i in 0..count {
-            ds.features.push(Feature {
+            ds.features.push_row(Feature {
                 id: i as u64 + 1,
                 geometry: Some(Geometry::Point(Coord::new(0.0, 0.0))),
                 attrs: vec![AttrValue::Text("p".into())],
@@ -549,11 +651,12 @@ fn web_map_and_locator_notify_when_feature_limit_is_reached() {
         "webMap must emit counted limit notice: {web_notices:?}"
     );
 
-    // Rows the locator would leave out anyway (no geometry, an empty one) aren't counted as cut by
-    // the limit.
+    // Rows the locator would leave out anyway (no geometry, an empty one, a point with a NaN
+    // coordinate) aren't counted as cut by the limit.
     let places = &mut big.map_mut().layers[0].dataset;
-    for (id, geometry) in [(300_001, None), (300_002, Some(Geometry::MultiPoint(Vec::new())))] {
-        places.features.push(Feature { id, geometry, attrs: vec![AttrValue::Text("p".into())] });
+    let nan = Some(Geometry::Point(Coord::new(f64::NAN, 1.0)));
+    for (id, geometry) in [(300_001, None), (300_002, Some(Geometry::MultiPoint(Vec::new()))), (300_003, nan)] {
+        places.features.push_row(Feature { id, geometry, attrs: vec![AttrValue::Text("p".into())] });
     }
     let mark = big.notice_mark();
     big.run("share.locator", &json!({"layer": "Places", "path": dir.join("big.rgisloc").display().to_string()})).unwrap();
@@ -609,18 +712,18 @@ fn map_import_generated_refusal_mentions_map_file() {
     let s = Session::new(Project::default());
     let assistant = assistant_scope(29008);
 
-    match s.review(&assistant, &Call::command("map.import", json!({"path": "example.rgismap"}))) {
+    match s.review(&assistant, &Call::command("map.import", json!({"path": temp_path("example.rgismap")}))) {
         Outcome::Refused(msg) => {
             assert!(msg.contains("a map file"), "expected map file message, got: {msg}");
             assert!(!msg.contains("GeoLibre"), "must not falsely mention GeoLibre: {msg}");
         }
         other => panic!("expected Refused for map.import, got: {}", outcome_name(&other)),
     }
-    match s.review(&assistant, &Call::command("project.importQgis", json!({"path": "example.qgs"}))) {
+    match s.review(&assistant, &Call::command("project.importQgis", json!({"path": temp_path("example.qgs")}))) {
         Outcome::Refused(msg) => assert!(msg.contains("QGIS"), "{msg}"),
         other => panic!("expected Refused for project.importQgis, got: {}", outcome_name(&other)),
     }
-    match s.review(&assistant, &Call::command("project.importGeolibre", json!({"path": "example.geolibre.json"}))) {
+    match s.review(&assistant, &Call::command("project.importGeolibre", json!({"path": temp_path("example.geolibre.json")}))) {
         Outcome::Refused(msg) => assert!(msg.contains("GeoLibre"), "{msg}"),
         other => panic!("expected Refused for project.importGeolibre, got: {}", outcome_name(&other)),
     }
@@ -710,12 +813,14 @@ fn web_map_past_the_feature_limit_still_refuses_a_layer_it_cannot_place() {
 
     let point = |id: u64| Feature { id, geometry: Some(Geometry::Point(Coord::new(0.0, 0.0))), attrs: vec![AttrValue::Text("p".into())] };
     let mut big = Dataset::new("Many", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-    big.features.reserve(200_001);
+    big.features.edit_rows(|rows| {
+        rows.reserve(200_001);
+    });
     for id in 1..=200_001 {
-        big.features.push(point(id));
+        big.features.push_row(point(id));
     }
     let mut odd = Dataset::new("Unplaceable", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-    odd.features.push(point(1));
+    odd.features.push_row(point(1));
     let mut saved = serde_json::to_value(&odd).unwrap();
     saved["held_in"] = json!({"Epsg": 1});
     let odd: Dataset = serde_json::from_value(saved).unwrap();

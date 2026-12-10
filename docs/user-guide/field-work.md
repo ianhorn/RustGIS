@@ -81,6 +81,10 @@ downloaded again when the map needs them, so offline they stay blank until there
 **Capture** adds features to one of the map's point, line or polygon layers. A cross marks the
 middle of the map: move the map under it, then fill in the sheet's fields.
 
+With an in-place elevation surface, **Saving feature…** keeps the fields, photos and drawn
+vertices while heights are read. The draft is frozen until the edit finishes: success clears it,
+and Cancel or a failed save keeps it for another try.
+
 - For a point layer, **Add Point Here** puts the point at the cross.
 - For a line or polygon layer, **Add Vertex Here** places a vertex at the cross. The shape so far
   is drawn over the map. **Undo Vertex** and **Start Over** take vertices back, and **Finish Line**
@@ -164,9 +168,13 @@ the map's **Tracks** layer (made if the map has none), named for when it started
 of positions and its length in minutes. Positions less exact than 50 m are left out, and the
 notice says how many.
 
+When an in-place elevation surface is selected, **Saving track…** keeps the recorded positions
+while heights are read. Recording pauses while saving. The track is cleared only when
+the edit succeeds; Cancel or a failed save keeps it for another **Stop** attempt.
+
 Recording goes on while the app is out of sight or the screen is off. Android shows a notice,
 "RustGIS is recording a track"; iOS shows its indicator that an app is using the location. The
-track is kept in memory until it is stopped: if the app is closed or the system ends it, the track
+track is kept in memory until saving succeeds: if the app is closed or the system ends it, the track
 is lost.
 
 ## Offline basemaps
@@ -213,13 +221,14 @@ marked as sent in that folder: a package comes back once, so opening it again, e
 keeps no copy and says so; make a new one for more edits. If the return file is lost after **Send
 Field Package**, sending again goes back as a whole map, which the computer may refuse once another
 package of the area has come back, so keep the return file until the computer has it. The copy of a
-package opened but never sent stays in that folder until it is removed by hand. **Send Field Package** compares the map with that copy and sends
-the list of changes with the map. A package opened on a device that doesn't keep its rows (the
-browser, or a field project copied to another device) goes back as a whole map, and the phone says
-so: Bring Back then compares the map with the area as it was last synced, and refuses it if the area
-has been brought back or synced since the package was made. A package made before packages carried
-that return check has none: it comes back with a notice, and can undo or repeat what came home
-since.
+package opened but never sent stays in that folder until it is removed by hand.
+
+**Send Field Package** compares the map with that copy and sends the list of changes with the map. A
+package opened on a device that doesn't keep its rows (the browser, or a field project copied to
+another device) goes back as a whole map, and the phone says so: Bring Back then compares the map
+with the area as it was last synced, and refuses it if the area has been brought back or synced
+since the package was made. A package made before packages carried that return check has none: it
+comes back with a notice, and can undo or repeat what came home since.
 
 Where a change meets one made on the computer since the package was made:
 
@@ -238,12 +247,19 @@ Where a change meets one made on the computer since the package was made:
   given in longitude/latitude (one far past where that system reaches) stays as stored when it
   lies outside the area when the area is synced (**Sync**, or a package that goes back as a whole
   map); one the area holds can't be compared with the phone's, and the sync is refused, naming it.
-  Send Field Package can't list the changes of a layer holding such a feature the package gave:
-  the package goes back as a whole map, and the phone says why, naming it. Bring Back of a list of changes refuses
-  only for such a feature that the list changes, naming it: one of the computer's features that
-  the list edits or deletes, or one of the package's features that it adds or edits. The others
-  stay as stored. A change that would keep among the conflicts a version with such a place
-  refuses it too, naming the feature, as conflicts are kept in longitude/latitude.
+  Send Field Package lists the changes of a layer held in its own system in that system, so such
+  a feature comes back exactly as the phone holds it, while the computer's layer is still held in
+  the same system. A layer the computer has put in another system since (Define Projection) is
+  brought back through longitude/latitude: Bring Back then refuses only for such a feature that
+  the list changes, naming it: one of the computer's features that the list edits or deletes, or
+  one of the package's features that it adds or edits. The others stay as stored. A change that
+  would keep among the conflicts a version with such a place refuses it too, naming the feature,
+  as conflicts are kept in longitude/latitude.
+- A list of changes with a layer in its own system is version 2, which RustGIS reads from v0.9.0
+  on. A computer on an older release refuses it as made by a newer RustGIS: update it, then Bring
+  Back again. A package of layers all in longitude/latitude sends version 1, which every release
+  reads. A package opened on a phone with v0.9.0 or older keeps its copy in longitude/latitude, so a
+  feature with no place there makes it go back as a whole map, as before, naming it.
 
 Each of these keeps the version that lost on the offline area: the computer's values and shape
 the phone's replaced, the phone's edits to a feature deleted on the computer, the computer's feature

@@ -22,6 +22,42 @@ fn dir() -> PathBuf {
 fn write_shapefile(ds: &Dataset, path: &Path) {
     crate::io::write_path(ds, path).unwrap();
 }
+/// Both local readers report which companion was left unread when two spellings exist.
+#[test]
+fn duplicate_companions_are_reported_as_a_read_loss() {
+    use crate::loss::LossCode;
+    let tmp = tempfile::tempdir().unwrap();
+    if crate::sidecar::tests::ignores_case(tmp.path()) {
+        return;
+    }
+    let path = tmp.path().join("places.shp");
+    let mut ds = Dataset::new("places", GeometryType::Point, vec![]);
+    ds.push(Some(Geometry::Point(Coord::new(10.0, 20.0))), vec![]);
+    write_shapefile(&ds, &path);
+    #[cfg(unix)]
+    {
+        let alias = path.with_extension("DBF");
+        std::fs::hard_link(path.with_extension("dbf"), &alias).unwrap();
+        let (_, report) = crate::io::read_path(&path).unwrap();
+        assert!(!report.messages.iter().any(|note| note.loss == Some(LossCode::DroppedShapefileCompanion)));
+        std::fs::remove_file(alias).unwrap();
+    }
+    for duplicate in [false, true] {
+        if duplicate {
+            std::fs::copy(path.with_extension("dbf"), path.with_extension("DBF")).unwrap();
+        }
+        let (_, report) = crate::io::read_path(&path).unwrap();
+        let source = ShpSource::open_path(&path, "places").unwrap();
+        for messages in [&report.messages, &source.info().notes] {
+            let notes: Vec<_> = messages.iter().filter(|note| note.loss == Some(LossCode::DroppedShapefileCompanion)).collect();
+            assert_eq!(notes.len(), usize::from(duplicate), "{messages:?}");
+            if let Some(note) = notes.first() {
+                assert!(note.contains("places.dbf (not places.DBF)"), "{note:?}");
+            }
+        }
+    }
+}
+
 /// A streamed Shapefile is framed by its records' own boxes (#1985): the header's box stands for
 /// them only when it is their box (the specification's minimum bounding rectangle), exact at any
 /// size. One with a corner that isn't a number (an infinity, a NaN), too small for the shapes
@@ -971,12 +1007,32 @@ fn a_shapefile_says_whether_it_is_as_it_was_opened() {
     cache::with_index_dir(tmp.path().join("cache"), || {
         let s = ShpSource::open_path(&path, "pts").unwrap();
         assert!(s.same_as_opened().unwrap(), "as opened");
-        // The same size, its time set back: the change time still moves.
+        // The same size, its time set back: the change time still moves. It moves with the
+        // system's coarse clock, so a write in the tick the file was opened in leaves it as it
+        // was: written again until it has moved (a few milliseconds).
         let dbf = path.with_extension("dbf");
         let modified = std::fs::metadata(&dbf).unwrap().modified().unwrap();
         let bytes = std::fs::read(&dbf).unwrap();
-        std::fs::write(&dbf, &bytes).unwrap();
-        std::fs::File::options().write(true).open(&dbf).unwrap().set_modified(modified).unwrap();
+        #[cfg(unix)]
+        let changed_at = |p: &std::path::Path| {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        #[cfg(unix)]
+        let opened_at = changed_at(&dbf);
+        let rewrite = || {
+            std::fs::write(&dbf, &bytes).unwrap();
+            std::fs::File::options().write(true).open(&dbf).unwrap().set_modified(modified).unwrap();
+        };
+        rewrite();
+        #[cfg(unix)]
+        {
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(2); // test-wait: the change time moves with the system's clock tick, which no signal announces; two seconds cover a file system that keeps whole seconds.
+            while changed_at(&dbf) == opened_at && std::time::Instant::now() < give_up {
+                rewrite();
+            }
+        }
         #[cfg(unix)]
         assert!(!s.same_as_opened().unwrap(), "written again at the same size and time");
         let s = ShpSource::open_path(&path, "pts").unwrap();

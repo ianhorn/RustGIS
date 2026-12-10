@@ -417,6 +417,20 @@ pub fn anonymous(url: &str) -> String {
     format!("{ANONYMOUS}{url}")
 }
 
+/// `url` read anonymously, wrapped in [`ANONYMOUS`] once: an address already wrapped is kept as
+/// it is, and so is a file on this computer, which no login reaches and whose readers don't see
+/// through the wrapper.
+pub fn anonymous_once(url: &str) -> String {
+    if split_anonymous(url).1 || is_local_path(url) { url.to_string() } else { anonymous(url) }
+}
+
+/// Whether `url` names a file on this computer: no scheme (`https://`, `s3://`, or a wrapper
+/// holding one), or `file://`.
+pub fn is_local_path(url: &str) -> bool {
+    let u = url.trim_start();
+    !u.contains("://") || u.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("file://"))
+}
+
 /// Splits off [`ANONYMOUS`]: the address, and whether it is read anonymously.
 pub fn split_anonymous(url: &str) -> (&str, bool) {
     match url.strip_prefix(ANONYMOUS) {
@@ -645,8 +659,11 @@ pub fn account_identity() -> Result<AccountIdentity, String> {
 /// Captures the account selected by `prepare`, including absence and explicit anonymous reads.
 /// Pass the same address as `prepare`; service-login wrappers are removed by its caller.
 /// No I/O or signing occurs; unavailable relevant state is an error, never an absent account.
+/// It names the account the address selects whatever scope asked: a request made without implicit
+/// signing ([`crate::cache::without_implicit_signing`]) still holds this identity, which is
+/// checked later outside that context (a download's continuation).
 pub fn account_identity_for(url: &str) -> Result<AccountIdentity, String> {
-    Ok(AccountIdentity(Identity::Address { url: url.to_string(), choice: choice(url)? }))
+    Ok(AccountIdentity(Identity::Address { url: url.to_string(), choice: choice_in(url, false)? }))
 }
 
 impl AccountIdentity {
@@ -667,8 +684,16 @@ struct Choice {
     signer: Option<(Connection, String)>,
 }
 
-/// Resolves the destination and signer once, without clock-dependent signing or I/O.
+/// Resolves the destination and signer once, without clock-dependent signing or I/O, for a
+/// request made in the current request context ([`prepare`]).
 fn choice(url: &str) -> Result<Choice, String> {
+    choice_in(url, rustgis_data::source::remote::requests_unsigned())
+}
+
+/// [`choice`] for a request made with implicit signing stopped (`unsigned`), or not. The account
+/// identity ([`account_identity_for`]) passes false: it is checked outside the context the
+/// request ran in, so what it selects can't depend on that context.
+fn choice_in(url: &str, unsigned: bool) -> Result<Choice, String> {
     if rustgis_data::s3_address::is_wrapper(url) {
         let (target, c) = bound_target(url)?;
         let region = match c.endpoint {
@@ -677,10 +702,13 @@ fn choice(url: &str) -> Result<Choice, String> {
         };
         return Ok(Choice { url: target, signer: Some((c, region)) });
     }
-    let (url, anonymous) = split_anonymous(url);
-    if anonymous && rustgis_data::s3_address::is_wrapper(url) {
+    let (url, marked) = split_anonymous(url);
+    if marked && rustgis_data::s3_address::is_wrapper(url) {
         return Err("not a saved S3 address".into());
     }
+    // A request made for a scope without reserved authority never signs with an implicit
+    // connection ([`cache::without_implicit_signing`]), whatever its address says.
+    let anonymous = marked || unsigned;
     let (url, signer) = if is_s3(url) {
         let (bucket, key) = parse(url)?;
         let conn = if anonymous {
@@ -705,6 +733,10 @@ fn choice(url: &str) -> Result<Choice, String> {
 pub fn prepare(url: &str) -> Result<Prepared, String> {
     // An anonymous address is never signed (`choice`), and carries nothing else either.
     let anonymous = split_anonymous(url).1;
+    // `anonymous` is only an address's own mark, not a context stopping implicit signing
+    // ([`crate::cache::without_implicit_signing`]): that stops S3 signing alone. Reporting it as
+    // anonymous would also strip service-login tokens (Earthdata, Copernicus, ArcGIS) from every
+    // address a scope without reserved authority reads, beyond what #3299 is about.
     let Choice { url, signer } = choice(url)?;
     let Some((c, region)) = signer else {
         return Ok(Prepared { url, headers: Vec::new(), signed: false, anonymous });
@@ -1160,6 +1192,21 @@ pub fn profile(credentials_ini: &str, config_ini: &str, name: &str) -> Profile {
 mod tests {
     use super::*;
 
+    /// An address is wrapped for an anonymous read once, however often it is asked.
+    #[test]
+    fn anonymous_once_wraps_once() {
+        let url = "https://bucket.example/a.tif";
+        let once = anonymous_once(url);
+        assert_eq!(once, anonymous(url));
+        assert_eq!(anonymous_once(&once), once);
+        assert_eq!(split_anonymous(&anonymous_once(&once)), (url, true));
+        // A file on this computer is read as it is.
+        for local in ["/data/big.tif", "C:\\data\\big.tif", "relative/big.tif", "file:///data/big.tif"] {
+            assert_eq!(anonymous_once(local), local);
+        }
+        assert_eq!(anonymous_once("s3://b/k.tif"), anonymous("s3://b/k.tif"));
+    }
+
     /// A public `s3://` address from a catalog: read anonymously at AWS's global endpoint, or at
     /// the region its refusal names (Digital Earth Africa's af-south-1); a bucket refusing anonymous
     /// reads is refused by name.
@@ -1529,6 +1576,67 @@ mod tests {
         disconnect("rule-endpoint");
         disconnect("rule-aws");
         assert!(!prepare("s3://rule-granted/k").unwrap().signed, "grants go with the connection");
+    }
+
+    /// #3299: a request made for a scope without reserved authority never signs with an implicit
+    /// connection, in either address form, on a worker thread too, and inside a context that may.
+    #[test]
+    fn implicit_signing_stops_in_a_request_context_marked_unsigned() {
+        use crate::cache::without_implicit_signing as without;
+        use rustgis_data::source::remote::{current_still, requests_unsigned, with_optional_still};
+        let cr =
+            Some(Credentials { access_key_id: "UNSIGNEDKEY".into(), secret_access_key: "unsigned-secret".into(), session_token: None });
+        connect(Connection {
+            name: "unsigned-aws".into(),
+            endpoint: None,
+            region: "eu-west-1".into(),
+            buckets: vec!["unsigned-mine".into()],
+            credentials: cr.clone(),
+        })
+        .unwrap();
+        connect(Connection {
+            name: "unsigned-endpoint".into(),
+            endpoint: Some("https://minio.unsigned.example".into()),
+            region: String::new(),
+            buckets: vec![],
+            credentials: cr,
+        })
+        .unwrap();
+        let addresses = ["https://unsigned-mine.s3.amazonaws.com/k", "s3://unsigned-mine/k", "https://minio.unsigned.example/b/k"];
+        for a in addresses {
+            assert!(prepare(a).unwrap().signed, "{a} is signed outside");
+        }
+        let was = account_identity_for(addresses[0]).unwrap();
+        without(true, || {
+            assert!(requests_unsigned());
+            for a in addresses {
+                let p = prepare(a).unwrap();
+                assert!(!p.signed && p.headers.is_empty(), "{a}");
+            }
+            // The unwrapped address still reads at AWS, as an anonymous read does.
+            assert_eq!(prepare(addresses[1]).unwrap().url, "https://unsigned-mine.s3.amazonaws.com/k");
+            // The live-account check runs outside the context a command ran in: what it selects
+            // never depends on it.
+            assert!(account_identity_for(addresses[0]).unwrap() == was && was.is_current());
+            // A context of its own, nested, keeps the mark; one that may sign doesn't remove it.
+            with_optional_still(Some(std::sync::Arc::new(|| true)), || assert!(requests_unsigned()));
+            without(false, || assert!(!prepare(addresses[0]).unwrap().signed));
+            // A worker that re-enters the context is held to it.
+            let still = current_still();
+            let worker = std::thread::Builder::new()
+                .spawn(move || {
+                    with_optional_still(still, || {
+                        (requests_unsigned(), prepare("https://unsigned-mine.s3.amazonaws.com/k").map(|p| p.signed))
+                    })
+                })
+                .unwrap();
+            assert_eq!(worker.join().unwrap(), (true, Ok(false)));
+        });
+        // Outside it signs again, and the mark isn't left on the thread.
+        assert!(!requests_unsigned() && prepare(addresses[0]).unwrap().signed);
+        assert!(was.is_current());
+        disconnect("unsigned-aws");
+        disconnect("unsigned-endpoint");
     }
 
     fn saved_login(name: &str, key: &str, endpoint: Option<&str>, buckets: &[&str]) -> Connection {

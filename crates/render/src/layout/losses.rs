@@ -1,6 +1,7 @@
 //! What a page's texts lose: cut lines, boxes off the page, and the notices that say so.
 
 use super::*;
+use rustgis_map::layout::{Element, LineDir, LineHead};
 
 /// Visible text elements (and legend and colorbar titles) whose ink crosses the page boundary,
 /// or whose lines the text renderer omits at its box's vertical limit or its 200-line limit.
@@ -27,7 +28,9 @@ pub struct TextLoss {
     /// text draws them. For a scale bar, its box is too small for its labels and bar
     /// ([`BarLayout::cramped`]): its bar drawn below it, or its end label past its side or over
     /// its first label. For a colorbar, also set, with no line counted, when its labels would
-    /// spill out of its box ([`colorbar_plan`]).
+    /// spill out of its box, or an end is left out for touching the other ([`colorbar_plan`]). For
+    /// a profile, also set, with no line counted, when its title is shortened or left out between
+    /// its section's names ([`profile_title_cut`]).
     pub below_box: bool,
     /// Some of them come past the 200 lines a text draws, whatever its box: only splitting the
     /// text draws them.
@@ -56,14 +59,30 @@ pub fn text_losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo) -> 
 
 /// [`text_losses`] for the element `id` alone, measuring no other: `None` when it isn't cut off.
 pub fn text_loss(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, id: u32) -> Option<TextLoss> {
-    losses(layout, maps, dpi, info, Some(id)).pop()
+    losses(layout, maps, dpi, info, Some(&[id])).pop()
+}
+
+/// [`text_loss`] for each of the elements `ids`, in the layout's order, from one placement of the
+/// anchored boxes (#3925): asked one by one, each would place the whole layout again.
+pub fn text_losses_of(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, ids: &[u32]) -> Vec<TextLoss> {
+    losses(layout, maps, dpi, info, Some(ids))
+}
+
+/// Whether ink bounded by `[left, top, right, bottom]` pixels, in element `e` drawn upright in `r`
+/// and turned with it about the box's centre, crosses the edge of a page of `w` × `h` pixels.
+fn ink_off_page(e: &Element, r: Rect, [left, top, right, bottom]: [f32; 4], (w, h): (f32, f32)) -> bool {
+    let turn = Transform::from_rotate_at(e.rotation() as f32, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
+    let mut corners = [(left, top), (right, top), (left, bottom), (right, bottom)].map(|(x, y)| tiny_skia::Point::from_xy(x, y));
+    turn.map_points(&mut corners);
+    corners.iter().any(|p| p.x < 0.0 || p.y < 0.0 || p.x > w || p.y > h)
 }
 
 /// Whether a scale bar `e` drawn in `r` puts a label's ink past the page's `size` in pixels, and
 /// whether its box is too small for its labels and bar ([`BarLayout::cramped`]), its labels placed
 /// by [`bar_layout`] as the drawing places them: their line's middle at `label_y`, each centred on
-/// its advance as `text_at` draws it, and its unit label where it is drawn; and whether that unit
-/// label is shortened or left out to fit ([`BarLayout::unit_cut`]). `None` when it draws no bar.
+/// its advance in the bar's face as the drawing writes it, and its unit label where it is drawn;
+/// and whether that unit label is shortened or left out to fit ([`BarLayout::unit_cut`]). `None`
+/// when it draws no bar.
 pub(super) fn bar_labels_cut(
     layout: &Layout,
     maps: &[Map],
@@ -76,15 +95,17 @@ pub(super) fn bar_labels_cut(
     let ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } = &layout.element(*frame)?.kind else { return None };
     let m = maps.get(map_index(maps, map)?)?;
     let ground = m.ground_res_at(&frame_camera(m, *center, *scale, *bearing, *pitch));
-    let bar = bar_layout(r, ground, &BarOptions::of(&e.kind)?, f64::from(ppp), layout.decimal_comma)?;
+    let options = BarOptions::of(&e.kind)?;
+    let bar = bar_layout(r, ground, &options, f64::from(ppp), layout.decimal_comma)?;
+    let face = options.face;
     let (w, h) = size;
     // Its labels, centred on their divisions, and its unit label where it is drawn.
     let unit = bar.unit.as_ref().map(|u| (u.x, u.y, u.text.as_str(), matches!(u.align, text::Align::Center)));
     let drawn = bar.labels.iter().map(|(x, s)| (*x, bar.label_y, s.as_str(), true)).chain(unit);
     let off_page = drawn.into_iter().any(|(x, y, s, centred)| {
-        let pen = if centred { x - text::measure(s, bar.px / 1.33, false) / 2.0 } else { x };
-        text::styled_bounds(s, bar.px, text::Face::default(), 0.0)
-            .is_some_and(|ink| pen + ink.left() < 0.0 || y + ink.top() < 0.0 || pen + ink.right() > w || y + ink.bottom() > h)
+        let pen = if centred { x - text::measure_in(s, bar.px / 1.33, face) / 2.0 } else { x };
+        text::styled_bounds(s, bar.px, face, 0.0)
+            .is_some_and(|ink| ink_off_page(e, r, [pen + ink.left(), y + ink.top(), pen + ink.right(), y + ink.bottom()], (w, h)))
     });
     Some((off_page, bar.cramped, bar.unit_cut))
 }
@@ -94,7 +115,11 @@ pub(super) fn bar_labels_cut(
 /// box by its alignment and stepped by its spaced pitch. A block taller than its box starts at its
 /// top whatever its alignment, so the same trailing lines are left out and counted as for a text
 /// at the top.
-pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, only: Option<u32>) -> Vec<TextLoss> {
+pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, only: Option<&[u32]>) -> Vec<TextLoss> {
+    // Measured where the page draws each element: an anchored one is where its frame shows its
+    // place (#3925), and not drawn where it doesn't.
+    let placed = super::with_anchors(layout, maps);
+    let layout = placed.as_ref().unwrap_or(layout);
     let (w, h, k) = page_geometry(layout, dpi);
     let ppp = (k / PT_PER_MM) as f32;
     let first = layout.first_frame().and_then(|id| layout.element(id)).and_then(|e| {
@@ -105,7 +130,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
     layout
         .elements
         .iter()
-        .filter(|e| e.visible && only.is_none_or(|id| id == e.id))
+        .filter(|e| e.visible && only.is_none_or(|ids| ids.contains(&e.id)))
         .filter_map(|e| {
             // At least a pixel each way, as the page draws it.
             let r = Rect::from_xywh((e.x * k) as f32, (e.y * k) as f32, ((e.w * k) as f32).max(1.0), ((e.h * k) as f32).max(1.0))?;
@@ -127,10 +152,26 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     unit_label,
                 });
             }
+            // A horizontal profile's title shortened, or left out, between its section's names
+            // (#3316).
+            if let ElementKind::Profile(p) = &e.kind {
+                return profile_title_cut(layout, maps, p, r, ppp).then(|| TextLoss {
+                    id: e.id,
+                    name: e.name.clone(),
+                    left_out: 0,
+                    at_least: false,
+                    below_box: true,
+                    past_limit: false,
+                    off_page: false,
+                    unit_label: None,
+                });
+            }
             // A colorbar's labels left out for want of height, said with its title (#2638).
             let mut labels_cut = false;
+            // How tall a legend's first title row is, in pixels.
+            let mut title_row = 0.0;
             // `fits`: how many of its lines the element draws, when it decides that itself.
-            let (s, size, face, align, spacing, rotation, title, broken, fits, block) = match &e.kind {
+            let (s, size, face, align, spacing, title, broken, fits, block) = match &e.kind {
                 ElementKind::Text {
                     text: t,
                     size,
@@ -141,7 +182,6 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     letter_spacing,
                     font,
                     font_name,
-                    rotation,
                     wrap,
                     valign,
                     line_spacing,
@@ -152,42 +192,35 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                         text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing).with_block(*valign, *line_spacing);
                     // Its lines as they are drawn: in its case, a wrapped text's broken to its box.
                     let s = drawn_text(expand(t, layout, info, first), *case, *wrap, e.w, *size, style);
-                    (
-                        s,
-                        *size as f32,
-                        style.face,
-                        *align,
-                        *letter_spacing as f32,
-                        *rotation as f32,
-                        false,
-                        *wrap,
-                        None,
-                        (style.valign, style.line_spacing),
-                    )
+                    (s, *size as f32, style.face, *align, *letter_spacing as f32, false, *wrap, None, (style.valign, style.line_spacing))
                 }
-                // Its title at the size it is drawn at, its legend's text size (#2581).
-                ElementKind::Legend { title, frame, text_size, .. } => {
+                // Its title at the size it is drawn at, its legend's text size (#2581), in the
+                // lines it is wrapped to and draws in its box's height (#3129).
+                ElementKind::Legend { title, subtitle, frame, text_size, color, font, font_name, styles, .. } => {
+                    // A title without ink loses no line, as a text without ink. The legend is then
+                    // looked at only for a subtitle that has ink, which is the legend's own.
+                    let clear = |c: Option<Rgba>| c.is_some_and(|c| c.a() == 0);
+                    let titled = !clear(styles.title.color.or(*color));
+                    if !titled && (subtitle.is_empty() || clear(*color)) {
+                        return None;
+                    }
                     let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
                     map_index(maps, map)?;
-                    let size = LEGEND_TITLE_PT * legend_size(*text_size);
-                    (
-                        title.clone(),
-                        size,
-                        text::Face { bold: true, ..Default::default() },
-                        TextAlign::Left,
-                        0.0,
-                        0.0,
-                        true,
-                        false,
-                        None,
-                        (TextVAlign::Top, USUAL_LINE_SPACING),
-                    )
+                    let (factor, rows) = (styles.title.factor(), styles.title.row_factor());
+                    let size = LEGEND_TITLE_PT * legend_size(*text_size) * factor;
+                    let face = level_face(styles.title, legend_face(*font, font_name.as_deref()), true);
+                    let lines = if titled { legend_title_lines_in(title, e.w, *text_size, (face, factor)) } else { Vec::new() };
+                    let fits = legend_title_drawn(lines.len(), r.height(), legend_size(*text_size) * rows, ppp);
+                    title_row = LEGEND_ROW * legend_size(*text_size) * rows * ppp;
+                    // A title smaller than usual keeps its lines as far apart.
+                    let block = (TextVAlign::Top, USUAL_LINE_SPACING * (rows / factor));
+                    (lines.join("\n"), size, face, TextAlign::Left, 0.0, true, true, Some(fits), block)
                 }
                 // A colorbar's title in the lines it is drawn in (#2493), when it draws one: its
                 // frame's map has a raster with a colour scale (else it draws a placeholder).
                 // Its labels, too, when they would spill out of the element (#2638), as the colorbar
                 // lays them out ([`colorbar_plan`]).
-                ElementKind::Colorbar { frame, layer, title, orientation, ticks, tick_side, reverse, .. } => {
+                ElementKind::Colorbar { frame, layer, title, orientation, ticks, tick_side, reverse, text_size, decimals, .. } => {
                     let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
                     let m = maps.get(map_index(maps, map)?)?;
                     let scale = rustgis_map::layout::colorbar_layer(m, layer.as_deref())
@@ -201,6 +234,8 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                         reverse: *reverse,
                         comma: layout.decimal_comma,
                         ink: INK,
+                        text_pt: *text_size,
+                        decimals: *decimals,
                     };
                     let plan = colorbar_plan(r, &scale, &bar, ppp);
                     let lines = if title.is_empty() { Vec::new() } else { colorbar_title_lines(title, e.w) };
@@ -216,7 +251,6 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                         colorbar_title_style().face,
                         TextAlign::Left,
                         0.0,
-                        0.0,
                         false,
                         true,
                         Some(fits),
@@ -229,14 +263,13 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
             // A legend's title sits in the middle of its first row, which grows with its size.
             // A text's first line, where its block alignment puts it ([`block_shift`]).
             let mut cy = if title {
-                r.y() + LEGEND_ROW * (size / LEGEND_TITLE_PT) * ppp / 2.0
+                r.y() + title_row / 2.0
             } else {
                 let shift = text_shift(block.0, f64::from(r.height()), f64::from(px), &s, f64::from(block.1)) as f32;
                 r.y() + shift + px * 0.6
             };
-            let turn = Transform::from_rotate_at(rotation, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
-            // Legend titles are drawn on one line, unlike text elements' explicit line breaks.
-            let lines = std::iter::once(s.as_str()).filter(|_| title).chain(s.lines().filter(|_| !title));
+            let turn = Transform::from_rotate_at(e.rotation() as f32, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
+            let lines = s.lines();
             let (mut cut, mut left_out, mut below_box, mut past_limit, mut off_page) = (false, 0, false, false, false);
             for (i, line) in lines.enumerate() {
                 let drawn = match fits {
@@ -275,15 +308,27 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 cy += px * 1.25 * block.1;
             }
             // A legend's subtitle, one line under its title, can run off the page too (#3324).
-            if let ElementKind::Legend { title, subtitle, text_size, .. } = &e.kind
+            if let ElementKind::Legend { title, subtitle, text_size, color, font, font_name, styles, .. } = &e.kind
                 && !subtitle.is_empty()
+                && color.is_none_or(|c| c.a() != 0)
             {
                 let size = legend_size(*text_size);
                 let row = LEGEND_ROW * size * ppp;
-                let cy = r.y() + if title.is_empty() { 0.0 } else { row * LEGEND_TITLE_ROWS } + row / 2.0;
-                let ink = text::styled_bounds(subtitle, LEGEND_LABEL_PT * size * 1.33 * ppp, text::Face::default(), 0.0);
+                // Under the title's lines as it is drawn, wrapped to its box (#3129).
+                let head = if title.is_empty() {
+                    0.0
+                } else {
+                    let face = level_face(styles.title, legend_face(*font, font_name.as_deref()), true);
+                    let lines = legend_title_lines_in(title, e.w, *text_size, (face, styles.title.factor()));
+                    let size = size * styles.title.row_factor();
+                    title_block(legend_title_drawn(lines.len(), r.height(), size, ppp), size, ppp)
+                };
+                let cy = r.y() + head + row / 2.0;
+                let face = legend_face(*font, font_name.as_deref());
+                let ink = text::styled_bounds(subtitle, LEGEND_LABEL_PT * size * 1.33 * ppp, face, 0.0);
                 off_page |= ink.is_some_and(|ink| {
-                    r.x() + ink.left() < 0.0 || r.x() + ink.right() > w as f32 || cy + ink.top() < 0.0 || cy + ink.bottom() > h as f32
+                    let at = [r.x() + ink.left(), cy + ink.top(), r.x() + ink.right(), cy + ink.bottom()];
+                    ink_off_page(e, r, at, (w as f32, h as f32))
                 });
             }
             // A wrapped text ends at the line past the 200 drawn ([`wrapped`]): it may go on.
@@ -307,8 +352,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
 /// can merge repeated element IDs across series pages before calling this, so a PDF's fallback
 /// rendering and repeated pages never multiply the count. Its advice fits the texts of `layout`
 /// named: breaking lines by hand or wrapping them for a text not wrapped (#2346), only the box or
-/// the size when all are wrapped to their boxes, and line breaks without the wrap for a legend's
-/// title, which has none.
+/// the size when all are wrapped to their boxes, a legend's and a colorbar's titles being so.
 pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option<String> {
     if clipped.is_empty() {
         return None;
@@ -317,12 +361,13 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
     if clipped.len() > 10 {
         names.push_str(&format!(" and {} more", clipped.len() - 10));
     }
-    // Each text's wrap; `None` for a legend's or a colorbar's title, or an element gone since,
-    // which keep the advice they always had.
+    // Each text's wrap; `None` for an element gone since, which keeps the advice it always had.
     let wraps = clipped
         .iter()
         .map(|(id, _)| match layout.element(*id).map(|e| &e.kind) {
             Some(ElementKind::Text { wrap, .. }) => Some(*wrap),
+            // A legend's title (#3129) and a colorbar's wrap to their boxes.
+            Some(ElementKind::Legend { .. } | ElementKind::Colorbar { .. }) => Some(true),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -331,12 +376,16 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
     // Colorbars alone: their titles already wrap, and a tick label isn't fixed by a line break
     // (#2638).
     let colorbars = clipped.iter().all(|(id, _)| matches!(layout.element(*id).map(|e| &e.kind), Some(ElementKind::Colorbar { .. })));
+    // Profiles alone: their titles are shortened to the room between their section's names (#3316).
+    let profiles = clipped.iter().all(|(id, _)| matches!(layout.element(*id).map(|e| &e.kind), Some(ElementKind::Profile(_))));
     let advice = if bars && clipped.len() == 1 {
         "move it inside the page or make its box larger, or reduce its text size"
     } else if bars {
         "move them inside the page or make their boxes larger, or reduce their text size"
     } else if colorbars {
         "make the colorbar larger or its title shorter, so its title lines and tick labels fit"
+    } else if profiles {
+        "make the profile longer or its title shorter, so its title fits between its section's names"
     } else if wraps.contains(&Some(false)) {
         "resize or move the text, reduce its size, add line breaks, or turn on Wrap to the box"
     } else if wraps.iter().all(|w| *w == Some(true)) {
@@ -347,6 +396,17 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
     Some(format!("Text is cut off in {} layout element(s): {names}; {advice}", clipped.len()))
 }
 
+/// How many `names` there are, and the first ten of them joined, the rest counted: a notice of
+/// every scale bar a frame carries stays short.
+fn up_to_ten(names: Vec<String>) -> (usize, String) {
+    let n = names.len();
+    let mut joined = names.into_iter().take(10).collect::<Vec<_>>().join(", ");
+    if n > 10 {
+        joined.push_str(&format!(" and {} more", n - 10));
+    }
+    (n, joined)
+}
+
 /// What scale bars whose labels don't fit are told (#2581), from their [`TextLoss`]es: one notice
 /// a kind, with the bars' count and names. Their boxes too small for their labels and bars (a bar
 /// drawn below its box, or an end label past its side), a label off the page, and a unit label
@@ -354,16 +414,15 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
 pub fn scale_bar_fit_notices(losses: &[TextLoss]) -> Vec<String> {
     let said = |small: bool| {
         let kind = |l: &&TextLoss| if small { l.below_box } else { l.off_page };
-        let names: Vec<String> = losses.iter().filter(kind).map(|l| format!("\"{}\"", l.name)).collect();
-        let (n, names) = (names.len(), names.join(", "));
+        let (n, names) = up_to_ten(losses.iter().filter(kind).map(|l| format!("\"{}\"", l.name)).collect());
         match (n, small) {
             (0, _) => None,
             (1, true) => Some(format!(
-                "Scale bar {names}: its box is too small for its labels at their size, so they or its bar run past it; make it larger or reduce its text size"
+                "Scale bar {names}: its box is too small for its labels at their size, so they crowd each other, run past it, or leave its bar below it; make it larger or reduce its text size"
             )),
             (1, false) => Some(format!("Scale bar {names}: a label runs off the page; move it inside the page or reduce its text size")),
             (_, true) => Some(format!(
-                "{n} scale bars ({names}): their boxes are too small for their labels at their size, so they or their bars run past them; make them larger or reduce their text size"
+                "{n} scale bars ({names}): their boxes are too small for their labels at their size, so they crowd each other, run past them, or leave their bars below them; make them larger or reduce their text size"
             )),
             (_, false) => {
                 Some(format!("{n} scale bars ({names}): a label runs off the page; move them inside the page or reduce their text size"))
@@ -372,8 +431,7 @@ pub fn scale_bar_fit_notices(losses: &[TextLoss]) -> Vec<String> {
     };
     // A unit label shortened to fit, or left out with no room for it.
     let unit_said = |cut: UnitLabelCut| {
-        let names: Vec<String> = losses.iter().filter(|l| l.unit_label == Some(cut)).map(|l| format!("\"{}\"", l.name)).collect();
-        let (n, names) = (names.len(), names.join(", "));
+        let (n, names) = up_to_ten(losses.iter().filter(|l| l.unit_label == Some(cut)).map(|l| format!("\"{}\"", l.name)).collect());
         match (n, cut) {
             (0, _) => None,
             (1, UnitLabelCut::Shortened) => Some(format!(
@@ -432,4 +490,277 @@ pub fn off_page_notice(loss: &TextLoss) -> Option<String> {
             loss.name, loss.id
         )
     })
+}
+
+/// [`off_page_notice`] for the texts of `losses` whose ink crosses the page's edge, in one notice
+/// (#4013): one text by itself as that says it, several with their count, naming up to ten. `None`
+/// when none does.
+pub fn texts_off_page_notice(losses: &[TextLoss]) -> Option<String> {
+    let off: Vec<&TextLoss> = losses.iter().filter(|l| l.off_page).collect();
+    match off.as_slice() {
+        [] => None,
+        [one] => off_page_notice(one),
+        many => {
+            let (n, names) = up_to_ten(many.iter().map(|l| format!("\"{}\" ({})", l.name, l.id)).collect());
+            Some(format!(
+                "{n} texts run off the page, so part of each isn't drawn: {names}; move them inside the page, resize them or reduce their size"
+            ))
+        }
+    }
+}
+
+/// Millimetres in a point: outline and line widths are in points.
+const MM_PER_PT: f64 = 25.4 / 72.0;
+
+/// How far past the page's edge a drawn box may reach and not be said (#3389): less is rounding.
+const OFF_PAGE_SLACK_MM: f64 = 0.01;
+
+/// A layout element whose drawn box crosses the page's edge (#3389), so an export cuts it there or
+/// leaves it out. Texts and scale bars are measured by their ink instead ([`off_page_notice`],
+/// [`scale_bar_fit_notices`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffPage {
+    pub id: u32,
+    pub name: String,
+    /// How far, in millimetres, its drawn box reaches past the page's left, top, right and bottom
+    /// edges: 0 where it doesn't.
+    pub past: [f64; 4],
+    /// None of it is on the page: an export leaves it out.
+    pub whole: bool,
+    /// A map frame, said only when more than half of it is off the page: a frame may bleed past the
+    /// edge on purpose.
+    pub frame: bool,
+}
+
+/// The box element `e` draws in, in millimetres from the page's top left (`x0, y0, x1, y1`): a
+/// line's stroke along its direction (its ends butt, as it is drawn) and its arrowheads, a shape's
+/// or a frame's box grown by half its outline, and its background's box (#2257), padding and half
+/// its outline included, all turned as the element is drawn; a background with neither
+/// fill nor outline to show draws nothing. A text's or a scale bar's own ink is measured where it
+/// is laid out ([`off_page_notice`]), so only its background counts here. `None` when it has no
+/// finite box, or for a text or scale bar without a background that shows.
+pub(super) fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
+    let half = |pt: f64| if pt.is_finite() { pt.max(0.0) * MM_PER_PT / 2.0 } else { 0.0 };
+    let (x0, y0, x1, y1) = (e.x, e.y, e.x + e.w, e.y + e.h);
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let own = match &e.kind {
+        ElementKind::Text { .. } | ElementKind::ScaleBar { .. } => None,
+        ElementKind::Line { width, dir, head, .. } => {
+            // A head is a triangle as wide as 0.45 of its length either side of the line (at least
+            // the stroke's width), its length growing with the width but never past 40% of the
+            // line, as the line is drawn.
+            let heads = match head {
+                LineHead::None => 0.0,
+                LineHead::Start | LineHead::End => 1.0,
+                LineHead::Both => 2.0,
+            };
+            let w = if width.is_finite() { width.max(0.0) } else { 0.0 };
+            let head_half = if heads > 0.0 {
+                let len = (e.w * e.w + e.h * e.h).sqrt();
+                let along = match dir {
+                    LineDir::Horizontal => e.w.abs(),
+                    LineDir::Vertical => e.h.abs(),
+                    LineDir::Falling | LineDir::Rising => len,
+                };
+                let head_len = ((6.0 + 2.5 * w) * MM_PER_PT).min(along * 0.4 / heads);
+                (head_len * 0.45).max(w * MM_PER_PT)
+            } else {
+                0.0
+            };
+            let s = half(*width).max(head_half);
+            Some(match dir {
+                // Its ends butt and stop at the box's: only across it do the stroke and heads reach
+                // past.
+                LineDir::Horizontal => (x0, cy - s, x1, cy + s),
+                LineDir::Vertical => (cx - s, y0, cx + s, y1),
+                // Across a slanted line, the stroke's corners and the heads' wings reach past its
+                // ends by `s` turned with it: `s` times the slope's height over its length
+                // sideways, times its width over its length up and down.
+                LineDir::Falling | LineDir::Rising => {
+                    let len = (e.w * e.w + e.h * e.h).sqrt();
+                    let (sx, sy) = if len > 0.0 { (s * e.h.abs() / len, s * e.w.abs() / len) } else { (s, s) };
+                    (x0 - sx, y0 - sy, x1 + sx, y1 + sy)
+                }
+            })
+        }
+        ElementKind::Rectangle { outline, width, .. } | ElementKind::Ellipse { outline, width, .. } => {
+            let s = if outline.a() > 0 { half(*width) } else { 0.0 };
+            Some((x0 - s, y0 - s, x1 + s, y1 + s))
+        }
+        ElementKind::MapFrame { border_color, border_width, .. } => {
+            let s = if border_color.a() > 0 { half(*border_width) } else { 0.0 };
+            Some((x0 - s, y0 - s, x1 + s, y1 + s))
+        }
+        _ => Some((x0, y0, x1, y1)),
+    };
+    // Turned about the element's centre, its own box takes up the box of its turned corners; an
+    // ellipse, the box of its turned curve.
+    let own = own.map(|(x0, y0, x1, y1)| {
+        let (sin, cos) = e.rotation().to_radians().sin_cos();
+        if sin == 0.0 && cos > 0.0 {
+            return (x0, y0, x1, y1);
+        }
+        if matches!(e.kind, ElementKind::Ellipse { .. }) {
+            // The curve turned, and its outline's half width (`x1 - x0` past the box) all round.
+            let (a, b) = (e.w / 2.0, e.h / 2.0);
+            let s = ((x1 - x0) - e.w) / 2.0;
+            let (hw, hh) = ((a * cos).hypot(b * sin) + s, (a * sin).hypot(b * cos) + s);
+            return (cx - hw, cy - hh, cx + hw, cy + hh);
+        }
+        // A rounded box turns as its square part does, its corners as circles of their radius.
+        if let ElementKind::Rectangle { radius, .. } = e.kind
+            && radius > 0.0
+        {
+            let r = radius.min(e.w.min(e.h) / 2.0).max(0.0);
+            let s = ((x1 - x0) - e.w) / 2.0;
+            let (iw, ih) = (e.w - 2.0 * r, e.h - 2.0 * r);
+            let hw = (iw * cos.abs() + ih * sin.abs()) / 2.0 + r + s;
+            let hh = (iw * sin.abs() + ih * cos.abs()) / 2.0 + r + s;
+            return (cx - hw, cy - hh, cx + hw, cy + hh);
+        }
+        let turned = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
+            let (dx, dy) = (x - cx, y - cy);
+            (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+        });
+        turned.iter().fold((f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |b, p| {
+            (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
+        })
+    });
+    // A background fills the element's box and its padding, its corners rounded, its outline
+    // centred on that edge, all turned about the element's centre.
+    let back = e.background.filter(|b| b.fill.a() > 0 || (b.width > 0.0 && b.outline.a() > 0)).map(|b| {
+        let pad = if b.padding.is_finite() { b.padding.max(0.0) } else { 0.0 };
+        let stroke = if b.width > 0.0 && b.outline.a() > 0 { half(b.width) } else { 0.0 };
+        let (bw, bh) = (e.w + 2.0 * pad, e.h + 2.0 * pad);
+        let rad = if b.radius.is_finite() { b.radius.clamp(0.0, bw.min(bh).max(0.0) / 2.0) } else { 0.0 };
+        // Turned, the box of its square part grows as a box does, and the rounded corners as
+        // circles: by their radius whichever way it turns.
+        let (sin, cos) = e.rotation().to_radians().sin_cos();
+        let (iw, ih) = (bw - 2.0 * rad, bh - 2.0 * rad);
+        let hw = (iw * cos.abs() + ih * sin.abs()) / 2.0 + rad + stroke;
+        let hh = (iw * sin.abs() + ih * cos.abs()) / 2.0 + rad + stroke;
+        (cx - hw, cy - hh, cx + hw, cy + hh)
+    });
+    let drawn = match (own, back) {
+        (Some(o), Some(b)) => (o.0.min(b.0), o.1.min(b.1), o.2.max(b.2), o.3.max(b.3)),
+        (Some(o), None) => o,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    [drawn.0, drawn.1, drawn.2, drawn.3].iter().all(|v| v.is_finite()).then_some(drawn)
+}
+
+/// Whether element `e` of `layout` runs off the page, and how far ([`OffPage`]): `None` when it
+/// doesn't, when it is hidden (an export doesn't draw it), or for a rectangle whose box is the
+/// page's own, a neatline, whose outline the page's edge cuts on purpose. A text or a scale bar is
+/// measured by its background only ([`drawn_box`]). An anchored element isn't measured: the page
+/// draws it where its frame shows its place, and not at all where it doesn't (#3925).
+pub fn element_off_page(layout: &Layout, e: &Element) -> Option<OffPage> {
+    // An anchored element is drawn where its frame shows its place (#3925), not at its box.
+    if !e.visible || e.anchor.is_some() {
+        return None;
+    }
+    let (pw, ph) = (layout.width, layout.height);
+    let near = |a: f64, b: f64| (a - b).abs() <= OFF_PAGE_SLACK_MM;
+    if matches!(e.kind, ElementKind::Rectangle { .. })
+        && e.background.is_none()
+        && e.rotation() == 0.0
+        && near(e.x, 0.0)
+        && near(e.y, 0.0)
+        && near(e.x + e.w, pw)
+        && near(e.y + e.h, ph)
+    {
+        return None;
+    }
+    let (x0, y0, x1, y1) = drawn_box(e)?;
+    let past = [-x0, -y0, x1 - pw, y1 - ph].map(|v| if v > OFF_PAGE_SLACK_MM { v } else { 0.0 });
+    if past.iter().all(|v| *v == 0.0) {
+        return None;
+    }
+    let whole = x1 <= 0.0 || y1 <= 0.0 || x0 >= pw || y0 >= ph;
+    let frame = matches!(e.kind, ElementKind::MapFrame { .. });
+    if frame && !whole {
+        // On the page: the part of the box between its edges.
+        let on = (x1.min(pw) - x0.max(0.0)).max(0.0) * (y1.min(ph) - y0.max(0.0)).max(0.0);
+        if on >= (x1 - x0) * (y1 - y0) / 2.0 {
+            return None;
+        }
+    }
+    Some(OffPage { id: e.id, name: e.name.clone(), past, whole, frame })
+}
+
+/// [`elements_off_page`] of the page as it is drawn: an anchored element is measured where its
+/// frame shows its place (#3925), which [`element_off_page`] alone can't know.
+pub fn elements_off_page_placed(layout: &Layout, maps: &[Map]) -> Vec<OffPage> {
+    let Some(mut placed) = super::with_anchors(layout, maps) else { return elements_off_page(layout) };
+    placed.elements.iter_mut().for_each(|e| e.anchor = None);
+    elements_off_page(&placed)
+}
+
+/// [`element_off_page`] of the element `id` where the page draws it: an anchored one where its
+/// frame shows its place (#3925).
+pub fn element_off_page_placed(layout: &Layout, maps: &[Map], id: u32) -> Option<OffPage> {
+    let Some(mut placed) = super::with_anchors(layout, maps) else { return element_off_page(layout, layout.element(id)?) };
+    placed.element_mut(id)?.anchor = None;
+    element_off_page(&placed, placed.element(id)?)
+}
+
+/// Every element of `layout` [`element_off_page`] finds off the page, in the layout's order.
+pub fn elements_off_page(layout: &Layout) -> Vec<OffPage> {
+    layout.elements.iter().filter_map(|e| element_off_page(layout, e)).collect()
+}
+
+/// A length in millimetres as a notice gives it: up to a tenth (a tenth at least, so a reach past
+/// the edge never reads 0), without a trailing `.0`. Rounding noise (40.2 held as 40.2000…01) is
+/// not taken up.
+pub(super) fn mm(v: f64) -> String {
+    let s = format!("{:.1}", ((v * 10.0 - 1e-6).ceil() / 10.0).max(0.1));
+    match s.strip_suffix(".0") {
+        Some(whole) => whole.to_string(),
+        None => s,
+    }
+}
+
+/// What an element placed, moved or resized past the page's edge is told (#3389), from its
+/// [`OffPage`]: how far past which edges it runs, and that an export cuts it there; or that it is
+/// off the page and an export leaves it out.
+pub fn element_off_page_notice(o: &OffPage) -> String {
+    let who = format!("\"{}\" ({})", o.name, o.id);
+    if o.whole {
+        return format!("{who} is off the page, so an export leaves it out; move it onto the page");
+    }
+    if o.frame {
+        return format!(
+            "More than half of the map frame {who} is off the page, so an export cuts it at the page's edge; move it onto the page or make it smaller"
+        );
+    }
+    let edges = ["left", "top", "right", "bottom"]
+        .iter()
+        .zip(o.past)
+        .filter(|(_, v)| *v > 0.0)
+        .enumerate()
+        .map(|(i, (edge, v))| format!("{} mm past {} {edge} edge", mm(v), if i == 0 { "the page's" } else { "its" }))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    format!("{who} runs {edges}, so an export cuts it there; move it inside the page or make it smaller")
+}
+
+/// One counted notice for the elements off the page (#3389), naming up to ten: what an export
+/// leaves out of them, and what a change of the page's size takes off it. `None` when there are
+/// none.
+pub fn elements_off_page_notice(off: &[OffPage]) -> Option<String> {
+    named_off_page_notice(off.iter().map(|o| format!("\"{}\" ({})", o.name, o.id)).collect())
+}
+
+/// [`elements_off_page_notice`] for elements already named, as a report names each with its
+/// layout: one notice however many layouts they are on, counted, naming up to ten.
+pub fn named_off_page_notice(named: Vec<String>) -> Option<String> {
+    if named.is_empty() {
+        return None;
+    }
+    let (n, names) = up_to_ten(named);
+    let (counted, they) = if n == 1 { ("1 layout element runs".to_string(), "it") } else { (format!("{n} layout elements run"), "them") };
+    Some(format!(
+        "{counted} past the page's edge, so an export cuts {they} there or leaves {they} out: {names}; move {they} inside the page, make {they} smaller or make the page larger"
+    ))
 }

@@ -290,10 +290,10 @@ impl<'a> Prepare<'a> {
             // found: such a feature isn't one without geometry, which a filter would find.
             let rows: Vec<String> = dataset
                 .features
-                .iter()
-                .filter(|f| f.geometry.as_ref().is_some_and(|g| !g.is_finite()))
+                .rows()
+                .filter(|f| f.geometry().is_some_and(|g| !g.is_finite()))
                 .take(3)
-                .map(|f| f.id.to_string())
+                .map(|f| f.id().to_string())
                 .collect();
             let more = if unsaved > rows.len() { ", …" } else { "" };
             let word = if unsaved == 1 { "id" } else { "ids" };
@@ -322,7 +322,7 @@ impl<'a> Prepare<'a> {
             ));
         }
         let count = conflicts.iter().flat_map(|c| &c.values).filter(|(_, v)| v.is_non_finite()).count();
-        let place = crate::notice_text::NoticeText::format("offline area {name}'s conflicts", [("name", format!("'{area}'").into())]);
+        let place = crate::notice_text::NoticeText::format("the conflicts of offline area {name}", [("name", format!("'{area}'").into())]);
         self.record_numbers(count, place);
     }
 
@@ -796,14 +796,14 @@ fn public_address_at(address: &str, depth: usize) -> Kept {
 }
 
 /// A COG address without its look (`…#bands=…`), and the look as written. A reader takes any word
-/// for `dequantize` and `cube`, but a saved look holds only numbers and these keys' own words: any
+/// for `dequantize`, `cube` and `scaled`, but a saved look holds only numbers and these keys' own words: any
 /// other, or a key not named here, stays in the address and goes as any other fragment does.
 pub(crate) fn split_look(address: &str) -> (&str, &str) {
     let file = crate::render::rustgis_tiles::cog::split(address).0;
     let look = address.get(file.len()..).unwrap_or("");
     let plain = look.split(['#', '&']).filter(|kv| !kv.is_empty()).all(|kv| {
         // `Look::parse` has checked that `bands` and `range` are numbers.
-        matches!(kv.split_once('='), Some(("bands" | "range", _) | ("dequantize", "aef" | "none") | ("cube", "0" | "1")))
+        matches!(kv.split_once('='), Some(("bands" | "range", _) | ("dequantize", "aef" | "none") | ("cube" | "scaled", "0" | "1")))
     });
     if plain { (file, look) } else { (address, "") }
 }

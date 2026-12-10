@@ -1,6 +1,6 @@
 # Roadmap
 
-_Last reviewed: 2026-11-22 (v0.8.0). Reviewed at each release; if this date is old, trust the
+_Last reviewed: 2026-12-06 (v0.10.0). Reviewed at each release; if this date is old, trust the
 linked issues over this page._
 
 This page lists the work planned for RustGIS and where help is most useful; details of each item
@@ -69,11 +69,8 @@ The shared pieces the everyday workflow stands on.
 ### Correct results
 A result is right, or RustGIS says what it lost or assumed
 ([AGENTS.md](AGENTS.md#never-silent)).
-- Known silent losses: DXF polyface faces with missing vertices and unreadable supplied Z outside 3D POLYLINE vertices; and the text
-  reader loss listed as `Silent` in `crates/engine/tests/integration/never_silent_reading.rs`:
-  attribute fields/values in XLSB short-cell workbooks (the original SheetJS 0.18.5 clean
-  workbook retains its point but no attributes, without a notice). A fix makes
-  its case `Said` or `Imported` _(open)_.
+- Known silent losses still to cover: DXF unreadable extrusion Z (group 230) on entities other than circles and arcs;
+  XLSB cached formula errors (`BrtFmlaError`) and rich inline strings (`BrtCellRString`) skipped by the workbook reader _(open)_.
 - Lossy sample files in `never_silent_reading.rs` for the readers it doesn't cover yet:
   remaining distinct loss families and parser paths (see the finite
   [coverage inventory](crates/engine/testdata/reading-losses/README.md#coverage-boundaries)). It covers GeoJSON, TopoJSON, CSV,
@@ -85,9 +82,6 @@ A result is right, or RustGIS says what it lost or assumed
   error-cell losses for XLSX and invalid-date losses for standalone DBF; other loss kinds remain.
   XLSM shares the XLSX parser; macros are untested.
   Exports are checked by `never_silent_roundtrip.rs` _(open)_.
-- The remaining loss notices classified by code (the engine carries codes through reader and
-  tool results today), so `rustgis-cli run --strict`, Python's warnings and MCP's `losses` see
-  them ([#2371](https://github.com/opengeos/RustGIS/issues/2371)).
 - NTv2 grid shifts named in a file's own definition (a WKT or PROJ string that binds NAD27 to
   WGS 84 through a `.gsb` grid), which are said but not applied today (the grids PROJ's
   operations use are applied when present and downloaded on request). _Coordinate first_ (needs
@@ -128,11 +122,10 @@ features build on.
 Big layers work, or say plainly where they stop
 ([#1111](https://github.com/opengeos/RustGIS/issues/1111),
 [#1227](https://github.com/opengeos/RustGIS/issues/1227)).
-- An adjustable memory budget, and the feature cap (2 million on the desktop, 500,000 in the
-  browser) lifted for the sources that still have it: everything but local or uploaded GeoPackage,
+- Lift the feature cap (2 million on the desktop, 500,000 in the browser) for the sources that
+  still have it: everything but local or uploaded GeoPackage,
   FlatGeobuf, GeoParquet and Shapefiles read in place, which are read a chunk at a time
   (`visits_chunks`). Remote FlatGeobuf and GeoParquet still stop at the cap when read whole.
-- Shapefile, KML, KMZ and GPX exported a chunk at a time, as the other formats are.
 - Faster drawing: layers read in place read and projected once per draw, filtered by extent
   ([#1065](https://github.com/opengeos/RustGIS/issues/1065)) (only the changed layer redrawn
   and a heavy layer drawn on several cores are done).
@@ -151,9 +144,7 @@ Big layers work, or say plainly where they stop
   ([#891](https://github.com/opengeos/RustGIS/issues/891)).
 - Waiting on upstream releases: Control-click menus on macOS
   ([#707](https://github.com/opengeos/RustGIS/issues/707)) and asking to save on ⌘Q
-  ([#966](https://github.com/opengeos/RustGIS/issues/966)), both on winit; FlatGeobuf export in
-  the web app, on a `flatgeobuf` crate release
-  ([#1111](https://github.com/opengeos/RustGIS/issues/1111)).
+  ([#966](https://github.com/opengeos/RustGIS/issues/966)), both on winit.
 - Docs: a pass over the user guide and the comparison pages against the app today, and short task
   tutorials for newcomers: buffer, select and export a list; edit a layer and save the result; a
   print layout _(open)_.
@@ -208,9 +199,11 @@ On top of the expression language:
 
 And alongside it:
 - Label placement: candidate positions, conflicts, obstacles and fitting
-  ([#995](https://github.com/opengeos/RustGIS/issues/995)); line labels that try other places
-  along the line (an offset above or below it is done) ([#1187](https://github.com/opengeos/RustGIS/issues/1187)).
-- Kernel density (heat map) as a renderer; point clustering.
+  ([#995](https://github.com/opengeos/RustGIS/issues/995)) (a weight and clearance per label
+  class, duplicate labels removed, a polygon's label where its text fits best, line labels that
+  try the other side or stretch along the line, point and polygon labels on two lines, and labels
+  that keep off other layers' points, lines and fills by an obstacle weight are done).
+- Point clustering (heat maps are done).
 - QGIS SVG markers from QGIS's own SVG library, brought in by the style importer (PNG, JPEG and
   SVG marker images are done, an SVG in its style's colours,
   [#2266](https://github.com/opengeos/RustGIS/issues/2266)), image fill patterns and a symbol
@@ -218,8 +211,7 @@ And alongside it:
 - A legend and colour bar on the map (layouts have both).
 - Extend QGIS QML style import beyond the supported renderers
   ([#882](https://github.com/opengeos/RustGIS/issues/882)); add SLD styles.
-- A histogram for raster stretches; editable raster class labels (labels from a colour table or
-  `.aux.xml` attribute table are read; [#889](https://github.com/opengeos/RustGIS/issues/889)).
+- A histogram for raster stretches.
 - What [#1042](https://github.com/opengeos/RustGIS/issues/1042) leaves open of UTM and MGRS
   grids: MGRS square labels in layout frames north of 84° N or south of 80° S, where MGRS uses UPS
   (measured and UTM zone graticules, MGRS labels elsewhere and UPS readouts are done) _(open)_;
@@ -229,7 +221,6 @@ And alongside it:
   [#596](https://github.com/opengeos/RustGIS/issues/596)).
 
 ### Edit
-- Selecting and deleting rows of a standalone table (its cells, rows and fields are editable).
 - Shared edges, so that moving one polygon boundary moves its neighbour's too
   ([#872](https://github.com/opengeos/RustGIS/issues/872)). Coincident vertices already move
   together (`edit.moveSharedVertex`, with Shared Vertices on); boundaries with different vertex
@@ -237,7 +228,6 @@ And alongside it:
 - Traverse closure for `edit.traverse`: a misclosure report, an optional compass-rule adjustment,
   curve legs and a form.
 - Editor tracking fields (created/edited by and at).
-- Attribute table columns: rename (hide and reorder are done) _(open)_.
 - Attribute forms: widgets, constraints and conditional visibility, on top of domains and
   subtypes.
 
@@ -263,8 +253,6 @@ attributes kept.
   reference cases _(open)_.
 
 ### Lay out and share
-- Layout legends: entries reordered and renamed, several values grouped into one unique-value
-  class (a label per layer and a classified raster's classes are done).
 - Map series at a fixed scale, and the current feature's attributes in the page's text (the
   page's feature, name and number drive styles through expressions today).
 

@@ -386,6 +386,10 @@ pub fn tr(lang: Lang, s: &str) -> &str {
         return t;
     }
     if lang == Lang::EN {
+        #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+        if pseudo::on() {
+            return pseudo::pad(s);
+        }
         return s;
     }
     plugin_tr(lang, s).unwrap_or(s)
@@ -417,6 +421,10 @@ pub fn tr_raw(lang: Lang, s: &str) -> &str {
         return t;
     }
     if lang == Lang::EN {
+        #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+        if pseudo::on() {
+            return pseudo::pad(s);
+        }
         return s;
     }
     plugin_tr_raw(lang, s).unwrap_or(s)
@@ -571,8 +579,8 @@ pub(crate) fn unmark_params(value: &mut serde_json::Value) {
     }
 }
 
-/// Puts what egui itself sends out of the window (the clipboard, the window title) in logical
-/// order.
+/// Puts what egui itself sends out of the window (the clipboard, the window title and the
+/// accessibility tree) in logical order.
 #[derive(Default)]
 pub(crate) struct LogicalOutput;
 
@@ -598,6 +606,45 @@ impl egui::Plugin for LogicalOutput {
                 restore(s);
             }
         }
+        if let Some(update) = &mut output.platform_output.accesskit_update {
+            for (_, node) in &mut update.nodes {
+                logical_names(node);
+            }
+        }
+    }
+}
+
+/// Puts the names a screen reader reads (label, description, a label's text...) in logical
+/// order: egui takes them from the painted text, which is in display form.
+///
+/// Two things stay as painted, because their character lengths and selection are measured on the
+/// painted galley and changing the text would put them out of step: the value of a text field,
+/// and the text runs (so what a caret or flat review reads in a selectable label is a known gap).
+fn logical_names(node: &mut egui::accesskit::Node) {
+    use egui::accesskit::Role;
+    macro_rules! restore {
+        ($get:ident, $set:ident) => {
+            if let Some(text) = node.$get().and_then(logical) {
+                node.$set(text);
+            }
+        };
+    }
+    let role = node.role();
+    if role == Role::TextRun {
+        return;
+    }
+    restore!(label, set_label);
+    restore!(description, set_description);
+    restore!(placeholder, set_placeholder);
+    restore!(tooltip, set_tooltip);
+    restore!(role_description, set_role_description);
+    restore!(state_description, set_state_description);
+    let editable = matches!(
+        role,
+        Role::TextInput | Role::MultilineTextInput | Role::SearchInput | Role::PasswordInput | Role::EditableComboBox | Role::SpinButton
+    );
+    if !editable {
+        restore!(value, set_value);
     }
 }
 
@@ -745,5 +792,16 @@ macro_rules! tl_raw {
 
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+pub(crate) mod pseudo;
+
+/// Whether the layout tests' long English is on, on this thread; never outside them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn pseudo_on() -> bool {
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    return pseudo::on();
+    #[cfg(not(all(any(test, feature = "testing"), target_os = "linux")))]
+    false
+}
 #[cfg(test)]
 mod tests;

@@ -292,7 +292,7 @@ fn classes(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, t: &Tokens) 
     ui.add_enabled_ui(!editing, |ui| {
         let count = extras(l).count();
         let at = c.name.and_then(|n| extras(l).position(|k| k.name == n));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let full = l.labels.classes.len() >= MAX_LABEL_CLASSES;
             let max = MAX_LABEL_CLASSES.to_string();
             let new = ui
@@ -331,7 +331,11 @@ fn classes(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, t: &Tokens) 
                 }
             }
             // At the far end and in red: it is the one that deletes, and its name is close to
-            // Rename's.
+            // Rename's. On a row of its own where the pane is too narrow for it beside the rest.
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            if ui.available_size_before_wrap().x < crate::widgets::text_w(ui, tl!("Remove"), font) + 2.0 * ui.spacing().button_padding.x {
+                ui.end_row();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let remove = ui
                     .add_enabled(at.is_some(), egui::Button::new(RichText::new(tl!("Remove")).color(t.red)))
@@ -853,6 +857,61 @@ pub(crate) fn family_picker(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::
     Picked { response, chosen }
 }
 
+/// The box that lets a point's or a polygon's label go on two lines where it doesn't fit on one.
+fn stack_box(app: &mut RustGisApp, ui: &mut Ui, c: &Class, help: &str) {
+    let mut on = c.it.stack;
+    if ui.checkbox(&mut on, tl!("Stack the text on two lines when it doesn't fit")).on_hover_text(help).changed() {
+        run(app, "labels.placement", c.params(json!({"stack": on})));
+    }
+}
+
+/// The row that lets a point's or a polygon's label that fits nowhere try smaller sizes, down to a
+/// minimum (#3898): a box, then, while it is on, the smallest size.
+fn shrink_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, help: &str) {
+    use rustgis_engine::map::symbology::{DEFAULT_LABEL_MIN_SIZE, label_min_size};
+    // The size on a line of its own, under the box: the box's text takes the pane's width.
+    ui.vertical(|ui| {
+        let label = tl!("Make the label smaller when it doesn't fit");
+        let mut on = c.it.min_size.is_some();
+        let boxed = ui.checkbox(&mut on, label).on_hover_text(help);
+        let toggled = boxed.changed();
+        if toggled {
+            let least = if on { json!(DEFAULT_LABEL_MIN_SIZE) } else { Value::Null };
+            run(app, "labels.placement", c.params(json!({"minSize": least})));
+        }
+        // Not in the frame the box changes: `c` is from before the command, and an edit that ends in
+        // that frame yields to the box (as the duplicates' distance, #2847). Scoped to its layer and
+        // class, written when let go.
+        let Some(least) = c.it.min_size.filter(|_| !toggled) else { return };
+        ui.horizontal(|ui| {
+            ui.add_space(ui.spacing().icon_width + ui.spacing().item_spacing.x);
+            ui.push_id(("label_min_size", l.instance_id(), c.name), |ui| {
+                let mut v = f64::from(least);
+                let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_min_size_drag", l.instance_id(), c.name)), &mut v);
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut v)
+                            .update_while_editing(false)
+                            .range(LABEL_SIZE)
+                            .speed(0.1)
+                            .max_decimals(1)
+                            .prefix(format!("{} ", tl!("down to")))
+                            .suffix(" pt"),
+                    )
+                    .labelled_by(boxed.id)
+                    .on_hover_text(tl!("The smallest size the label shrinks to."));
+                // A size `label_min_size` refuses (not a number) leaves the minimum as it is: null
+                // would turn it off.
+                if drag.settled(ui, &r, &mut v)
+                    && let Some(size) = label_min_size(v).filter(|&n| n != least)
+                {
+                    run(app, "labels.placement", c.params(json!({"minSize": size})));
+                }
+            });
+        });
+    });
+}
+
 /// Edits this label class's placement, including overlap and callout options, through commands.
 fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     let cur = c.it.placement;
@@ -879,17 +938,41 @@ fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         if ui.checkbox(&mut on, tl!("Try other places round the point")).on_hover_text(help).changed() {
             run(app, "labels.placement", c.params(json!({"otherPositions": on})));
         }
+        let help = tl!(
+            "When the label fits nowhere on one line, it tries the same places with its text on two, broken at a space. Not for one word, text already on lines, a label moved by hand, or a class showing all labels; nor for a label square to a line or along a guide where it finds one."
+        );
+        stack_box(app, ui, c, help);
+        let help = tl!(
+            "When the label fits nowhere at its size, it tries every place again at up to three smaller sizes, down to this one. Not for a label moved by hand or a class showing all labels; nor for a label square to a line or along a guide where it finds one."
+        );
+        shrink_row(app, ui, l, c, help);
         square_to(app, ui, l, c);
     }
-    // Polygons: where the text fits best inside, tried before the label's own place (#3268). Not for
-    // a label curved or along a guide, whose course is its place.
+    // Polygons: where the text fits best inside, tried before the label's own place (#3268), then
+    // further inside (#3500) or round a polygon its name doesn't fit (#3484). Not for a label curved
+    // or along a guide, whose course is its place.
     if l.geometry_type() == rustgis_engine::data::GeometryType::Polygon && c.it.places_inside_polygons() {
         ui.add_space(4.0);
         let mut on = c.it.other_positions;
-        let help = tl!("The label goes where it fits best inside the polygon; if that is taken, where it goes without this.");
-        if ui.checkbox(&mut on, tl!("Try other places inside the polygon")).on_hover_text(help).changed() {
+        let help = tl!(
+            "The label goes where it fits best inside the polygon; if that is taken, where it goes without this, then elsewhere inside, or round a polygon its text doesn't fit."
+        );
+        if ui.checkbox(&mut on, tl!("Try other places inside and around the polygon")).on_hover_text(help).changed() {
             run(app, "labels.placement", c.params(json!({"otherPositions": on})));
         }
+    }
+    // A polygon's label on two lines (#3849), curved or along a guide too: it stacks where it finds
+    // no course.
+    if l.geometry_type() == rustgis_engine::data::GeometryType::Polygon {
+        ui.add_space(4.0);
+        let help = tl!(
+            "When the label fits nowhere on one line, it tries the same places with its text on two, broken at a space. Not for one word, text already on lines, a label moved by hand or turned by its angle expression, or a class showing all labels; nor for a label along a curve or a guide where it finds one."
+        );
+        stack_box(app, ui, c, help);
+        let help = tl!(
+            "When the label fits nowhere at its size, it tries every place again at up to three smaller sizes, down to this one. Not for a label moved by hand or turned by its angle expression, or a class showing all labels; nor for a label along a curve or a guide where it finds one."
+        );
+        shrink_row(app, ui, l, c, help);
     }
     // Lines: the text along them, straight or bending with them.
     if l.geometry_type() == rustgis_engine::data::GeometryType::Polyline {
@@ -981,8 +1064,9 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
 /// Where labels crowd: every one shown, over the others, rather than some left out; the class's
 /// weight, the heavier winning where labels compete; its clearance, the room its labels keep free
 /// of others; whether it removes duplicates, one label of a text where its features lie closer than
-/// so far (#2847); and callouts, which move a crowded label to a free spot nearby with a line back
-/// to its feature, no longer than so far.
+/// so far (#2847); callouts, which move a crowded label to a free spot nearby with a line back
+/// to its feature, no longer than so far; and, for a layer with points, lines or polygons, the weight of those as
+/// obstacles for labels: the layer's, whichever class is shown (#3526).
 fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     use rustgis_engine::map::symbology::{
         CALLOUT_REACH, DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, LABEL_WEIGHT, callout_reach, label_clearance,
@@ -1016,6 +1100,26 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
             }
         });
         ui.end_row();
+        // The layer's features as obstacles (#3526, #3613, #3675), for the layers the engine takes it for, whatever
+        // the class shown; 0 is none.
+        if l.takes_obstacle_weight() {
+            let input_label = ui.label(tl!("Labels keep off this layer: weight"));
+            // As the weight: scoped to its layer, written when let go.
+            ui.push_id(("label_obstacle_weight", l.instance_id()), |ui| {
+                let mut v = f64::from(l.labels.obstacle_weight);
+                let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_obstacle_weight_drag", l.instance_id())), &mut v);
+                let r = ui
+                    .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0))
+                    .labelled_by(input_label.id)
+                    .on_hover_text(tl!(
+                        "A label whose class's weight isn't above this isn't placed over one of this layer's points, lines or polygons, their outlines and drawn fills (an extruded roof counts until it is raised further than its edge reaches), except its own feature's. 0: they are no obstacle."
+                    ));
+                if drag.settled(ui, &r, &mut v) && label_weight(v) != l.labels.obstacle_weight {
+                    run(app, "labels.placement", c.params(json!({"obstacleWeight": label_weight(v)})));
+                }
+            });
+            ui.end_row();
+        }
         let input_label = ui.label(tl!("Clearance"));
         // As the weight: scoped to its layer and class, written when let go (#2828).
         ui.push_id(("label_clearance", l.instance_id(), c.name), |ui| {
@@ -1321,6 +1425,8 @@ struct ColorDrag {
     /// (A halo's `None` is its automatic colour; a background's, none.)
     before: Option<Rgba>,
     color: Rgba,
+    /// The window the pick is in, whose input says when it is let go (#4084).
+    viewport: egui::ViewportId,
 }
 
 /// Which of a label class's colours a pick changes.
@@ -1380,24 +1486,25 @@ fn pick_drag(app: &mut RustGisApp, ui: &Ui, l: &Layer, class: Option<&str>, part
     let Some(now) = class.map_or(Some(&l.labels.default), |n| l.labels.class(n)).map(|k| picked(k, part)) else { return };
     // The colour before the first frame of this pick, kept while it goes on.
     let before = pending.map_or(now, |d| d.before);
-    ui.data_mut(|d| d.insert_temp(key, ColorDrag { layer: l.id, class: class.map(String::from), part, before, color }));
+    let viewport = ui.ctx().viewport_id();
+    ui.data_mut(|d| d.insert_temp(key, ColorDrag { layer: l.id, class: class.map(String::from), part, before, color, viewport }));
     if let Some(k) = app.session.map_mut().layer_mut(l.id).and_then(|l| class_mut(&mut l.labels, class)) {
         set_picked(k, part, Some(color));
     }
     app.session.revision = app.session.revision.wrapping_add(1);
 }
 
-/// Ends a colour pick once the pointer is let go. Called after the panes (from `panes::show`), so
-/// it still ends if the pane closes meanwhile. A change made with no pointer down (typed in the
+/// Ends a colour pick once the pointer is let go. Called after the panes (from `panes::finish_drags`,
+/// in the main window and in a pane's system window), so it still ends if the pane closes
+/// meanwhile. A change made with no pointer down (typed in the
 /// picker's hex field, or with the keyboard) ends on the frame it is made: each is its own undo
 /// step, and none is lost, as in the Symbology pane's class colours.
 pub(crate) fn finish_color_drag(app: &mut RustGisApp, ui: &Ui) {
-    // Still dragging: the pointer is down and the window has focus (a release outside a window
-    // that lost focus may never arrive).
-    if ui.input(|i| i.pointer.primary_down() && i.focused) {
+    let key = egui::Id::unique(COLOR_DRAG);
+    let Some(viewport) = ui.data(|d| d.get_temp::<ColorDrag>(key)).map(|d| d.viewport) else { return };
+    if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
-    let key = egui::Id::unique(COLOR_DRAG);
     let Some(drag) = ui.data_mut(|d| {
         let drag = d.get_temp::<ColorDrag>(key);
         d.remove::<ColorDrag>(key);
@@ -1630,13 +1737,215 @@ mod tests {
         assert!(h.query_by_role_and_label(Role::CheckBox, BOX).is_none(), "not for polygons");
     }
 
+    /// A point or polygon layer's labels can go on two lines where they don't fit on one (#3779,
+    /// #3849): one undo step, for the class chosen, kept and said while it shows all labels, and no
+    /// such box for lines.
+    #[test]
+    fn stack_is_set_in_the_pane_for_points_and_polygons() {
+        use egui::accesskit::{Role, Toggled};
+        const BOX: &str = "Stack the text on two lines when it doesn't fit";
+        let mut app = with_cities();
+        app.run("labels.class.add", json!({"name": "Named"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Position");
+        let on = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Cities").unwrap().labels.default.stack;
+        let ticked = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.get_by_role_and_label(Role::CheckBox, BOX).accesskit_node().toggled() == Some(Toggled::True)
+        };
+        assert!(!on(&h) && !ticked(&h));
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(on(&h) && ticked(&h));
+        h.state_mut().session.run("edit.undo", &json!({})).unwrap();
+        h.run();
+        assert!(!on(&h) && !ticked(&h));
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(!on(&h));
+        let cities = layer_id(h.state(), "Cities");
+        // Square to a line or along a guide, a label that finds none still stacks: the box stays.
+        for change in
+            [json!({"position": "perpendicular", "to": {"layer": "Rivers"}}), json!({"position": "auto", "guide": {"layer": "Rivers"}})]
+        {
+            let mut p = change.clone();
+            p["layer"] = json!(cities);
+            h.state_mut().session.run("labels.placement", &p).unwrap();
+            h.run();
+            h.get_by_role_and_label(Role::CheckBox, BOX).click();
+            h.run();
+            assert!(on(&h), "{change}");
+            h.get_by_role_and_label(Role::CheckBox, BOX).click();
+            h.run();
+            assert!(!on(&h), "{change}");
+        }
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "guide": null})).unwrap();
+        // Showing all labels, it does nothing, and is kept for when they aren't.
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "showAll": true})).unwrap();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(on(&h));
+        assert!(h.state().session.notices.iter().any(|n| n.text.contains("stack kept, but it does nothing")));
+        // The class chosen, not the Default.
+        pick_class(&mut h, "Default", "Named");
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(labels(h.state()).class("Named").unwrap().stack);
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(!labels(h.state()).class("Named").unwrap().stack);
+        assert!(on(&h), "the Default's is its own");
+        let rivers = layer_id(h.state(), "Rivers");
+        h.state_mut().session.run("layer.select", &json!({"layer": rivers})).unwrap();
+        h.run();
+        assert!(h.query_by_role_and_label(Role::CheckBox, BOX).is_none(), "not for lines");
+        let countries = layer_id(h.state(), "Countries");
+        h.state_mut().session.run("layer.select", &json!({"layer": countries})).unwrap();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(h.state().session.map().layer_by_name("Countries").unwrap().labels.default.stack);
+        h.state_mut().session.run("labels.placement", &json!({"layer": countries, "position": "curved"})).unwrap();
+        h.run();
+        assert!(ticked(&h), "curved, it stacks where its course doesn't fit");
+    }
+
+    /// A point's or a polygon's label can shrink where it fits nowhere (#3898): a box that sets the
+    /// class's minimum at 6 pt, a size beside it while it is on, per class, not for lines.
+    #[test]
+    fn min_size_is_set_in_the_pane_for_points_and_polygons() {
+        use egui::accesskit::Role;
+        const BOX: &str = "Make the label smaller when it doesn't fit";
+        let mut app = with_cities();
+        app.run("labels.class.add", json!({"name": "Named"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Position");
+        let least =
+            |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Cities").unwrap().labels.default.min_size;
+        assert_eq!(least(&h), None);
+        assert!(h.query_by_role_and_label(Role::SpinButton, BOX).is_none(), "no size while off");
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert_eq!(least(&h), Some(6.0));
+        h.get_by_role_and_label(Role::SpinButton, BOX).focus();
+        h.run();
+        h.get_by_role_and_label(Role::SpinButton, BOX).type_text("8");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(least(&h), Some(8.0));
+        h.state_mut().session.run("edit.undo", &json!({})).unwrap();
+        h.run();
+        assert_eq!(least(&h), Some(6.0));
+        // Dragged right over several frames, then let go: more, in one step.
+        let steps = h.state().session.undo_depth();
+        let at = h.get_by_role_and_label(Role::SpinButton, BOX).rect().center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.event(egui::Event::PointerMoved(at));
+        h.step();
+        h.event(button(at, true));
+        h.step();
+        for i in 1..=10 {
+            h.event(egui::Event::PointerMoved(at + egui::vec2(4.0 * i as f32, 0.0)));
+            h.step();
+        }
+        h.event(button(at + egui::vec2(40.0, 0.0), false));
+        h.step();
+        h.run();
+        assert!(least(&h).is_some_and(|s| s > 6.0), "dragged further: {:?}", least(&h));
+        assert_eq!(h.state().session.undo_depth(), steps + 1, "a drag is one step");
+        h.state_mut().session.run("edit.undo", &json!({})).unwrap();
+        h.run();
+        assert_eq!(least(&h), Some(6.0));
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert_eq!(least(&h), None, "unticked: off");
+        assert!(h.query_by_role_and_label(Role::SpinButton, BOX).is_none());
+        // Showing all labels, it does nothing, and is kept for when they aren't.
+        let cities = layer_id(h.state(), "Cities");
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "showAll": true})).unwrap();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert_eq!(least(&h), Some(6.0));
+        assert!(h.state().session.notices.iter().any(|n| n.text.contains("minSize kept, but it does nothing")));
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "showAll": false})).unwrap();
+        h.run();
+        assert_eq!(least(&h), Some(6.0), "kept for when the class stops showing all");
+        // The class chosen, not the Default.
+        pick_class(&mut h, "Default", "Named");
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert_eq!(labels(h.state()).class("Named").unwrap().min_size, Some(6.0));
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert_eq!(labels(h.state()).class("Named").unwrap().min_size, None);
+        assert_eq!(least(&h), Some(6.0), "the Default's is its own");
+        let rivers = layer_id(h.state(), "Rivers");
+        h.state_mut().session.run("layer.select", &json!({"layer": rivers})).unwrap();
+        h.run();
+        assert!(h.query_by_role_and_label(Role::CheckBox, BOX).is_none(), "not for lines");
+        let countries = layer_id(h.state(), "Countries");
+        h.state_mut().session.run("layer.select", &json!({"layer": countries})).unwrap();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert_eq!(h.state().session.map().layer_by_name("Countries").unwrap().labels.default.min_size, Some(6.0));
+        h.state_mut().session.run("labels.placement", &json!({"layer": countries, "position": "curved"})).unwrap();
+        h.run();
+        assert!(h.query_by_role_and_label(Role::CheckBox, BOX).is_some(), "curved, the row stays");
+    }
+
+    /// Unticked while a typed size is still being edited (#3898): the click that ends the edit leaves
+    /// the minimum off, not back on at the typed size.
+    #[test]
+    fn unticking_min_size_mid_edit_leaves_it_off() {
+        use egui::accesskit::Role;
+        const BOX: &str = "Make the label smaller when it doesn't fit";
+        let mut h = harness(with_cities());
+        h.run();
+        let cities = layer_id(h.state(), "Cities");
+        h.state_mut().session.run("layer.select", &json!({"layer": cities})).unwrap();
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "minSize": 6})).unwrap();
+        h.run();
+        open_tab(&mut h, "Position");
+        h.get_by_role_and_label(Role::SpinButton, BOX).focus();
+        h.run();
+        h.get_by_role_and_label(Role::SpinButton, BOX).type_text("9");
+        h.run();
+        // The box pressed and let go in one frame: the edit ends in the frame the box changes.
+        let at = h.get_by_role_and_label(Role::CheckBox, BOX).rect().center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.event(egui::Event::PointerMoved(at));
+        h.step();
+        h.event(button(true));
+        h.event(button(false));
+        h.step();
+        h.run();
+        let least = h.state().session.map().layer_by_name("Cities").unwrap().labels.default.min_size;
+        assert_eq!(least, None, "unticked: off");
+    }
+
     /// A polygon layer's labels can try other places inside their polygons (#3268): the box is
     /// there but for a curved label or one along a guide, it undoes, and hiding it keeps what it was
     /// set to.
     #[test]
     fn other_positions_are_set_in_the_pane_for_polygons() {
         use egui::accesskit::Role;
-        const BOX: &str = "Try other places inside the polygon";
+        const BOX: &str = "Try other places inside and around the polygon";
         let mut h = harness(with_cities());
         h.run();
         let countries = layer_id(h.state(), "Countries");
@@ -1817,6 +2126,59 @@ mod tests {
         h.run();
         assert_eq!(weights(&h), (3, 5), "nothing moved on either layer");
         assert_eq!(h.state().session.undo_depth(), steps, "nothing to undo");
+    }
+
+    /// A layer's obstacle weight (#3526, #3613, #3675) is shown and set in Position, under
+    /// Weight: typed, a fraction rounded.
+    #[test]
+    fn an_obstacle_weight_is_set_in_the_pane() {
+        use egui::accesskit::Role;
+        const LABEL: &str = "Labels keep off this layer: weight";
+        let mut h = harness(with_cities());
+        h.run();
+        let cities = layer_id(h.state(), "Cities");
+        h.state_mut().session.run("layer.select", &json!({"layer": cities})).unwrap();
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "obstacleWeight": 4})).unwrap();
+        h.run();
+        open_tab(&mut h, "Position");
+        let weight =
+            |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Cities").unwrap().labels.obstacle_weight;
+        assert_eq!(h.get_by_role_and_label(Role::SpinButton, LABEL).accesskit_node().numeric_value(), Some(4.0), "the layer's weight");
+        let steps = h.state().session.undo_depth();
+        h.get_by_role_and_label(Role::SpinButton, LABEL).focus();
+        h.run();
+        h.get_by_role_and_label(Role::SpinButton, LABEL).type_text("7.6");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(weight(&h), 8, "a fraction rounded");
+        assert_eq!(h.state().session.undo_depth(), steps + 1, "one step");
+        // The class's own weight is left alone.
+        let class_weight = h.state().session.map().layer_by_name("Cities").unwrap().labels.default.weight;
+        assert_eq!(class_weight, rustgis_engine::map::symbology::DEFAULT_LABEL_WEIGHT);
+        // A layer of lines takes it too.
+        let rivers = layer_id(h.state(), "Rivers");
+        h.state_mut().session.run("layer.select", &json!({"layer": rivers})).unwrap();
+        h.run();
+        assert!(h.query_by_role_and_label(Role::SpinButton, LABEL).is_some(), "a row for lines");
+        // And a layer of polygons.
+        let countries = layer_id(h.state(), "Countries");
+        h.state_mut().session.run("layer.select", &json!({"layer": countries})).unwrap();
+        h.run();
+        assert!(h.query_by_role_and_label(Role::SpinButton, LABEL).is_some(), "a row for polygons");
+        // Not for a graphics layer, or a cluster or heat map layer: the engine takes the weight of
+        // neither.
+        h.state_mut().session.run("layer.select", &json!({"layer": cities})).unwrap();
+        h.state_mut().session.map_mut().layer_mut(cities).unwrap().aggregation =
+            Some(rustgis_engine::map::effects::Aggregation::bins(true, 20.0));
+        h.run();
+        assert!(h.query_by_role_and_label(Role::SpinButton, LABEL).is_none(), "no row for a cluster layer");
+        h.state_mut().session.map_mut().layer_mut(cities).unwrap().aggregation = None;
+        h.state_mut().session.map_mut().layer_mut(cities).unwrap().graphics = true;
+        h.run();
+        assert!(h.query_by_role_and_label(Role::SpinButton, LABEL).is_none(), "no row for a graphics layer");
+        h.state_mut().session.map_mut().layer_mut(cities).unwrap().graphics = false;
+        h.run();
+        assert!(h.query_by_role_and_label(Role::SpinButton, LABEL).is_some(), "the row is back for points");
     }
 
     /// A label class's clearance (#2828) is shown and set in Position, under Weight: typed, a
@@ -2062,6 +2424,7 @@ mod tests {
             part: super::Part::Fill,
             before: Some(Rgba::rgb(255, 255, 255)),
             color: Rgba::rgb(1, 2, 3),
+            viewport: egui::ViewportId::ROOT,
         };
         super::apply_color_drag(app, pick);
         assert_eq!(background(&h).and_then(|b| b.fill), Some(Rgba::rgb(1, 2, 3)));

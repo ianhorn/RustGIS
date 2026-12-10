@@ -117,6 +117,8 @@ fn unique(classes: Vec<String>, symbol: Symbol, expression: Option<String>) -> R
         other_fills: Vec::new(),
         expression,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     }
 }
 
@@ -124,6 +126,7 @@ fn unique(classes: Vec<String>, symbol: Symbol, expression: Option<String>) -> R
 const VALUES: [&str; 6] = ["a", "b", "a", "zz", "b", "a"];
 
 static NO_CLASS_LABELS: ClassLabels = ClassLabels::NONE;
+static NO_HIDDEN_CLASSES: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
 
 fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAsked<'static> {
     static LABELS: BTreeMap<String, String> = BTreeMap::new();
@@ -135,10 +138,17 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         text_size: 9.0,
         exclude: &[],
         layer_order: &[],
+        column_breaks: &[],
+        one_row: false,
         labels: &LABELS,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts,
         sizes: Default::default(),
+        patch: (16.0, 9.0),
+        font: Default::default(),
+        styles: Default::default(),
+        wrap: None,
     }
 }
 
@@ -152,6 +162,8 @@ fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
                 LegendRow::Class(_, e) => e.label.clone(),
                 LegendRow::Picture(_) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
+                LegendRow::Break | LegendRow::OneRow => "break".into(),
+                LegendRow::Under => "under".into(),
             })
             .collect()
     })
@@ -217,6 +229,7 @@ fn graduated(values: &[Value]) -> Map {
         class_labels: BTreeMap::from([(0, "Low".into()), (1, "High".into())]),
         class_strokes: Default::default(),
         class_fills: Default::default(),
+        off: Default::default(),
     };
     map
 }
@@ -371,6 +384,8 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
+            extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         },
@@ -386,6 +401,8 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             show_no_data: false,
             exclude: Vec::new(),
             layer_order: Default::default(),
+            column_breaks: Default::default(),
+            one_row: false,
             columns: 1,
             labels: BTreeMap::new(),
             color: None,
@@ -393,9 +410,18 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             fit: rustgis_map::layout::LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
+            hidden_classes: Default::default(),
             show_counts: rustgis_map::layout::FeatureCounts::from_shown(true),
             subtitle: Default::default(),
             sizes: Default::default(),
+            patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+            patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
+            wrap_width: None,
+            font: Default::default(),
+            font_name: None,
+            styles: Default::default(),
+            halo: Default::default(),
         },
     );
     page

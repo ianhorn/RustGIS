@@ -383,17 +383,21 @@ pub(crate) struct Counts {
 fn reopen_where(s: &mut Session, which: impl Fn(&str) -> bool) -> Counts {
     let mut n = Counts::default();
     let wait = s.in_place_wait;
-    for src in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter_map(|l| l.source.as_mut()) {
+    for layer in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+        let Some(src) = &mut layer.source else { continue };
         let Some(path) = src.path.clone() else { continue };
         if (!src.is_open() || src.error.is_some()) && which(&path) {
-            match src.reopen() {
+            match src.reopen(&layer.dataset.fields) {
                 Ok(()) => n.opened += 1,
                 Err(_) => n.failed += 1,
             }
         }
     }
     let mut in_place = Vec::new();
-    for raster in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter_map(|l| l.raster.as_mut()) {
+    for l in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
+        let anon = l.anonymous;
+        let Some(raster) = l.raster.as_mut() else { continue };
+        raster.anonymous |= anon;
         if raster.data.is_none() && raster.time_zarr.is_none() && raster.path.as_deref().is_some_and(&which) {
             if raster.in_place {
                 in_place.push(raster);

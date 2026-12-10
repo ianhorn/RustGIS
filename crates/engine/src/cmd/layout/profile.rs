@@ -27,14 +27,10 @@ const PROFILE_KEYS: &[&str] = &[
     "color",
 ];
 /// What `layout.addElement` reads for a profile, besides [`PROFILE_KEYS`].
-const ADD_PROFILE_KEYS: &[&str] = &["layout", "kind", "frame", "background"];
+const ADD_PROFILE_KEYS: &[&str] = &["layout", "kind", "frame", "background", "rotation"];
 /// What `layout.update` reads for a profile, besides [`PROFILE_KEYS`]: `x`, `y`, `w` and `h` as its
 /// gap and thickness ([`Profile::take_rect`]).
-const UPDATE_PROFILE_KEYS: &[&str] = &["layout", "element", "name", "visible", "locked", "background", "x", "y", "w", "h"];
-
-/// A profile's keys that null gives back their default: no fill, the samples' own ends, the dark
-/// grey ink.
-const PROFILE_NULL_KEYS: &[&str] = &["fill", "min", "max", "color", "background"];
+const UPDATE_PROFILE_KEYS: &[&str] = &["layout", "element", "name", "visible", "locked", "background", "rotation", "x", "y", "w", "h"];
 
 /// Whether element `id` of layout `li` is a profile.
 pub(in crate::cmd::layout) fn is_profile(s: &Session, li: usize, id: u32) -> bool {
@@ -121,7 +117,7 @@ fn profile_params(s: &Session, l: &Layout, p: &Value, mut base: Profile) -> Resu
             }
         }
     }
-    if let Some(n) = given_name(p, "layer", "a raster layer's name")? {
+    if let Some(n) = given_layer_in(map, p, "a raster layer's name")? {
         base.layer = profile_layer(map, n)?;
     }
     if let Some(v) = given_num(p, "band", "a band number from 1")? {
@@ -202,6 +198,7 @@ pub(in crate::cmd::layout) fn add_profile(s: &mut Session, p: &Value) -> CmdResu
         return Err("a profile's box is its frame's side: give it a gap and a thickness (mm), not x, y, w or h".into());
     }
     only_add_keys(p, "a profile", &keys, &["name"])?;
+    let turn = given_rotation(p)?;
     let background = match element_background(p, None)? {
         BackgroundParam::Set(b) => Some(b),
         BackgroundParam::Absent | BackgroundParam::Remove => None,
@@ -213,22 +210,29 @@ pub(in crate::cmd::layout) fn add_profile(s: &mut Session, p: &Value) -> CmdResu
     let first = sections.first().ok_or("the frame has no section line: add one first (layout.addElement with kind section)")?;
     let layer = if gives(p, "layer") { String::new() } else { first_profile_layer(map)? };
     let base = Profile::new(frame, first.name.clone(), layer, ProfileSide::default_for(first.line));
-    let (mut new, held) = profile_params(s, l, p, base)?;
-    // Titled with its layer's name unless given one ("" for none), as a colorbar is.
+    let (mut new, mut held) = profile_params(s, l, p, base)?;
+    // Titled with its layer's name unless given one ("" for none), as a colorbar is; a name
+    // longer than a title holds is cut, and said.
     if p.get("title").is_none_or(Value::is_null) {
         new.title = new.layer.chars().take(MAX_PROFILE_TEXT).collect();
+        if new.layer.chars().count() > MAX_PROFILE_TEXT {
+            held.push(format!("title cut to the first {MAX_PROFILE_TEXT} characters of the layer's name"));
+        }
     }
     let rect = new.rect(frame_box);
     let l = s.project.layouts.get_mut(li).ok_or("no layout")?;
     let id = l.add("Profile", rect, ElementKind::Profile(new));
     if let Some(e) = l.element_mut(id) {
         e.background = background;
+        e.set_rotation(turn.unwrap_or(0.0));
     }
     say_held(s, "Add Element", held);
     if gives(p, "name") {
         s.notify("Add Element ignores \"name\" for a profile: only a section takes one (layout.update names an element)", false);
     }
     say_profile_drawn(s, li, id);
+    // Along a frame near the page's edge, it can lie past it (#3389).
+    say_off_page(s, li, id);
     Ok(json!({"element": id}))
 }
 
@@ -245,13 +249,16 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
     let ElementKind::Profile(current) = &e.kind else { return Err(format!("element {id} isn't a profile")) };
     let changes = p.as_object().is_some_and(|o| {
         o.iter().any(|(k, v)| {
-            (!v.is_null() || PROFILE_NULL_KEYS.contains(&k.as_str())) && !matches!(k.as_str(), "layout" | "element" | "locked")
+            // Null gives a key its default where the kind says so (no fill, the samples' own
+            // ends, the dark grey ink), and a background none.
+            (!v.is_null() || e.kind.null_resets(k) || k == "background") && !matches!(k.as_str(), "layout" | "element" | "locked")
         })
     });
     if changes && b(p, "locked") != Some(false) {
         unlocked(l, id)?;
     }
     let new_name = crate::cmd::name_given(p, "an element's name", 200)?;
+    let new_rotation = given_rotation(p)?;
     let new_background = match element_background(p, e.background)? {
         BackgroundParam::Set(b) => Some(Some(b)),
         BackgroundParam::Remove => Some(None),
@@ -281,6 +288,10 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
         }
     }
     let reread = ["section", "layer", "band", "side"].iter().any(|k| gives(p, k));
+    let drawn = |s: &Session| {
+        s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| (e.x, e.y, e.w, e.h, e.visible, e.background, e.rotation))
+    };
+    let before = drawn(s);
     let l = s.project.layouts.get_mut(li).ok_or("no layout")?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
     e.kind = ElementKind::Profile(new);
@@ -296,10 +307,18 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
     if let Some(v) = new_background {
         e.background = v;
     }
+    if let Some(r) = new_rotation {
+        e.set_rotation(r);
+    }
     l.fit_profiles();
     say_held(s, "Element Properties", held);
     if reread {
         say_profile_drawn(s, li, id);
+    }
+    // A gap, a thickness or a side can take it past the page's edge, as can showing it or a
+    // background (#3389): said when its drawn box changes.
+    if drawn(s) != before {
+        say_off_page(s, li, id);
     }
     Ok(Value::Null)
 }
@@ -331,7 +350,7 @@ pub(in crate::cmd::layout) fn profiles_follow_section(l: &mut Layout, frame: u32
 /// The raster layer `layout.addElement` reads for a profile, for its inputs: the one given, else the
 /// top one its frame's map shows that it can read.
 pub(in crate::cmd::layout) fn added_profile_layer(map: &Map, p: &Value) -> Result<String, String> {
-    match given_name(p, "layer", "a raster layer's name")? {
+    match given_layer_in(map, p, "a raster layer's name")? {
         Some(n) => profile_layer(map, n),
         None => first_profile_layer(map),
     }

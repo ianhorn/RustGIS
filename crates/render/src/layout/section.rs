@@ -151,6 +151,10 @@ pub fn sections_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<SectionGap> {
     let mut gaps = Vec::new();
     for e in layout.elements.iter().filter(|e| e.visible) {
         let ElementKind::MapFrame { map, center, scale, bearing, pitch, shape, sections, .. } = &e.kind else { continue };
+        // Most frames have none: no map to look up, no camera to build.
+        if sections.is_empty() {
+            continue;
+        }
         let shown = map_index(maps, map).and_then(|i| maps.get(i)).map(|m| (m, frame_camera(m, *center, *scale, *bearing, *pitch)));
         let size = (e.w * PT_PER_MM, e.h * PT_PER_MM);
         gaps.extend(sections.iter().filter_map(|s| {
@@ -191,7 +195,7 @@ const SECTION_NAME_LEAST: f32 = 0.4;
 
 /// A frame's section lines, each from end to end with its name in a box of its colour at both (A
 /// and A'), just inside them and wholly in the frame; on a line too short for both at their size,
-/// smaller (down to [`SECTION_NAME_LEAST`] of it), each clear of the other. Gives the names drawn, as [`draw_grid`]
+/// smaller (down to [`SECTION_NAME_LEAST`] of it), each clear of the other. Gives the names drawn, as [`plan_grid`]
 /// gives its labels, each with the edge the credit treats it as: a vertical line's names and a
 /// horizontal line's right one as right labels, which it goes left of (above, where it can't), and
 /// a horizontal line's left one as a bottom label, which it goes above.

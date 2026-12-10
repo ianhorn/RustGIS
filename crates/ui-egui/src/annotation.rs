@@ -1,10 +1,19 @@
 //! Session-only image/grid choices shared by Annotate and the ordinary Edit tools.
 use crate::{Landed, RightPane, RustGisApp};
+use rustgis_engine::data::GeometryType;
 use rustgis_engine::{Tool, box_edit::Frame, image_grid::Source};
 use serde_json::{Value, json};
 
+struct NewLayer {
+    name: String,
+    template: &'static str,
+    add_class_field: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
+    new_layer: Option<NewLayer>,
+    pub(crate) classes: crate::annotation_classes::State,
     context: Option<(u64, u64)>,
     image: Option<u32>,
     image_name: Option<String>,
@@ -77,10 +86,25 @@ pub(crate) fn sync(app: &mut RustGisApp) {
             app.annotation.error = Some(tl!("The image changed or was removed. Select it again or reload its grid.").into());
         }
     }
+    crate::annotation_classes::sync(app);
+    crate::mapview::cancel_stale_annotation(app);
 }
+/// Keep annotation navigation in the image plane, including when a shape tool is
+/// retained while another pane is open. Explicit camera commands remain available.
+pub(crate) fn planar_navigation(app: &RustGisApp) -> bool {
+    app.ui.right == Some(RightPane::Annotation) || matches!(app.session.tool, Tool::RotatedBox | Tool::Circle)
+}
+
 pub(crate) fn open(app: &mut RustGisApp) -> Result<(), String> {
     sync(app);
     app.ui.open_right(RightPane::Annotation);
+    if app.session.map().camera.pitch != 0.0 {
+        app.run("map.setPitch", json!({"pitch":0}))?;
+    }
+    app.map.popup = None;
+    if app.session.tool == Tool::Explore {
+        app.run("tool.set", json!({"tool":"select"}))?;
+    }
     if !app.annotation.image_chosen
         && app.annotation.image.is_none()
         && let Some(id) = app.session.active_layer.filter(|id| app.session.map().layer(*id).is_some_and(|l| l.raster.is_some()))
@@ -229,14 +253,14 @@ pub(crate) fn drawing_frame(app: &RustGisApp) -> Result<Frame, String> {
         .clone()
         .ok_or_else(|| app.annotation.error.clone().unwrap_or_else(|| tl!("Wait for the original image grid before drawing.").into()))
 }
-fn polygon_layer(app: &RustGisApp, id: u32) -> bool {
-    app.session.map().layer(id).is_some_and(is_polygon_layer)
+fn annotation_layer(app: &RustGisApp, id: u32) -> bool {
+    app.session.map().layer(id).is_some_and(is_annotation_layer)
 }
-fn is_polygon_layer(l: &rustgis_engine::map::Layer) -> bool {
+pub(crate) fn is_annotation_layer(l: &rustgis_engine::map::Layer) -> bool {
     !l.is_streamed()
         && !l.graphics
         && l.raster.is_none()
-        && matches!(l.geometry_type(), rustgis_engine::data::GeometryType::Polygon | rustgis_engine::data::GeometryType::None)
+        && matches!(l.geometry_type(), GeometryType::Point | GeometryType::Polygon | GeometryType::None)
 }
 pub(crate) fn filename_option(app: &mut RustGisApp, on: bool) {
     sync(app);
@@ -264,6 +288,9 @@ pub(crate) fn export_name(app: &RustGisApp, layer: u32, ext: &str, annotation: b
     if annotation && ext != "geojson" {
         return Err(tl!("Annotation export uses GeoJSON.").into());
     }
+    if annotation && !annotation_layer(app, layer) {
+        return Err(tl!("Choose a loaded editable point or polygon layer.").into());
+    }
     if annotation && app.annotation.image_filename {
         return image_export_name(app)
             .ok_or_else(|| tl!("Select an image with an available filename, or uncheck Use image filename.").into());
@@ -272,10 +299,78 @@ pub(crate) fn export_name(app: &RustGisApp, layer: u32, ext: &str, annotation: b
 }
 pub(crate) fn select_layer(app: &mut RustGisApp, p: &Value) -> Result<(), String> {
     let id = app.session.layer_id(p)?;
-    if !polygon_layer(app, id) {
-        return Err(tl!("Choose a loaded editable polygon layer.").into());
+    if !annotation_layer(app, id) {
+        return Err(tl!("Choose a loaded editable point or polygon layer.").into());
     }
-    app.run("layer.select", json!({"layer":id})).map(|_| ())
+    app.run("layer.select", json!({"layer":id}))?;
+    let kind = app.session.map().layer(id).map(|l| l.geometry_type());
+    let compatible = match app.session.tool {
+        Tool::CreatePoint => kind == Some(GeometryType::Point),
+        Tool::CreatePolygon => kind == Some(GeometryType::Polygon),
+        Tool::RotatedBox | Tool::Circle => kind != Some(GeometryType::Point),
+        _ => true,
+    };
+    if !compatible {
+        app.run("tool.set", json!({"tool":"select"}))?;
+    }
+    Ok(())
+}
+/// Annotation selection is scoped to its target layer. It selects ordinary polygons too,
+/// but only constructions already known to this session activate an exact-shape editor.
+pub(crate) fn click(app: &mut RustGisApp, c: rustgis_engine::geom::Coord, modifiers: egui::Modifiers) -> bool {
+    if app.ui.right != Some(RightPane::Annotation)
+        || !matches!(app.session.tool, Tool::Explore | Tool::Select)
+        || !app.session.active_layer.is_some_and(|id| annotation_layer(app, id))
+    {
+        return false;
+    }
+    app.map.popup = None;
+    if app.session.tool == Tool::Explore {
+        let _ = app.run("tool.set", json!({"tool":"select"}));
+    }
+    let hits = crate::boxedit::hits(app, c);
+    let current = app.session.active_layer.and_then(|id| {
+        let [row] = app.session.map().layer(id)?.selection.as_slice() else { return None };
+        Some((id, *row))
+    });
+    let index = if modifiers.alt {
+        current.and_then(|selected| hits.iter().position(|hit| *hit == selected)).map_or(0, |i| (i + 1) % hits.len().max(1))
+    } else {
+        0
+    };
+    if let Some(&(layer, row)) = hits.get(index) {
+        let mode = if modifiers.shift {
+            "add"
+        } else if modifiers.command {
+            "remove"
+        } else {
+            "new"
+        };
+        let _ = app.run("select.rows", json!({"layer":layer,"rows":[row],"mode":mode}));
+    } else if !modifiers.shift && !modifiers.command && app.session.map().selection_count() > 0 {
+        let _ = app.run("select.clear", json!({}));
+    }
+    if !modifiers.shift && !modifiers.command {
+        selected_tool(app);
+    }
+    true
+}
+pub(crate) fn selected_tool(app: &mut RustGisApp) {
+    if app.ui.right != Some(RightPane::Annotation) || !crate::boxedit::ready(app) {
+        return;
+    }
+    let Some(id) = app.session.active_layer else { return };
+    let Some([row]) = app.session.map().layer(id).map(|l| l.selection.as_slice()) else { return };
+    let tool = if app.session.box_spec(id, *row).is_some() {
+        Tool::RotatedBox
+    } else if app.session.circle_spec(id, *row).is_some() {
+        Tool::Circle
+    } else {
+        return;
+    };
+    if tool != app.session.tool {
+        let _ = app.run("tool.set", json!({"tool":tool.code()}));
+    }
 }
 pub(crate) fn grid_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
     sync(app);
@@ -313,7 +408,7 @@ pub(crate) fn grid_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.annotationGrid", json!({"pixels":pixels}));
     }
     if app.annotation.pixels {
-        ui.small(tl!("New shapes use the original GeoTIFF pixels, including rotation and shear. Existing objects keep their own grid."));
+        ui.small(tl!("New circles and rotated boxes use original GeoTIFF pixels, including rotation and shear. Existing shapes keep their construction grid."));
         if let Some(f) = &app.annotation.frame {
             ui.small(crate::i18n::fmt(
                 "{width} × {height} pixels · EPSG:{epsg}",
@@ -333,7 +428,7 @@ pub(crate) fn grid_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
         }
     } else {
         ui.small(grid_units(&layer_frame(app)).unwrap_or_default());
-        ui.small(tl!("Image pixels are the default when an image is selected."));
+        ui.small(tl!("Selecting an image defaults circles and rotated boxes to its pixel grid."));
     }
     if image.is_some() && !available {
         ui.colored_label(egui::Color32::RED, tl!("This image is unavailable. Choose another image or No image."));
@@ -341,16 +436,14 @@ pub(crate) fn grid_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
         ui.colored_label(egui::Color32::RED, error);
     }
 }
-pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
-    ui.heading(tl!("Image annotation"));
-    grid_controls(app, ui);
-    ui.separator();
-    let active = app.session.active_layer.filter(|id| polygon_layer(app, *id));
+fn target_picker(app: &mut RustGisApp, ui: &mut egui::Ui) {
+    let active = app.session.active_layer.filter(|id| annotation_layer(app, *id));
     let mut layer = active;
-    let name =
-        layer.and_then(|id| app.session.map().layer(id)).map_or_else(|| tl!("Choose a polygon layer").to_string(), |l| l.name.clone());
+    let name = layer
+        .and_then(|id| app.session.map().layer(id))
+        .map_or_else(|| tl!("Choose a point or polygon layer").to_string(), |l| l.name.clone());
     egui::ComboBox::from_label(tl!("Target layer")).selected_text(name).show_ui(ui, |ui| {
-        for l in app.session.map().layers.iter().filter(|l| is_polygon_layer(l)) {
+        for l in app.session.map().layers.iter().filter(|l| is_annotation_layer(l)) {
             ui.selectable_value(&mut layer, Some(l.id), &l.name);
         }
     });
@@ -359,34 +452,113 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
     {
         let _ = app.run("ui.annotationLayer", json!({"layer":id}));
     }
-    if layer.is_none() {
-        ui.label(tl!("Add or create a polygon feature layer using Data, then choose it here."));
+}
+
+fn create_layer_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
+    let Some(draft) = &mut app.annotation.new_layer else {
+        if ui.button(tl!("Create layer…")).clicked() {
+            app.annotation.new_layer = Some(NewLayer { name: "Annotations".into(), template: "polygons", add_class_field: true });
+        }
+        return;
+    };
+    let (create, cancel) = ui
+        .group(|ui| {
+            let label = ui.label(tl!("Layer name"));
+            ui.text_edit_singleline(&mut draft.name).labelled_by(label.id);
+            ui.horizontal_wrapped(|ui| {
+                ui.radio_value(&mut draft.template, "polygons", tl!("Polygon"));
+                ui.radio_value(&mut draft.template, "points", tl!("Point"));
+            });
+            ui.checkbox(&mut draft.add_class_field, tl!("Add class field"));
+            ui.horizontal_wrapped(|ui| {
+                let create = ui.add_enabled(!draft.name.trim().is_empty(), egui::Button::new(tl!("Create"))).clicked();
+                (create, ui.button(tl!("Cancel")).clicked())
+            })
+            .inner
+        })
+        .inner;
+    if create {
+        let template = match (draft.template, draft.add_class_field) {
+            ("points", true) => "annotationPoints",
+            ("polygons", true) => "annotationPolygons",
+            (template, _) => template,
+        };
+        let params = json!({"template":template,"name":draft.name.trim()});
+        if let Ok(target) = app.run("layer.template", params) {
+            app.annotation.new_layer = None;
+            let _ = app.run("ui.annotationLayer", target);
+        }
+    } else if cancel {
+        app.annotation.new_layer = None;
     }
+}
+
+pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
+    ui.heading(tl!("Image annotation"));
+    grid_controls(app, ui);
+    ui.separator();
+    target_picker(app, ui);
+    create_layer_controls(app, ui);
+    let active = app.session.active_layer.filter(|id| annotation_layer(app, *id));
     let mut enabled = app.session.map().editing.settings.enabled;
     if ui.checkbox(&mut enabled, tl!("Enable editing")).changed() {
         let _ = app.run("edit.enable", json!({"on":enabled}));
     }
+    crate::annotation_classes::panel(app, ui);
+    if ui.selectable_label(app.session.tool == Tool::Select, tl!("Select / Edit")).clicked() {
+        let _ = app.run("tool.set", json!({"tool":"select"}));
+        app.map.popup = None;
+    }
+    ui.small(tl!("Click an annotation to select it. Known circles and boxes show their editing handles."));
+    if let Some(id) = active
+        && crate::boxedit::ready(app)
+        && let Some([row]) = app.session.map().layer(id).map(|l| l.selection.as_slice())
+        && app.session.box_spec(id, *row).is_none()
+        && app.session.circle_spec(id, *row).is_none()
+    {
+        ui.small(tl!(
+            "This is an ordinary polygon. To edit it as an exact shape, right-click it and choose Convert to Shape…; otherwise use Edit Vertices."
+        ));
+    }
+    let target = active.and_then(|id| app.session.map().layer(id));
+    let geometry = target.map(|l| l.geometry_type());
+    let editable = target.is_some_and(|l| app.session.map().draws_at(l, app.session.scale())) && enabled;
+    let constrained = geometry != Some(GeometryType::Point);
     let ready = crate::boxedit::ready(app) && drawing_frame(app).is_ok();
-    ui.add_enabled_ui(ready, |ui| {
-        ui.horizontal(|ui| {
-            for (tool, name) in [(Tool::RotatedBox, tl!("Rotated Box")), (Tool::Circle, tl!("Circle"))] {
-                if ui.selectable_label(app.session.tool == tool, name).clicked() {
-                    let _ = app.run("tool.set", json!({"tool":tool.code()}));
-                }
+    ui.horizontal_wrapped(|ui| {
+        let tools = [
+            (Tool::CreatePoint, tl!("Point"), geometry == Some(GeometryType::Point), editable),
+            (Tool::CreatePolygon, tl!("Polygon"), geometry == Some(GeometryType::Polygon), editable),
+            (Tool::RotatedBox, tl!("Rotated Box"), constrained, ready),
+            (Tool::Circle, tl!("Circle"), constrained, ready),
+        ];
+        for (tool, name, show, usable) in tools {
+            if show && ui.add_enabled(usable, egui::Button::selectable(app.session.tool == tool, name)).clicked() {
+                let _ = app.run("tool.set", json!({"tool":tool.code()}));
             }
-        });
+        }
     });
-    if !crate::boxedit::ready(app) {
+    if app.session.tool == Tool::CreatePolygon {
+        ui.small(tl!("Click to add vertices. Double-click to finish, or press Escape to cancel."));
+    }
+    if constrained && !crate::boxedit::ready(app) {
         let hidden = app.session.active_layer.and_then(|id| app.session.map().layer(id)).is_some_and(|l| {
             rustgis_engine::box_edit::check_tool(&app.session, l.id).is_ok() && !app.session.map().draws_at(l, app.session.scale())
         });
-        if hidden {
+        if !app.session.map().projection.is_globe() && app.session.map().camera.pitch != 0. {
+            ui.small(tl!("The map is tilted. Circle and box editing requires zero pitch."));
+            if ui.button(tl!("Reset map tilt")).clicked() {
+                let _ = app.run("map.setPitch", json!({"pitch":0}));
+            }
+        } else if hidden {
             ui.small(tl!("The polygon layer doesn't draw at this scale. Zoom in or out until it draws, then draw."));
         } else {
-            ui.small(tl!("Drawing requires editing enabled, a loaded polygon layer and a flat Earth map with zero pitch."));
+            ui.small(tl!(
+                "Circle and rotated box drawing requires editing enabled, a loaded polygon layer and a flat Earth map with zero pitch."
+            ));
         }
     }
-    ui.small(tl!("Space or middle-drag pans; releasing Space returns to the active drawing tool. Undo/Redo use the existing commands."));
+    ui.small(tl!("Space, middle-drag or right-drag pans; releasing Space returns to the active drawing tool. Map rotation and tilt gestures are disabled while annotating. Undo/Redo use the existing commands."));
     if matches!(app.session.tool, Tool::Circle | Tool::RotatedBox) {
         let details =
             egui::CollapsingHeader::new(tl!("Shape details")).id_salt("annotation_shape_details").default_open(false).show(ui, |ui| {
@@ -416,13 +588,13 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
             ui.small(tl!("Select an image with an available filename, or uncheck Use image filename."));
         }
     }
-    ui.add_enabled_ui(layer.is_some() && (!image_filename || name.is_some()), |ui| {
+    ui.add_enabled_ui(active.is_some() && (!image_filename || name.is_some()), |ui| {
         if ui.button(tl!("Export GeoJSON…")).clicked() {
             let _ = app.run("ui.annotationExport", json!({"format":"geojson"}));
         }
     });
     ui.small(tl!(
-        "Exports contain ordinary polygons and feature properties. Image/grid choices and exact constructions remain session-only."
+        "GeoJSON keeps points, polygons and their properties. Circles and rotated boxes reopen as polygons. Right-click a polygon and choose Convert to Shape… to restore constrained editing."
     ));
 }
 
@@ -449,6 +621,226 @@ mod tests {
         data::{Dataset, GeometryType},
         map::RasterLayer,
     };
+
+    #[test]
+    fn annotation_classes_draw_assign_and_round_trip_without_losing_constructions() {
+        use rustgis_engine::data::Value as Cell;
+        for tool in [Tool::Circle, Tool::RotatedBox] {
+            let (mut app, image, layer, frame) = app();
+            app.run("ui.annotationImage", json!({"image":image})).unwrap();
+            app.run("ui.annotationCreateClassField", json!({})).unwrap();
+            app.run("edit.addField", json!({"name":"notes","type":"text"})).unwrap();
+            app.session.map_mut().layer_mut(layer).unwrap().design.templates.push(rustgis_engine::map::design::FeatureTemplate {
+                name: "Defaults".into(),
+                description: String::new(),
+                defaults: vec![("class".into(), Cell::Text("template".into())), ("notes".into(), Cell::Text("keep".into()))],
+            });
+            app.forms.template = "Defaults".into();
+            app.run("ui.annotationClass", json!({"value":"car"})).unwrap();
+            app.run("tool.set", json!({"tool":tool.code()})).unwrap();
+            let depth = app.session.undo_depth();
+            drag(&mut app, &frame, [20., 20.], [60., 60.], true);
+            assert_eq!(app.session.undo_depth(), depth + 1, "class and geometry are one edit");
+            let original = app.session.map().layer(layer).unwrap().dataset.features[0].clone();
+            assert_eq!(original.attrs, vec![Cell::Text("car".into()), Cell::Text("keep".into())]);
+            let circle = app.session.circle_spec(layer, 0);
+            let bbox = app.session.box_spec(layer, 0);
+            app.run("ui.annotationClass", json!({"value":"truck"})).unwrap();
+            let depth = app.session.undo_depth();
+            app.run("ui.annotationAssignClass", json!({})).unwrap();
+            assert_eq!(app.session.undo_depth(), depth + 1);
+            let after = &app.session.map().layer(layer).unwrap().dataset.features[0];
+            assert_eq!((after.id, &after.geometry), (original.id, &original.geometry));
+            assert_eq!(after.attrs, vec![Cell::Text("truck".into()), Cell::Text("keep".into())]);
+            assert_eq!(app.session.circle_spec(layer, 0), circle);
+            assert_eq!(app.session.box_spec(layer, 0), bbox);
+            app.run("ui.annotationAssignClass", json!({})).unwrap();
+            assert_eq!(app.session.undo_depth(), depth + 1, "assigning the same value is a no-op");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(app.session.map().layer(layer).unwrap().dataset.features[0], original);
+            app.run("edit.redo", json!({})).unwrap();
+            assert_eq!(app.session.circle_spec(layer, 0), circle);
+            assert_eq!(app.session.box_spec(layer, 0), bbox);
+            let exported = rustgis_engine::data::io::to_geojson(&app.session.map().layer(layer).unwrap().dataset);
+            assert_eq!(exported["features"][0]["properties"]["class"], "truck");
+            let (loaded, _) = rustgis_engine::data::io::read_geojson(&exported.to_string(), "Shared annotations").unwrap();
+            let fi = loaded.field_index("class").unwrap();
+            assert_eq!(loaded.value(0, fi), &Cell::Text("truck".into()));
+            app.run("ui.annotationClass", json!({"value":null})).unwrap();
+            drag(&mut app, &frame, [75., 75.], [95., 95.], true);
+            assert_eq!(app.session.map().layer(layer).unwrap().dataset.value(1, 0), &Cell::Text("template".into()));
+        }
+    }
+    #[test]
+    fn annotation_classes_capture_the_default_at_pointer_down() {
+        for tool in [Tool::Circle, Tool::RotatedBox] {
+            let (mut app, image, layer, frame) = app();
+            app.run("ui.annotationImage", json!({"image":image})).unwrap();
+            app.run("ui.annotationCreateClassField", json!({})).unwrap();
+            app.run("ui.annotationClass", json!({"value":"car"})).unwrap();
+            app.run("tool.set", json!({"tool":tool.code()})).unwrap();
+            let (start, end) = (screen(&app, &frame, [20., 20.]), screen(&app, &frame, [60., 60.]));
+            if tool == Tool::Circle {
+                assert!(crate::circleedit::drag_start(&mut app, rect(), start, true));
+                crate::circleedit::drag_to(&mut app, rect(), end);
+            } else {
+                assert!(crate::boxedit::drag_start(&mut app, rect(), start, true));
+                crate::boxedit::drag_to(&mut app, rect(), end, false);
+            }
+            app.run("ui.annotationClass", json!({"value":"truck"})).unwrap();
+            if tool == Tool::Circle {
+                crate::circleedit::drag_stop(&mut app);
+            } else {
+                crate::boxedit::drag_stop(&mut app);
+            }
+            assert_eq!(app.session.map().layer(layer).unwrap().dataset.value(0, 0).to_string(), "car");
+            drag(&mut app, &frame, [75., 75.], [95., 95.], true);
+            assert_eq!(app.session.map().layer(layer).unwrap().dataset.value(1, 0).to_string(), "truck");
+        }
+    }
+    #[test]
+    fn annotation_classes_validate_fields_and_reset_on_layer_map_and_project_changes() {
+        for change in ["layer", "map", "project"] {
+            let (mut app, _, layer, _) = app();
+            app.run("edit.addField", json!({"name":"number","type":"long"})).unwrap();
+            assert!(app.run("ui.annotationClassField", json!({"field":"number"})).is_err());
+            assert!(app.run("ui.annotationClassField", json!({})).is_err());
+            app.run("ui.annotationCreateClassField", json!({})).unwrap();
+            assert!(app.run("ui.annotationClass", json!({"value":"  "})).is_err());
+            app.run("ui.annotationClass", json!({"value":"car"})).unwrap();
+            assert!(app.run("ui.annotationAssignClass", json!({})).is_err());
+            match change {
+                "layer" => {
+                    let next = app.session.map_mut().add_dataset(Dataset::new("Other", GeometryType::Polygon, vec![]));
+                    app.run("ui.annotationLayer", json!({"layer":next})).unwrap();
+                    assert_eq!(crate::annotation_classes::drawing_attributes(&app).unwrap(), json!({}));
+                    app.run("ui.annotationLayer", json!({"layer":layer})).unwrap();
+                }
+                "map" => {
+                    app.run("map.new", json!({"name":"Other"})).unwrap();
+                }
+                _ => {
+                    app.run("project.new", json!({})).unwrap();
+                }
+            }
+            assert_eq!(crate::annotation_classes::drawing_attributes(&app).unwrap(), json!({}));
+        }
+    }
+    #[test]
+    fn annotation_classes_refuse_a_deleted_field_and_create_does_not_overwrite_existing_fields() {
+        let (mut app, image, layer, frame) = app();
+        app.run("ui.annotationImage", json!({"image":image})).unwrap();
+        app.run("ui.annotationCreateClassField", json!({})).unwrap();
+        let depth = app.session.undo_depth();
+        assert!(app.run("ui.annotationCreateClassField", json!({})).is_err());
+        assert_eq!(app.session.undo_depth(), depth);
+        app.run("ui.annotationClass", json!({"value":"car"})).unwrap();
+        app.run("edit.deleteField", json!({"field":"class"})).unwrap();
+        assert!(crate::annotation_classes::drawing_attributes(&app).unwrap_err().contains("missing"));
+        app.run("tool.set", json!({"tool":"circle"})).unwrap();
+        let start = screen(&app, &frame, [20., 20.]);
+        assert!(!crate::circleedit::drag_start(&mut app, rect(), start, true));
+        assert!(app.session.map().layer(layer).unwrap().dataset.features.is_empty());
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(crate::annotation_classes::drawing_attributes(&app).unwrap(), json!({"class":"car"}));
+        app.run("edit.enable", json!({"on":false})).unwrap();
+        assert!(app.run("ui.annotationAssignClass", json!({})).is_err());
+    }
+    #[test]
+    fn annotation_classes_colours_reuse_symbology_without_resetting_existing_styles() {
+        let (mut app, image, layer, frame) = app();
+        app.run("ui.annotationImage", json!({"image":image})).unwrap();
+        app.run("ui.annotationCreateClassField", json!({})).unwrap();
+        app.run("ui.annotationClass", json!({"value":"car"})).unwrap();
+        app.run("tool.set", json!({"tool":"circle"})).unwrap();
+        drag(&mut app, &frame, [20., 20.], [60., 60.], true);
+        app.run("ui.annotationClassColours", json!({})).unwrap();
+        assert!(app.ui.symbology_pending.is_none(), "new classes already have matching Unique Values styling");
+        assert_eq!(app.ui.right, Some(RightPane::Symbology));
+        app.run("layer.symbology", json!({"type":"unique","field":"class"})).unwrap();
+        app.run("layer.classStyle", json!({"value":"car","color":"#FF0000"})).unwrap();
+        let renderer = app.session.map().layer(layer).unwrap().renderer.clone();
+        app.run("ui.annotationClassColours", json!({})).unwrap();
+        assert!(app.ui.symbology_pending.is_none());
+        assert_eq!(app.session.map().layer(layer).unwrap().renderer, renderer);
+        let before = app.session.map().layer(layer).unwrap().dataset.features.to_vec();
+        let depth = app.session.undo_depth();
+        app.run("ui.annotationClass", json!({"value":"box"})).unwrap();
+        assert_eq!(app.session.undo_depth(), depth + 1, "adding a new class creates one undoable colour rule");
+        let r = &app.session.map().layer(layer).unwrap().renderer;
+        let rustgis_engine::map::Renderer::Unique { classes, other, .. } = r else { panic!("Unique Values expected") };
+        let rustgis_engine::map::Renderer::Unique { classes: old, other: old_other, .. } = &renderer else { panic!() };
+        assert_eq!(classes[0], old[0]);
+        assert_eq!(other, old_other);
+        assert_eq!(classes[1].0, "box");
+        assert_ne!(classes[1].1.fill, classes[0].1.fill);
+        assert_eq!(
+            app.session.map().layer(layer).unwrap().dataset.features.to_vec(),
+            before,
+            "choosing a class does not relabel existing features"
+        );
+        assert!(r.legend().iter().any(|entry| entry.label == "box"));
+        app.run("ui.annotationClass", json!({"value":"box"})).unwrap();
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        app.run("tool.set", json!({"tool":"rotatedBox"})).unwrap();
+        drag(&mut app, &frame, [70., 70.], [95., 95.], true);
+        assert_eq!(app.session.map().layer(layer).unwrap().dataset.value(1, 0).to_string(), "box");
+        assert!(app.session.box_spec(layer, 1).is_some());
+    }
+    #[test]
+    fn annotation_classes_refuse_ambiguous_fields_and_multiple_selected_features_without_mutation() {
+        use rustgis_engine::data::{Field, FieldType};
+        let (mut app, image, layer, frame) = app();
+        app.run("ui.annotationImage", json!({"image":image})).unwrap();
+        app.session.map_mut().layer_mut(layer).unwrap().dataset.fields =
+            vec![Field::new("Class", FieldType::Text), Field::new("class", FieldType::Text)];
+        assert!(app.run("ui.annotationClassField", json!({"field":"class"})).unwrap_err().contains("unique ignoring case"));
+        assert_eq!(crate::annotation_classes::drawing_attributes(&app).unwrap(), json!({}));
+        app.session.map_mut().layer_mut(layer).unwrap().dataset.fields = vec![Field::new("class", FieldType::Text)];
+        app.run("ui.annotationClassField", json!({"field":"class"})).unwrap();
+        app.run("ui.annotationClass", json!({"value":"car"})).unwrap();
+        app.run("tool.set", json!({"tool":"circle"})).unwrap();
+        drag(&mut app, &frame, [20., 20.], [60., 60.], true);
+        drag(&mut app, &frame, [75., 75.], [95., 95.], true);
+        app.session.map_mut().layer_mut(layer).unwrap().selection = vec![0, 1];
+        app.run("ui.annotationClass", json!({"value":"truck"})).unwrap();
+        let before = serde_json::to_value(&app.session.project).unwrap();
+        let depth = app.session.undo_depth();
+        assert!(app.run("ui.annotationAssignClass", json!({})).is_err());
+        assert_eq!(serde_json::to_value(&app.session.project).unwrap(), before);
+        assert_eq!(app.session.undo_depth(), depth);
+        app.session.map_mut().layer_mut(layer).unwrap().selection = vec![0];
+        app.run("edit.enable", json!({"on":false})).unwrap();
+        assert!(app.run("ui.annotationAssignClass", json!({})).is_err());
+        assert_eq!(app.session.map().layer(layer).unwrap().dataset.value(0, 0).to_string(), "car");
+    }
+    #[test]
+    fn annotation_classes_pane_can_create_a_field_and_choose_a_default_without_mutating_features() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (mut app, _, layer, _) = app();
+        app.run("ui.pane.annotation", json!({})).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(600., 1100.)).build_ui_state(|ui, app| panel(app, ui), app);
+        h.run();
+        h.get_by_label("Create class field").click();
+        h.run();
+        let depth = h.state().session.undo_depth();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "New class").focus();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "New class").type_text("car");
+        h.run();
+        h.get_by_label("Use class").click();
+        h.run();
+        assert_eq!(crate::annotation_classes::drawing_attributes(h.state()).unwrap(), json!({"class":"car"}));
+        assert_eq!(
+            h.state().session.undo_depth(),
+            depth + 1,
+            "the automatic colour rule is undoable; choosing the default changes no features"
+        );
+        assert!(h.state().session.map().layer(layer).unwrap().dataset.features.is_empty());
+        assert!(h.get_by_label("Assign to selected annotation").accesskit_node().is_disabled());
+        h.get_by_label("Class colours…").click();
+        h.run();
+        assert!(h.state().ui.symbology_pending.is_none(), "the automatic class palette is already ready to customise");
+    }
 
     // A minimal uncompressed TIFF with the original ModelTransformation, not a north-up
     // display raster. Encoded here so the end-to-end test needs no external image or library.
@@ -956,6 +1348,87 @@ mod tests {
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Circle").click();
         h.run();
         assert_eq!(h.state().session.tool, Tool::Circle);
+    }
+    #[test]
+    fn create_annotation_target_in_the_pane() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let (mut app, image, old_layer, frame) = app();
+        app.run("layer.remove", json!({"layer":old_layer})).unwrap();
+        app.run("edit.enable", json!({"on":false})).unwrap();
+        app.run("ui.annotationImage", json!({"image":image})).unwrap();
+        app.run("ui.pane.annotation", Value::Null).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(360., 1000.)).build_ui_state(|ui, app| panel(app, ui), app);
+        let click = |h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str| {
+            h.get_by_role_and_label(Role::Button, label).click();
+            h.run();
+        };
+
+        // The image is the only layer. Create the default target, then draw into it.
+        click(&mut h, "Create layer…");
+        click(&mut h, "Create");
+        let polygon = h.state().session.active_layer.unwrap();
+        let layer = h.state().session.map().layer(polygon).unwrap();
+        assert_eq!((layer.name.as_str(), layer.geometry_type()), ("Annotations", GeometryType::Polygon));
+        let class = layer.dataset.field_index("class").unwrap();
+        assert_eq!(layer.dataset.fields[class].ty, rustgis_engine::data::FieldType::Text);
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Class field").value().as_deref(), Some("class"));
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Active class").value().as_deref(), Some("No class default"));
+        assert!(!h.state().session.map().editing.settings.enabled);
+        h.get_by_label("Enable editing").click();
+        h.run();
+        click(&mut h, "Circle");
+        drag(h.state_mut(), &frame, [20., 20.], [60., 60.], true);
+        assert_eq!(h.state().session.map().layer(polygon).unwrap().dataset.features.len(), 1);
+
+        // An existing target also offers creation. Cancel keeps the target and its tool.
+        let depth = h.state().session.undo_depth();
+        click(&mut h, "Create layer…");
+        click(&mut h, "Cancel");
+        assert_eq!(h.state().session.map().layers.len(), 2);
+        assert_eq!(h.state().session.active_layer, Some(polygon));
+        assert_eq!(h.state().session.tool, Tool::Circle);
+        assert_eq!(h.state().session.undo_depth(), depth);
+
+        click(&mut h, "Create layer…");
+        h.get_by_label("Add class field").click();
+        h.run();
+        h.get_by_role_and_label(Role::RadioButton, "Point").click();
+        h.run();
+        h.get_by_role_and_label(Role::TextInput, "Layer name").focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_role_and_label(Role::TextInput, "Layer name").type_text("Sightings");
+        h.run();
+        click(&mut h, "Create");
+        let app = h.state();
+        let point = app.session.map().layer(app.session.active_layer.unwrap()).unwrap();
+        assert_eq!((point.name.as_str(), point.geometry_type()), ("Sightings", GeometryType::Point));
+        assert!(point.dataset.field_index("class").is_none());
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Class field").value().as_deref(), Some("No class field"));
+        assert_eq!(app.session.tool, Tool::Select);
+        assert!(app.session.map().editing.settings.enabled);
+        assert_eq!(app.annotation.image, Some(image));
+        assert_eq!(app.ui.right, Some(RightPane::Annotation));
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert!(h.state().session.map().layer_by_name("Sightings").is_none());
+
+        // A fresh form defaults back to checked and never carries a class value to the new target.
+        h.state_mut().run("ui.annotationLayer", json!({"layer":polygon})).unwrap();
+        h.state_mut().run("ui.annotationClass", json!({"value":"building"})).unwrap();
+        h.run();
+        let depth = h.state().session.undo_depth();
+        click(&mut h, "Create layer…");
+        h.get_by_role_and_label(Role::RadioButton, "Point").click();
+        h.run();
+        click(&mut h, "Create");
+        let app = h.state();
+        let point = app.session.map().layer(app.session.active_layer.unwrap()).unwrap();
+        assert_eq!(point.geometry_type(), GeometryType::Point);
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Class field").value().as_deref(), Some("class"));
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Active class").value().as_deref(), Some("No class default"));
+        assert_eq!(app.session.undo_depth(), depth + 1);
     }
     #[test]
     fn annotation_grid_refused_gestures_notify_with_shape_details_collapsed() {

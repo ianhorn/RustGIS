@@ -11,7 +11,7 @@
 //! A phone ([`set_phone`]) plans the same way from what its system allows, which its app says in
 //! place of the memory read here, and takes the browser's floors where those are lower.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// A limit plans for a quarter of the physical memory: room for the layers already held, the
 /// drawing, and a second job running at the same time.
@@ -153,7 +153,13 @@ pub fn thread_scratch() -> usize {
     scaled(physical().map(|m| m / 4), SCRATCH_FLOOR, SCRATCH_CEILING, 1)
 }
 
-/// Feature storage kept only by undo and redo snapshots. On the desktop the history can use
+/// Estimates the system allocator's header and alignment cost for a heap allocation.
+/// Shared row copy accounting and the Undo budget use the same estimate.
+pub fn allocation_block(bytes: usize) -> usize {
+    if bytes == 0 { 0 } else { bytes.saturating_add(8 + 15).max(32) & !15 }
+}
+
+/// Estimated memory of Undo and Redo snapshots and data they alone retain. On desktop this is
 /// a quarter of physical memory, from 256 MiB up to 4 GiB. The browser and unknown hosts use
 /// the floor. A phone ([`on_phone`]) plans it from what is free too ([`planned`]), when a
 /// session starts.
@@ -193,9 +199,28 @@ pub fn planned(floor: usize, ceiling: usize, bytes: u64) -> usize {
 /// memory or less held and enough free, it is the share.
 pub fn share(memory: Option<u64>, held: u64, free: Option<u64>) -> Option<u64> {
     let memory = memory?;
+    room(Some(memory), held, free).map(|room| room.min(memory / SHARE))
+}
+
+/// The most one job the user sized themselves can plan for on a computer with `memory` bytes
+/// (`None`: not known) while `held` bytes are held and `free` bytes are free (`None`: not known):
+/// [`share`] without its quarter, so what is left of [`usable`] after what is held, and no more than
+/// what is free less [`margin`]. A quarter of the memory stays for drawing and the window.
+pub fn room(memory: Option<u64>, held: u64, free: Option<u64>) -> Option<u64> {
+    let memory = memory?;
     let left = usable(Some(memory)).unwrap_or(0).saturating_sub(held);
     let free = free.map_or(u64::MAX, |free| free.saturating_sub(margin(memory)));
-    Some((memory / SHARE).min(left).min(free))
+    Some(left.min(free))
+}
+
+/// [`room`] for this computer now, for the next job the user sized: less the room other such jobs
+/// have reserved ([`Holding::reserve_room`]), as that job would get.
+pub fn room_now() -> Option<u64> {
+    let memory = physical();
+    let free = available();
+    let total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (held, free) = total.for_next_room(free);
+    room(memory, held, free)
 }
 
 /// What is kept free beside a job or an edit's copy on a computer with `memory` bytes, for what
@@ -246,11 +271,33 @@ fn within(share: Option<u64>, floor: usize, ceiling: usize, bytes: u64) -> usize
 
 /// What the process holds (#2431 fix 3): the sum of every [`Holding`]'s bytes, set by each
 /// session for its layers, tables, rasters and Undo history, and for copies still being made.
-static HELD: AtomicU64 = AtomicU64::new(0);
+// Keep the sum wider than any one contribution, so clamping what readers see still
+// lets a holder take back its full contribution without losing anyone else's.
+static HELD: Mutex<Accounting> = Mutex::new(Accounting { held: 0, reserved: 0, rooms: 0 });
+
+impl Accounting {
+    /// What the next [`Holding::reserve_room`] counts as held, and what it counts as free of
+    /// `free`: other jobs' reservations come off both.
+    fn for_next_room(&self, free: Option<u64>) -> (u64, Option<u64>) {
+        let held = u64::try_from(self.held.saturating_add(self.rooms)).unwrap_or(u64::MAX);
+        let reserved = u64::try_from(self.reserved.saturating_add(self.rooms)).unwrap_or(u64::MAX);
+        (held, free.map(|free| free.saturating_sub(reserved)))
+    }
+}
+
+struct Accounting {
+    held: u128,
+    /// Output reserved by active jobs, which may not yet appear in the system's free-memory reading.
+    reserved: u128,
+    /// Room reserved by jobs the user sized ([`Holding::reserve_room`]): seen only by the next
+    /// such job, so the reserving job's own planning (its decoders' share) isn't lowered by it.
+    rooms: u128,
+}
 
 /// The memory the process holds now: what every live [`Holding`] says.
 pub fn held() -> u64 {
-    HELD.load(Ordering::Relaxed)
+    let total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    u64::try_from(total.held).unwrap_or(u64::MAX)
 }
 
 /// One holder's part of [`held`]: what it sets is counted until it sets another amount or is
@@ -258,6 +305,9 @@ pub fn held() -> u64 {
 #[derive(Debug, Default)]
 pub struct Holding {
     bytes: u64,
+    reserved: bool,
+    /// Counted in [`Accounting::rooms`] instead of [`held`].
+    room: bool,
 }
 
 impl Holding {
@@ -268,13 +318,63 @@ impl Holding {
         holding
     }
 
+    /// Use the same share calculation as [`planned`], with the output size and its reservation
+    /// decided under one lock so concurrent reads share that headroom. Pending reservations also
+    /// reduce the free-memory estimate because their allocations may not yet be visible to the OS.
+    /// With known memory there is no minimum allocation. Use `fallback` only if memory is unknown.
+    /// The selector returns the units actually used and does only bounded arithmetic under the lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn plan<T>(
+        fallback: usize,
+        ceiling: usize,
+        bytes_per_unit: u64,
+        choose: impl FnOnce(usize) -> Option<(usize, T)>,
+    ) -> Option<(Self, T)> {
+        let memory = physical();
+        let free = available();
+        let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = u64::try_from(total.held).unwrap_or(u64::MAX);
+        let reserved = u64::try_from(total.reserved).unwrap_or(u64::MAX);
+        let free = free.map(|free| free.saturating_sub(reserved));
+        let limit = share(memory, held, free).map_or(fallback.min(ceiling), |share| within(Some(share), 0, ceiling, bytes_per_unit));
+        let (units, value) = choose(limit)?;
+        if units > limit {
+            return None;
+        }
+        let bytes = (units as u64).checked_mul(bytes_per_unit)?;
+        replace_held(&mut total.held, 0, bytes);
+        replace_held(&mut total.reserved, 0, bytes);
+        Some((Self { bytes, reserved: true, room: false }, value))
+    }
+
+    /// Reserves what `choose` takes of [`room`] for one job the user sized, deciding and reserving
+    /// under one lock as [`Holding::plan`] does, so two such jobs starting together share the room
+    /// instead of each taking all of it. The reservation lowers only the room of the next such job,
+    /// not [`held`], so what the job itself plans meanwhile isn't lowered by it. `None` when the
+    /// memory isn't known.
+    pub fn reserve_room(choose: impl FnOnce(u64) -> u64) -> Option<(Self, u64)> {
+        let memory = physical()?;
+        let free = available();
+        let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (held, free) = total.for_next_room(free);
+        let bytes = choose(room(Some(memory), held, free)?);
+        replace_held(&mut total.rooms, 0, bytes);
+        Some((Self { bytes, reserved: false, room: true }, bytes))
+    }
+
     /// Counts `bytes` in place of what this holding counted before.
     pub fn set(&mut self, bytes: u64) {
-        let was = std::mem::replace(&mut self.bytes, bytes);
-        if bytes >= was {
-            HELD.fetch_add(bytes - was, Ordering::Relaxed);
-        } else {
-            HELD.fetch_sub(was - bytes, Ordering::Relaxed);
+        if bytes != self.bytes {
+            let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was = std::mem::replace(&mut self.bytes, bytes);
+            if self.room {
+                replace_held(&mut total.rooms, was, bytes);
+                return;
+            }
+            replace_held(&mut total.held, was, bytes);
+            if self.reserved {
+                replace_held(&mut total.reserved, was, bytes);
+            }
         }
     }
 
@@ -284,10 +384,13 @@ impl Holding {
     }
 }
 
+fn replace_held(total: &mut u128, was: u64, bytes: u64) {
+    *total = total.saturating_sub(u128::from(was)).saturating_add(u128::from(bytes));
+}
+
 impl Drop for Holding {
     fn drop(&mut self) {
-        // Only what `set` added is taken away, so the sum never goes below zero.
-        HELD.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.set(0);
     }
 }
 
@@ -323,6 +426,42 @@ mod tests {
     }
 
     #[test]
+    fn a_job_the_user_sized_keeps_only_the_quarter_for_drawing() {
+        assert_eq!(room(Some(16 * GIB), 0, None), Some(12 * GIB), "three quarters");
+        assert_eq!(room(Some(16 * GIB), 10 * GIB, None), Some(2 * GIB), "less what is held");
+        assert_eq!(room(Some(16 * GIB), 20 * GIB, None), Some(0));
+        assert_eq!(room(Some(8 * GIB), 0, Some(GIB)), Some(GIB - 8 * GIB / 20), "what is free, less the margin");
+        assert_eq!(room(None, 0, None), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_second_job_reserving_room_gets_what_the_first_left() {
+        // Other tests hold memory meanwhile. Read exact totals in their own process.
+        const CHILD: &str = "RUSTGIS_TEST_MEMORY_ROOM";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "memory::tests::a_second_job_reserving_room_gets_what_the_first_left"])
+                .env(CHILD, "1")
+                .env(OVERRIDE, (16 * GIB).to_string())
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+            return;
+        }
+        let base = held();
+        let (first, got) = Holding::reserve_room(|room| room.min(8 * GIB)).unwrap();
+        assert_eq!(got, 8 * GIB);
+        assert_eq!(held(), base, "the job's own planning doesn't see it");
+        assert_eq!(room_now(), Some(12 * GIB - base - 8 * GIB), "the next job's does");
+        let (_second, left) = Holding::reserve_room(|room| room).unwrap();
+        assert_eq!(left, 12 * GIB - base - 8 * GIB, "three quarters, less the first's reservation");
+        drop(first);
+        let (_third, again) = Holding::reserve_room(|room| room).unwrap();
+        assert_eq!(again, 8 * GIB, "the first's room is back, the second's still held");
+    }
+
+    #[test]
     fn a_job_plans_for_no_more_than_the_computer_has_free() {
         // 8 GiB with little held, but other programs use most of it: what is free, less the margin
         // (a twentieth of 8 GiB, above 256 MiB).
@@ -336,9 +475,28 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_holding_can_be_removed_without_losing_the_rest() {
+        let mut total = 32;
+        replace_held(&mut total, 0, u64::MAX);
+        assert!(total > u128::from(u64::MAX));
+        replace_held(&mut total, u64::MAX, 0);
+        assert_eq!(total, 32);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn holdings_add_up_and_take_their_part_back() {
-        // Only sessions (in the engine) hold, so nothing else here changes the sum; small amounts,
-        // so the limits other tests read at the same time don't move.
+        // Other tests can hold memory while decoding rasters. Read exact totals in their own process.
+        const CHILD: &str = "RUSTGIS_TEST_MEMORY_HOLDINGS";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "memory::tests::holdings_add_up_and_take_their_part_back"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+            return;
+        }
         let base = held();
         let first = Holding::of(3);
         let mut second = Holding::of(5);

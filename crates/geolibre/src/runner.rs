@@ -32,7 +32,8 @@ pub fn download_url() -> String {
     format!("https://github.com/opengeos/geolibre-rust/releases/tag/v{RELEASE}")
 }
 
-/// The environment variable that names the runner, ahead of every other place.
+/// The environment variable that names the runner, ahead of every place but a runner chosen
+/// (Locate…, or the one Update or Install picks, which the desktop remembers).
 pub const ENV: &str = "RUSTGIS_GEOLIBRE";
 
 pub(crate) fn exe_name() -> &'static str {
@@ -113,6 +114,57 @@ pub fn check_supported(what: &str, version: &str) -> Result<(), String> {
     }
 }
 
+/// The note that a runner reporting `version` (what [`version_of`] gives) is older than
+/// [`RELEASE`], the one this RustGIS was built for, and how to update it (#4076): fixes made since
+/// it don't reach the tools it runs. `None` for [`RELEASE`] or newer, and for a version that
+/// can't be read, which [`check_supported`] already refuses.
+pub fn older_than_release(version: &str) -> Option<String> {
+    let found = parse_version(version)?;
+    let pinned = parse_version(&format!("geolibre-cli {RELEASE}"))?;
+    let shown = version.strip_prefix("geolibre-cli").and_then(|v| v.split_whitespace().next()).unwrap_or(version);
+    (found < pinned).then(|| {
+        format!(
+            "GeoLibre runner {shown} is older than {RELEASE}, which this RustGIS was built for; install the GeoLibre tools again (Tools pane, or `gp.installGeolibre`) to update it."
+        )
+    })
+}
+
+/// [`older_than_release`] for the runner `exe`, saying too when it is the one [`ENV`] (`named`)
+/// names: that comes ahead of the installed runner wherever no choice is remembered (the
+/// desktop remembers the one Update, Install or Locate… picks, and restores it ahead of [`ENV`]),
+/// so installing again from the command line doesn't replace it on the next start.
+fn older_note(exe: &Path, version: &str, named: Option<&Path>) -> Option<String> {
+    let note = older_than_release(version)?;
+    Some(if named == Some(exe) {
+        format!(
+            "{note} It is the runner {ENV} names, which comes ahead of the installed one where no runner is remembered (the command line, Python, MCP, or the desktop once the runner it remembers is gone): there, point {ENV} at a newer runner, or unset it."
+        )
+    } else {
+        note
+    })
+}
+
+/// [`older_than_release`] for the runner in use, without probing for one ([`older_note`]).
+pub fn outdated() -> Option<String> {
+    let named = std::env::var_os(ENV).map(PathBuf::from);
+    selected().and_then(|(exe, version)| older_note(&exe, &version, named.as_deref()))
+}
+
+/// The runner whose [`older_than_release`] note a run has already said.
+static OLDER_SAID: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+/// [`older_note`] for the runner `exe` reporting `version`, the first time a run asks for it after
+/// another runner (or none) was last asked for; `None` after that. `said` keeps the last one.
+fn older_once_in(said: &Mutex<Option<(PathBuf, String)>>, exe: &Path, version: &str, named: Option<&Path>) -> Option<String> {
+    let note = older_note(exe, version, named)?;
+    let mut said = said.lock().ok()?;
+    if said.as_ref().is_some_and(|(p, v)| p == exe && v == version) {
+        return None;
+    }
+    *said = Some((exe.to_path_buf(), version.to_string()));
+    Some(note)
+}
+
 /// The already discovered choice, without probing programs or searching the filesystem.
 /// None means unavailable or not yet explicitly discovered by trusted native code.
 pub fn selected() -> Option<(PathBuf, String)> {
@@ -135,9 +187,9 @@ fn command(exe: &Path) -> Command {
 /// Runs `c` to completion, or kills it after `limit`. For the quick queries (version,
 /// manifests): a program that only happens to be called `geolibre` mustn't hang the app. Tool
 /// runs have no limit, since a large raster can legitimately take a long time.
-fn output_within(c: Command, limit: Duration) -> Option<Output> {
+fn output_within(c: Command, limit: Duration) -> Result<Output, String> {
     let start = Instant::now();
-    output_until(c, &|| (start.elapsed() >= limit).then(|| "timed out".to_string())).ok()
+    output_until(c, &|| (start.elapsed() >= limit).then(|| "timed out".to_string()))
 }
 
 /// Starts `c`, waiting out a program file that is still held open for writing ("text file
@@ -162,27 +214,25 @@ fn spawn_when_free(c: &mut Command, stop: &dyn Fn() -> Option<String>) -> Result
     }
 }
 
+/// The most of the runner's standard output, and of its standard error, that is kept: past it,
+/// output is an error and messages are cut.
+const PIPE_LIMIT: u64 = if cfg!(test) { 1 << 16 } else { rustgis_data::process::PIPE_LIMIT };
+
 /// Runs `c` to completion, unless `stop` gives a reason first (looked at every 20 ms): then the
 /// process is killed and the reason is the error. Both pipes are drained while it runs.
 fn output_until(mut c: Command, stop: &dyn Fn() -> Option<String>) -> Result<Output, String> {
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = spawn_when_free(&mut c, stop)?;
     // Drain both pipes on threads while the process runs: a full pipe (large manifests, or
-    // many warnings) would otherwise block it until the time limit.
-    fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::io::Result<std::thread::JoinHandle<Vec<u8>>> {
-        std::thread::Builder::new().spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    }
+    // many warnings) would otherwise block it until the time limit. Each keeps PIPE_LIMIT bytes.
+    let drain = |pipe| rustgis_data::process::drain_bounded(pipe, PIPE_LIMIT);
     let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
         // Not expected with piped output, but never leave the process running.
         let _ = child.kill();
         let _ = child.wait();
         return Err("the program's output couldn't be read".into());
     };
-    let (out_reader, err_reader) = match (drain(out), drain(err)) {
+    let (out_reader, err_reader) = match (drain(Box::new(out) as Box<dyn std::io::Read + Send>), drain(Box::new(err))) {
         (Ok(out), Ok(err)) => (out, err),
         // No thread to read its output with: never leave the process running.
         (Err(e), _) | (_, Err(e)) => {
@@ -204,8 +254,16 @@ fn output_until(mut c: Command, stop: &dyn Fn() -> Option<String>) -> Result<Out
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout = out_reader.join().map_err(|_| "the program's output couldn't be read".to_string())?;
-    let stderr = err_reader.join().unwrap_or_default();
+    let (stdout, cut) = out_reader.join().map_err(|_| "the program's output couldn't be read".to_string())?;
+    // What it prints is read as manifests and tool output: a part of it is no answer.
+    if cut {
+        return Err(format!(
+            "the GeoLibre runner's output couldn't be read to the end, or it printed more than {PIPE_LIMIT} bytes: try a smaller input"
+        ));
+    }
+    let (stderr, cut) = err_reader.join().map_err(|_| "the program's messages couldn't be read".to_string())?;
+    // Its messages are only shown: kept to the limit, and said to be cut.
+    let stderr = rustgis_data::process::marked_cut(stderr, cut, PIPE_LIMIT);
     Ok(Output { status, stdout, stderr })
 }
 
@@ -216,7 +274,7 @@ pub fn version_of(exe: &Path) -> Option<String> {
     }
     let mut c = command(exe);
     c.arg("version");
-    let out = output_within(c, Duration::from_secs(10))?;
+    let out = output_within(c, Duration::from_secs(10)).ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && text.starts_with("geolibre-cli")).then_some(text)
 }
@@ -317,7 +375,7 @@ pub fn manifests() -> Result<Vec<Value>, String> {
     let (exe, _) = find().ok_or("the GeoLibre runner isn't installed")?;
     let mut c = command(&exe);
     c.arg("manifests");
-    let out = output_within(c, Duration::from_secs(60)).ok_or_else(|| format!("{}: no answer to `manifests`", exe.display()))?;
+    let out = output_within(c, Duration::from_secs(60)).map_err(|e| format!("{}: no answer to `manifests` ({e})", exe.display()))?;
     if !out.status.success() {
         return Err(format!("{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -346,6 +404,12 @@ impl ResolvedRunner {
         } else {
             Ok(())
         }
+    }
+
+    /// [`older_note`] for this runner, on the first run that asks for it ([`older_once_in`]).
+    pub(crate) fn older_once(&self) -> Option<String> {
+        let named = std::env::var_os(ENV).map(PathBuf::from);
+        older_once_in(&OLDER_SAID, &self.exe, &self.version, named.as_deref())
     }
 }
 
@@ -376,7 +440,16 @@ pub(crate) fn run_pinned(
         let err = String::from_utf8_lossy(&out.stderr);
         let err = err.trim();
         let err = if err.is_empty() { "the tool stopped unexpectedly" } else { err };
-        return Err(err.lines().take(20).collect::<Vec<_>>().join("\n"));
+        // The first lines, and a word that there were more (or that the program's were cut).
+        let mut shown: Vec<&str> = err.lines().take(20).collect();
+        if err.lines().count() > shown.len() {
+            shown.push("(cut)");
+        }
+        // A runner older than the one this RustGIS was built for may be why: said on its first
+        // run, failed (here) or not (`native::run_pinned`) (#4076).
+        let older = pin.older_once();
+        shown.extend(older.as_deref());
+        return Err(shown.join("\n"));
     }
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
 }
@@ -400,6 +473,16 @@ fn stop_reason(live: &dyn Fn() -> Result<(), String>) -> Option<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The desktop's pinned release, the browser's `geolibre-wasm` version and the user guide's
+    /// release link move together.
+    #[test]
+    fn the_release_pins_agree() {
+        let web = include_str!("../../../apps/rustgis-web/src/geolibre.rs");
+        let guide = include_str!("../../../docs/user-guide/analysis.md");
+        assert!(web.contains(&format!("geolibre-wasm@{RELEASE}\"")), "apps/rustgis-web/src/geolibre.rs isn't on {RELEASE}");
+        assert!(guide.contains(&format!("/releases/tag/v{RELEASE})")), "docs/user-guide/analysis.md doesn't link {RELEASE}");
+    }
 
     /// Discovery passes over a runner outside the supported range for the next supported one,
     /// and says why; with only an unsupported one, there is no runner but the reason is given.
@@ -435,6 +518,30 @@ mod tests {
         let kept = passed_over().unwrap_or_default();
         assert!(kept.contains(&newer.display().to_string()) && !kept.contains(&older.display().to_string()), "{kept}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Output past the limit is an error, not a shorter answer; messages past it are kept to the
+    /// limit and said to be cut; output within it comes back whole.
+    #[cfg(unix)]
+    #[test]
+    fn output_past_the_pipe_limit_is_refused() {
+        use rustgis_data::process::CUT;
+        let past = PIPE_LIMIT + 1024;
+        let mut c = Command::new("sh");
+        c.args(["-c", &format!("head -c {past} /dev/zero")]);
+        let e = output_until(c, &|| None).unwrap_err();
+        assert!(e.contains(&PIPE_LIMIT.to_string()), "{e}");
+        let mut c = Command::new("sh");
+        c.args(["-c", &format!("head -c {past} /dev/zero >&2; echo done")]);
+        let out = output_until(c, &|| None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        assert_eq!(out.stderr.len() as u64, PIPE_LIMIT);
+        assert!(out.stderr.ends_with(CUT));
+        let mut c = Command::new("sh");
+        c.args(["-c", &format!("head -c {PIPE_LIMIT} /dev/zero >&2")]);
+        let out = output_until(c, &|| None).unwrap();
+        assert_eq!(out.stderr.len() as u64, PIPE_LIMIT, "exactly the limit is kept whole");
+        assert!(!out.stderr.ends_with(CUT));
     }
 
     /// A program asked to stop is killed at once, not waited for (#1562): a GeoLibre step of a
@@ -512,5 +619,58 @@ mod portable_tests {
         assert!(download_url().ends_with(&format!("/releases/tag/v{RELEASE}")));
         let pinned = parse_version(&format!("geolibre-cli {RELEASE}")).unwrap();
         assert!(pinned >= SUPPORTED_FROM && pinned < SUPPORTED_BEFORE, "the pinned release is supported");
+    }
+
+    /// A runner older than the pinned release is used, but with a note naming both versions and
+    /// how to update (#4076: 1.8.1 kept under a RustGIS pinning 1.8.3, without a word); the
+    /// pinned release, a newer one and an unreadable version get none.
+    #[test]
+    fn a_runner_older_than_the_pinned_release_is_said() {
+        let (major, minor, patch) = parse_version(&format!("geolibre-cli {RELEASE}")).unwrap();
+        let older = "1.8.1";
+        assert!(
+            parse_version(&format!("geolibre-cli {older}")) < Some((major, minor, patch)),
+            "the issue's runner is older than {RELEASE}"
+        );
+        for version in [format!("geolibre-cli {older}"), format!("geolibre-cli v{older}"), format!("geolibre-cli {older}+abc")] {
+            let note = older_than_release(&version).unwrap_or_else(|| panic!("no note for {version}"));
+            assert_eq!(
+                note,
+                format!(
+                    "GeoLibre runner {} is older than {RELEASE}, which this RustGIS was built for; install the GeoLibre tools again (Tools pane, or `gp.installGeolibre`) to update it.",
+                    version.trim_start_matches("geolibre-cli ")
+                )
+            );
+        }
+        let newer = format!("geolibre-cli {major}.{minor}.{}", patch + 1);
+        for version in [format!("geolibre-cli {RELEASE}"), newer, "geolibre-cli 1.8".to_string(), "geolibre-cli".to_string()] {
+            assert_eq!(older_than_release(&version), None, "{version}");
+        }
+    }
+
+    /// The older runner's note comes with the first run of that runner, not the next one, and
+    /// again when another older runner is run; a runner on the pinned release neither brings it
+    /// nor counts as the one last said. The runner [`ENV`] names says so, as installing again
+    /// doesn't replace it on the next start. A slot of the test's own, not [`OLDER_SAID`], which
+    /// a real run elsewhere in the crate may set.
+    #[test]
+    fn the_older_runner_note_is_said_once_per_runner() {
+        let said = Mutex::new(None);
+        let older = "geolibre-cli 1.0.0";
+        let (a, b) = (Path::new("/older-runner-a/geolibre"), Path::new("/older-runner-b/geolibre"));
+        let note = older_than_release(older).unwrap();
+        assert_eq!(older_once_in(&said, a, older, None).as_ref(), Some(&note), "the first run says it");
+        assert_eq!(older_once_in(&said, a, older, None), None, "the next run of the same runner doesn't");
+        assert_eq!(older_once_in(&said, b, older, None).as_ref(), Some(&note), "another older runner's first run says it");
+        assert_eq!(older_once_in(&said, a, &format!("geolibre-cli {RELEASE}"), None), None, "the pinned release has no note");
+        assert_eq!(older_once_in(&said, b, older, None), None, "and isn't taken for the runner last said");
+        let named = older_once_in(&Mutex::new(None), a, older, Some(a)).unwrap();
+        assert_eq!(
+            named,
+            format!(
+                "{note} It is the runner {ENV} names, which comes ahead of the installed one where no runner is remembered (the command line, Python, MCP, or the desktop once the runner it remembers is gone): there, point {ENV} at a newer runner, or unset it."
+            )
+        );
+        assert_eq!(older_once_in(&Mutex::new(None), a, older, Some(b)).as_ref(), Some(&note), "another runner named there");
     }
 }

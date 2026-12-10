@@ -195,8 +195,11 @@ impl<P: Phone> App<P> {
             self.app.session.notify(text, true);
         }
         let notices = std::mem::take(&mut *settings_notices());
-        for text in notices {
-            self.app.session.notify(text, true);
+        for notice in notices {
+            match notice {
+                SettingsNotice::Problem(text) => self.app.session.notify(text, true),
+                SettingsNotice::ReadBudgetPending => self.app.session.notify(rustgis_ui_egui::read_budget_save_pending(), false),
+            }
         }
         let Some(phone) = self.phone.clone() else { return };
         // Positions out of sight follow what the interface asks for (a track being recorded).
@@ -465,8 +468,20 @@ fn read_batch(purpose: &str, mut files: Vec<(String, PathBuf)>, inbox: &Inbox, p
     let max = PICK_MAX_BYTES;
     let mut read = Vec::new();
     let mut too_large = Vec::new();
+    // Only a Shapefile dialog's matched CST is a presence marker. Other picks keep their bytes.
+    let dbf_names: std::collections::HashSet<_> = if mark == rustgis_ui_egui::SHAPEFILE_PICK {
+        files.iter().map(|(name, _)| name.to_ascii_lowercase()).filter(|name| name.ends_with(".dbf")).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     for (name, path) in files {
-        let shortcut = mark == rustgis_ui_egui::SHORTCUT_PICK || (mark.is_empty() && name.to_ascii_lowercase().ends_with(".rgisshortcuts"));
+        let lower = name.to_ascii_lowercase();
+        if lower.strip_suffix(".cst").is_some_and(|stem| dbf_names.contains(&format!("{stem}.dbf"))) {
+            read.push((name, Vec::new()));
+            remove_copy(&path);
+            continue;
+        }
+        let shortcut = mark == rustgis_ui_egui::SHORTCUT_PICK || (mark.is_empty() && lower.ends_with(".rgisshortcuts"));
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if shortcut && size > rustgis_ui_egui::SHORTCUT_FILE_MAX_BYTES as u64 {
             say(Problem::ShortcutTooLarge { name });
@@ -492,6 +507,14 @@ fn read_batch(purpose: &str, mut files: Vec<(String, PathBuf)>, inbox: &Inbox, p
         }
         remove_copy(&path);
     }
+    let read_dbfs: std::collections::HashSet<_> =
+        read.iter().map(|(name, _)| name.to_ascii_lowercase()).filter(|name| name.ends_with(".dbf")).collect();
+    read.retain(|(name, _)| {
+        name.to_ascii_lowercase().strip_suffix(".cst").is_none_or(|stem| {
+            let dbf = format!("{stem}.dbf");
+            !dbf_names.contains(&dbf) || read_dbfs.contains(&dbf)
+        })
+    });
     if !too_large.is_empty() {
         say(Problem::PicturesTooLarge { names: too_large });
     }
@@ -655,8 +678,11 @@ fn use_picker<P: Phone + 'static>(
 impl<P: Phone> eframe::App for App<P> {
     /// When the event loop exits, give the recovery writer a short chance to finish the latest
     /// edit. The next launch offers the last complete copy, if one exists.
+    /// Settings left to save are tried once more, as on the desktop, within a shorter wait: the
+    /// phone may end the app soon after. What still isn't saved is logged with why.
     fn on_exit(&mut self) {
         self.app.finish_recovery_copy();
+        self.app.save_prefs_at_exit(std::time::Duration::from_millis(500));
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -699,7 +725,7 @@ impl<P: Phone> eframe::App for App<P> {
                 phone.takes_back(back);
             }
         }
-        // A settings file that couldn't be read or saved in this frame is said in the next one.
+        // Settings notices queued during this frame are shown in the next one.
         if !settings_notices().is_empty() {
             ctx.request_repaint();
         }
@@ -837,7 +863,7 @@ pub fn pushed(dir: Option<PathBuf>, app: &mut RustGisApp) -> Vec<PathBuf> {
     // One project: each one opened would replace the one before it, and nothing would say so.
     let mut projects = 0usize;
     files.retain(|f| {
-        let project = rustgis_engine::project::open_command(&f.display().to_string()) != "layer.addData";
+        let project = matches!(rustgis_engine::project::open_command(&f.display().to_string()), "project.open" | "project.importGeolibre");
         projects += usize::from(project);
         !project || projects == 1
     });
@@ -853,6 +879,13 @@ pub fn pushed(dir: Option<PathBuf>, app: &mut RustGisApp) -> Vec<PathBuf> {
     files
 }
 
+/// Loads the installed plugins where plugins can be installed (`installs`, from
+/// `rustgis_plugins::INSTALLS`); returns what failed to load. Not where they can't (iOS): no plugin
+/// code runs there.
+fn load_plugins(installs: bool) -> Vec<String> {
+    if installs { rustgis_engine::cmd::plugins::load_installed() } else { Vec::new() }
+}
+
 /// Makes the front end with the sample project and recovery in the phone's private storage.
 pub fn front_end(root: Option<&Path>, secrets: Option<Arc<dyn SecretStore>>) -> RustGisApp {
     // Datum grids: the app's own folder, where downloaded ones are kept (#2032 A4);
@@ -860,7 +893,14 @@ pub fn front_end(root: Option<&Path>, secrets: Option<Arc<dyn SecretStore>>) -> 
     if root.is_some() {
         rustgis_engine::data::raster::crs::use_grid_folders();
     }
+    // Installed plugins, before the first session lists commands and tools, as on the desktop:
+    // without this a plugin installed in the Plugin Manager is gone at the next start (#3576).
+    let plugin_errors = load_plugins(rustgis_engine::plugins::INSTALLS);
     let mut app = RustGisApp::with_sample().with_services(services(root.is_some(), secrets));
+    for e in plugin_errors {
+        log::warn!("{e}");
+        app.session.notify(e, true);
+    }
     if let Some(root) = root {
         match FolderStore::open(&root.join("recovery")) {
             Ok(store) => app = app.with_edit_recovery(Box::new(store)),
@@ -899,13 +939,110 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
         let kept: Arc<Mutex<Option<serde_json::Map<String, serde_json::Value>>>> = Arc::default();
         let read = kept.clone();
         services.load_pref = Some(Box::new(move |key: &str| {
+            // A value left to save is newer than the file's: it is what the setting is.
+            if let Some(value) = rustgis_engine::prefs::pending(key) {
+                return Some(value);
+            }
             let mut kept = read.lock().unwrap_or_else(|e| e.into_inner());
             kept.get_or_insert_with(read_settings).get(key).and_then(serde_json::Value::as_str).map(str::to_string)
         }));
+        let reread = kept.clone();
         services.save_pref = Some(Box::new(move |key: &str, value: &str| {
+            use rustgis_engine::prefs::Updated;
             let result = rustgis_engine::prefs::write(key, value);
             *kept.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            settings_saved(result);
+            match result {
+                Ok(Updated::Saved(set_aside)) => settings_saved(Ok(set_aside)),
+                Ok(Updated::Unchanged) => settings_saved(Ok(None)),
+                // A newer RustGIS's setting is never written over: said once for the key.
+                Ok(Updated::Newer) => {
+                    if let Some(notice) = rustgis_engine::prefs::newer_notice_once(key) {
+                        settings_saved(Err(notice));
+                    }
+                }
+                // Busy: left to save, and retried by `retry_prefs` on a later frame.
+                Ok(Updated::Busy) if key == rustgis_engine::READ_BUDGET_KEY => {
+                    settings_notices().push(SettingsNotice::ReadBudgetPending);
+                }
+                Ok(Updated::Busy) => {}
+                Err(error) => settings_saved(Err(error)),
+            }
+        }));
+        // The data sources (and any setting merged with what is stored) go through `update`, as
+        // on the desktop: laid over what another copy stored, never written whole over it.
+        let updated = reread.clone();
+        services.update_pref = Some(Box::new(move |key: &str, value: &mut dyn FnMut(Option<&str>) -> Option<String>| {
+            use rustgis_engine::prefs::Updated;
+            use rustgis_ui_egui::PrefUpdate;
+            let result = rustgis_engine::prefs::update(key, value);
+            *updated.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            match result {
+                Ok(Updated::Saved(set_aside)) => {
+                    settings_saved(Ok(set_aside));
+                    PrefUpdate::Saved
+                }
+                Ok(Updated::Unchanged) => PrefUpdate::Unchanged,
+                Ok(Updated::Busy) => PrefUpdate::Busy,
+                // Never written over; the window says it (once) and stops trying.
+                Ok(Updated::Newer) => {
+                    log::warn!("{}", rustgis_engine::prefs::newer_notice(key));
+                    PrefUpdate::Refused
+                }
+                Err(error) => {
+                    settings_saved(Err(error));
+                    PrefUpdate::Failed
+                }
+            }
+        }));
+        let ready = Arc::new(Mutex::new(Vec::new()));
+        let reload = ready.clone();
+        services.overtaken_prefs = Some(Box::new(move || std::mem::take(&mut *reload.lock().unwrap_or_else(|e| e.into_inner()))));
+        let pending_reload = Mutex::new(Vec::new());
+        services.retry_prefs = Some(Box::new(move |wait: std::time::Duration| {
+            use rustgis_engine::prefs::Retried;
+            let (results, left) = rustgis_engine::prefs::retry_pending(wait);
+            if !results.is_empty() {
+                *reread.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            let mut overtaken = 0;
+            for result in results {
+                match result {
+                    Retried::Saved(set_aside) => settings_saved(Ok(set_aside)),
+                    Retried::Failed(error) => settings_saved(Err(error)),
+                    // Said once for the pass, with a count (the engine logs each key); the window
+                    // reads them again (`overtaken_prefs`).
+                    Retried::Overtaken(_) => overtaken += 1,
+                }
+            }
+            match overtaken {
+                0 => {}
+                1 => settings_problem(i18n::fmt(
+                    "1 setting changed here wasn't saved: another copy of RustGIS saved it since, so that copy's value is kept.",
+                    &[],
+                )),
+                count => settings_problem(i18n::fmt(
+                    "{count} settings changed here weren't saved: another copy of RustGIS saved them since, so that copy's values are kept.",
+                    &[("count", &count.to_string())],
+                )),
+            }
+            let mut pending = pending_reload.lock().unwrap_or_else(|e| e.into_inner());
+            pending.extend(rustgis_engine::prefs::take_overtaken());
+            if !pending.is_empty() {
+                match rustgis_engine::prefs::read() {
+                    Ok(prefs) => {
+                        *reread.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
+                        ready.lock().unwrap_or_else(|e| e.into_inner()).append(&mut pending);
+                    }
+                    Err(error) => {
+                        settings_saved(Err(error));
+                        return Some(rustgis_ui_egui::PrefsLeft::Failed);
+                    }
+                }
+            }
+            left.map(|why| match why {
+                rustgis_engine::prefs::Left::Busy => rustgis_ui_egui::PrefsLeft::Busy,
+                rustgis_engine::prefs::Left::Failed => rustgis_ui_egui::PrefsLeft::Failed,
+            })
         }));
     }
     services
@@ -913,9 +1050,19 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
 
 /// What reading or saving the settings came to that the window is still to say (it may not be up
 /// yet when they are first read).
-fn settings_notices() -> std::sync::MutexGuard<'static, Vec<String>> {
-    static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[derive(Debug, PartialEq)]
+enum SettingsNotice {
+    Problem(String),
+    ReadBudgetPending,
+}
+
+fn settings_notices() -> std::sync::MutexGuard<'static, Vec<SettingsNotice>> {
+    static NOTICES: Mutex<Vec<SettingsNotice>> = Mutex::new(Vec::new());
     NOTICES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn settings_problem(text: String) {
+    settings_notices().push(SettingsNotice::Problem(text));
 }
 
 /// The saved settings, or none when the file can't be read: said once a run.
@@ -924,23 +1071,35 @@ fn read_settings() -> serde_json::Map<String, serde_json::Value> {
     rustgis_engine::prefs::read().unwrap_or_else(|error| {
         if !SAID.swap(true, Ordering::Relaxed) {
             log::warn!("{error}");
-            settings_notices()
-                .push(i18n::fmt("Your settings couldn't be read ({error}), so RustGIS is using its defaults.", &[("error", &error)]));
+            settings_problem(i18n::fmt(
+                "Your settings couldn't be read ({error}), so RustGIS is using its defaults.",
+                &[("error", &error)],
+            ));
         }
         serde_json::Map::new()
     })
 }
 
 /// Says what a save of the settings came to: an unreadable file set aside, or a failure, said
-/// once until a save works again.
+/// once until a save works again. A save made without the shared lock is said once a session,
+/// whatever the save came to.
 fn settings_saved(result: Result<Option<PathBuf>, String>) {
     static LAST_FAILURE: Mutex<Option<String>> = Mutex::new(None);
     let mut last = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+    // Saved without the lock (said once a session): two copies can then write over each
+    // other's settings, data sources included. Asked whatever the save came to, as a file
+    // replaced without the lock whose sync then failed is an error.
+    if let Some(why) = rustgis_engine::prefs::unlocked_once() {
+        settings_problem(i18n::fmt(
+            "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved settings, data sources included.",
+            &[("why", &why)],
+        ));
+    }
     match result {
         Ok(set_aside) => {
             *last = None;
             if let Some(path) = set_aside {
-                settings_notices().push(i18n::fmt(
+                settings_problem(i18n::fmt(
                     "Your settings couldn't be read, so RustGIS started new ones. The old settings file was kept as {path}.",
                     &[("path", &path.display().to_string())],
                 ));
@@ -949,7 +1108,7 @@ fn settings_saved(result: Result<Option<PathBuf>, String>) {
         Err(error) => {
             log::warn!("{error}");
             if last.as_deref() != Some(error.as_str()) {
-                settings_notices().push(i18n::fmt("Settings could not be saved reliably ({error}).", &[("error", &error)]));
+                settings_problem(i18n::fmt("Settings could not be saved reliably ({error}).", &[("error", &error)]));
                 *last = Some(error);
             }
         }
@@ -1133,6 +1292,54 @@ mod tests {
         assert_eq!(window.poll, Some(5000));
     }
 
+    /// The window around `app`, reading its events from `phone`.
+    fn window_on(app: RustGisApp, phone: Rc<FakePhone>) -> App<FakePhone> {
+        App {
+            app,
+            pushed: Vec::new(),
+            poll: None,
+            locating: false,
+            keeping: false,
+            keyboard: None,
+            typing: None,
+            back: false,
+            bars_light: None,
+            phone: Some(phone),
+            inbox: Inbox::default(),
+            refusals: Refusals::default(),
+            asked: Asked::default(),
+            kept: Rc::default(),
+            refused_picker: Rc::default(),
+            waiting: Vec::new(),
+            problems: Problems::default(),
+            reading: Arc::default(),
+        }
+    }
+
+    /// A text box the system couldn't open is said once, with its reason; one that closed after
+    /// opening says nothing.
+    #[test]
+    fn a_text_box_that_could_not_open_is_said() {
+        use rustgis_engine::platform::Typed;
+        let _held = settings_notices_held();
+        let typed = |failed: Option<&str>| Event::Typed(Typed::Closed { id: "note".into(), failed: failed.map(str::to_string) });
+        for (failed, expected) in [(Some("no keyboard service"), 1), (None, 0)] {
+            let app = RustGisApp::with_sample();
+            let mark = app.session.notice_mark();
+            let phone = Rc::new(FakePhone::default());
+            phone.1.borrow_mut().push(typed(failed));
+            let mut window = window_on(app, phone);
+            window.take_phone_events(&egui::Context::default(), &mut egui::RawInput::default());
+            let said: Vec<_> =
+                window.app.session.notices_since(mark).iter().filter(|n| n.text.contains("text box")).map(|n| n.text.clone()).collect();
+            assert_eq!(said.len(), expected, "{failed:?}: {said:?}");
+            if let Some(why) = failed {
+                assert!(said[0].contains(why), "{said:?}");
+            }
+            assert_eq!(window.app.typed.len(), 1, "the form still gets the close");
+        }
+    }
+
     /// A copy the phone couldn't be asked to take is said once; one it took says nothing.
     #[test]
     fn a_copy_that_cannot_reach_the_clipboard_is_said() {
@@ -1146,6 +1353,58 @@ mod tests {
         assert!(said[0].text.contains("system's clipboard") && said[0].text.contains("no clipboard"));
     }
 
+    /// With a settings folder, the data sources are saved through `update_pref`, laid over what
+    /// another copy stored, as on the desktop; a dropped change is read again (`overtaken_prefs`).
+    #[test]
+    fn the_phone_lays_its_data_sources_over_what_is_stored() {
+        let with = services(true, None);
+        assert!(with.update_pref.is_some() && with.overtaken_prefs.is_some());
+        let without = services(false, None);
+        assert!(without.update_pref.is_none() && without.overtaken_prefs.is_none());
+    }
+
+    #[test]
+    fn a_busy_read_budget_save_is_shown_on_the_phone() {
+        // A child owns the settings directory and the process-wide settings notices.
+        const CHILD: &str = "RUSTGIS_TEST_PHONE_BUSY_READ_BUDGET_SAVE";
+        if std::env::var_os(CHILD).is_some() {
+            use rustgis_engine::{READ_BUDGET_KEY, data::dirs, prefs};
+            let path = dirs::config_dir().unwrap().join(prefs::FILE);
+            let original = r#"{"whole_read_budget":"v1:256"}"#;
+            std::fs::write(&path, original).unwrap();
+            let lock = std::fs::File::create(path.with_extension("json.lock")).unwrap();
+            lock.try_lock().unwrap();
+            let app = RustGisApp::with_sample().with_services(services(true, None));
+            let mut window = window_on(app, Rc::new(FakePhone::default()));
+            let mark = window.app.session.notice_mark();
+            let result = window.app.run("ui.readBudget", json!({"mib": 512})).unwrap();
+            assert_eq!(result["mib"], 512);
+            window.take_phone_events(&egui::Context::default(), &mut egui::RawInput::default());
+            let said = window.app.session.notices_since(mark);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert_eq!(said[0].text, rustgis_ui_egui::read_budget_save_pending());
+            assert!(!said[0].error);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            drop(lock);
+
+            let hooks = services(true, None);
+            assert!(hooks.retry_prefs.unwrap()(std::time::Duration::ZERO).is_none());
+            assert_eq!(prefs::read().unwrap()[READ_BUDGET_KEY], "v1:512");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustgis-phone-busy-budget-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shell::tests::a_busy_read_budget_save_is_shown_on_the_phone"])
+            .env("RUSTGIS_CONFIG_DIR", &dir)
+            .env(CHILD, "1")
+            .output();
+        std::fs::remove_dir_all(dir).unwrap();
+        let result = result.unwrap();
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains("1 passed"), "{out}");
+    }
+
     /// A settings save that fails is said once, not on every later save that fails the same way,
     /// and again after one works; a file set aside is said where it went.
     #[test]
@@ -1154,14 +1413,60 @@ mod tests {
         settings_notices().clear();
         settings_saved(Err("no room".into()));
         settings_saved(Err("no room".into()));
-        assert_eq!(std::mem::take(&mut *settings_notices()), vec!["Settings could not be saved reliably (no room).".to_string()]);
+        assert_eq!(
+            std::mem::take(&mut *settings_notices()),
+            [SettingsNotice::Problem("Settings could not be saved reliably (no room).".into())]
+        );
         settings_saved(Ok(None));
         assert!(settings_notices().is_empty());
         settings_saved(Err("no room".into()));
         settings_saved(Ok(Some(PathBuf::from("/data/settings/prefs.json.bad"))));
         let said = std::mem::take(&mut *settings_notices());
         assert_eq!(said.len(), 2, "{said:?}");
-        assert!(said[1].ends_with("kept as /data/settings/prefs.json.bad."), "{said:?}");
+        assert!(matches!(&said[1], SettingsNotice::Problem(text) if text.ends_with("kept as /data/settings/prefs.json.bad.")), "{said:?}");
+    }
+
+    /// A plugin installed in an earlier run is loaded when the app starts again, and one that
+    /// can't be loaded is said (#3576).
+    #[test]
+    fn installed_plugins_load_at_start() {
+        let dir = std::env::temp_dir().join(format!("rustgis-mobile-test-plugins-{}", std::process::id()));
+        /// Puts the plugins folder and the loaded plugin back, also when a write or an assert fails.
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                rustgis_plugins::unload("mob-restart");
+                rustgis_plugins::store::set_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _restore = Restore(dir.clone());
+        // Emptied first: a run cut short may have left this process id's folder with packages in it.
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{}: {e}", dir.display()),
+            _ => {}
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mob-restart.rgplugin"), rustgis_plugins::testing::package("mob-restart", &[])).unwrap();
+        std::fs::write(dir.join("mob-broken.rgplugin"), b"not a package").unwrap();
+        rustgis_plugins::store::set_dir(Some(dir.clone()));
+        rustgis_plugins::unload("mob-restart");
+        // Where none can be installed (iOS), none is loaded and nothing is said.
+        assert!(load_plugins(false).is_empty());
+        assert!(rustgis_plugins::get("mob-restart").is_none(), "loaded where plugins can't be installed");
+        let app = front_end(None, None);
+        // A load error names its package's path: the broken package is the only one said.
+        let folder = dir.display().to_string();
+        let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).filter(|t| t.contains(&folder)).collect();
+        if rustgis_engine::plugins::INSTALLS {
+            assert!(rustgis_plugins::get("mob-restart").is_some_and(|p| p.enabled), "the installed plugin is loaded");
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].contains("mob-broken"), "{said:?}");
+        } else {
+            // Where none can be installed (iOS), none is loaded, and nothing is said about the folder.
+            assert!(rustgis_plugins::get("mob-restart").is_none());
+            assert!(said.is_empty(), "{said:?}");
+        }
     }
 
     #[test]
@@ -1227,6 +1532,52 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(reading.load(Ordering::Relaxed), 0);
         assert_eq!(*inbox.lock().unwrap(), vec![(crate::mark("dxf:7"), Vec::<u8>::new())]);
+    }
+
+    /// The dialog needs only a matched CST's name; unrelated payloads still count and arrive whole.
+    #[test]
+    fn a_shapefile_pick_keeps_cst_presence_without_reading_its_body() {
+        let dir = std::env::temp_dir().join(format!("rustgis-mobile-cst-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The picker packages these bytes; the dialog reads the DBF from that package later.
+        let table = b"DBF payload";
+        let unrelated = b"keep me";
+        let files = [("table.DBF", &table[..]), ("TABLE.CsT", &b"label"[..]), ("notes.cst", &unrelated[..])]
+            .into_iter()
+            .map(|(name, bytes)| {
+                let path = dir.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                (name.to_string(), path)
+            })
+            .collect();
+        let (inbox, problems) = (Inbox::default(), Problems::default());
+        let mut held = 0;
+        read_batch("shapefile", files, &inbox, &problems, &mut held);
+        assert!(problems.lock().unwrap().is_empty());
+        assert_eq!(held, (table.len() + unrelated.len()) as u64);
+        let read = inbox.lock().unwrap();
+        assert_eq!(read.len(), 2);
+        assert!(
+            read.iter()
+                .any(|(name, bytes)| name == &format!("{}notes.cst", rustgis_ui_egui::SHAPEFILE_PICK) && bytes.as_slice() == unrelated)
+        );
+        assert!(read.iter().any(|(name, bytes)| name == &format!("{}table.zip", rustgis_ui_egui::SHAPEFILE_PICK) && !bytes.is_empty()));
+        assert!(!dir.exists());
+    }
+
+    /// The failed DBF's own error is enough: its CST marker is never delivered as another file.
+    #[test]
+    fn a_failed_dbf_read_retires_its_phone_cst_marker() {
+        let dir = std::env::temp_dir().join(format!("rustgis-mobile-cst-failed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cst = dir.join("roads.cst");
+        std::fs::write(&cst, b"label").unwrap();
+        let (inbox, problems) = (Inbox::default(), Problems::default());
+        let files = vec![("roads.dbf".into(), dir.join("roads.dbf")), ("roads.cst".into(), cst)];
+        read_batch("shapefile", files, &inbox, &problems, &mut 0);
+        assert!(inbox.lock().unwrap().is_empty());
+        assert!(matches!(problems.lock().unwrap().as_slice(), [Problem::Unread { name, .. }] if name == "roads.dbf"));
+        assert!(!dir.exists());
     }
 
     /// A script picked for Load… over the pane's limit is refused before it is read, naming it; one

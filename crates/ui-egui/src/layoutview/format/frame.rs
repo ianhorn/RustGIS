@@ -5,10 +5,40 @@ use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::{Ui, vec2};
 use rustgis_engine::map::layout::{
-    CoordFormat, Element, ElementKind, Grid, GridKind, GridStyle, Layout, MAX_FRAME_SCALE, MAX_GRID_WIDTH, MAX_SECTIONS, MAX_TICK_MM,
-    MIN_FRAME_SCALE, Orientation, Section, SectionLine,
+    CoordFormat, Element, ElementKind, GRID_LABEL_INK, Grid, GridKind, GridStyle, LabelPosition, Layout, MAX_FRAME_SCALE, MAX_GRID_WIDTH,
+    MAX_SECTIONS, MAX_TICK_MM, MIN_FRAME_SCALE, Orientation, Section, SectionLine,
 };
 use serde_json::{Value, json};
+
+/// Each section line's name box in [`LayoutView`]'s typing, by its place among the frame's.
+pub(super) const SECTION_NAMES: [&str; MAX_SECTIONS] = [
+    "section A",
+    "section B",
+    "section C",
+    "section D",
+    "section E",
+    "section F",
+    "section G",
+    "section H",
+    "section I",
+    "section J",
+    "section K",
+    "section L",
+    "section M",
+    "section N",
+    "section O",
+    "section P",
+    "section Q",
+    "section R",
+    "section S",
+    "section T",
+    "section U",
+    "section V",
+    "section W",
+    "section X",
+    "section Y",
+    "section Z",
+];
 
 /// A map frame's section lines (#2863), each with its name, direction, place and look, why it isn't
 /// drawn when it isn't, and Remove; below them, the buttons that add one, whose direction is given
@@ -17,6 +47,7 @@ fn section_rows(
     app: &mut RustGisApp,
     ui: &mut Ui,
     layout: &Layout,
+    li: usize,
     id: u32,
     sections: &[Section],
     update: &dyn Fn(&mut RustGisApp, Value),
@@ -30,17 +61,16 @@ fn section_rows(
         ui.push_id(("section", id, i), |ui| {
             egui::Grid::new("section_place").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                 let label = ui.label(tl!("Name"));
-                // Typing is kept with the view until the field is left.
-                let key = egui::Id::unique(("section_name", id, i));
-                let mut name = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| s.name.clone());
+                // Sections are capped at MAX_SECTIONS on load and on add: the clamp only guards the index.
+                let key = (li, id, Field::Own(SECTION_NAMES[i.min(MAX_SECTIONS - 1)]));
+                let mut name = draft(app, &key, &s.name);
                 let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(60.0)).labelled_by(label.id);
-                if r.has_focus() {
-                    ui.data_mut(|d| d.insert_temp(key, name));
-                } else {
-                    ui.data_mut(|d| d.remove::<String>(key));
-                    if r.lost_focus() && name.trim() != s.name {
+                if r.lost_focus() {
+                    if let Some(name) = send(app, &key, &s.name, name) {
                         set(app, json!({"section": {"newName": name}}));
                     }
+                } else if r.has_focus() {
+                    app.layout.typing.insert(key, name);
                 }
                 ui.end_row();
                 let label = ui.label(tl!("Direction"));
@@ -108,7 +138,7 @@ fn section_rows(
 }
 
 /// A map frame's grid options; `set` sends the changed ones (`false` removes the grid).
-fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, id: u32, set: &dyn Fn(&mut RustGisApp, Value)) {
+fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, li: usize, id: u32, set: &dyn Fn(&mut RustGisApp, Value)) {
     let mut on = grid.is_some();
     if ui.checkbox(&mut on, tl!("Show grid")).changed() {
         set(app, json!(on));
@@ -133,40 +163,48 @@ fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, id: u
             .labelled_by(input_label.id);
         ui.end_row();
         if measured {
-            crs_row(app, ui, g, id, set);
+            crs_row(app, ui, g, li, id, set);
         }
-        let input_label = ui.label(tl!("Interval"));
-        let mut step = g.step;
-        let drag = Dragged::lend(ui, key("step"), &mut step);
+        // The step between the lines up (longitudes, eastings), then the one across, which an MGRS
+        // grid hasn't: 0 there takes the first's.
         let (most, speed) = if measured {
             (rustgis_engine::map::layout::MAX_MEASURED_STEP, 10.0)
         } else {
             (rustgis_engine::map::layout::MAX_GRATICULE_STEP, 0.05)
         };
-        let r = ui
-            .add(
-                egui::DragValue::new(&mut step)
-                    .update_while_editing(false)
-                    .range(0.0..=most)
-                    .speed(speed)
-                    .max_decimals(4)
-                    .custom_formatter(|v, _| {
-                        if v <= 0.0 {
-                            tl!("Auto").to_string()
-                        } else if measured {
-                            // (The system's units: metres for UTM.)
-                            format!("{v}")
-                        } else {
-                            format!("{v}°")
-                        }
-                    }),
-            )
-            .on_hover_text(if measured { tl!("In the coordinate system's units: metres for UTM.") } else { tl!("In degrees.") })
-            .labelled_by(input_label.id);
-        if drag.settled(ui, &r, &mut step) && (step - g.step).abs() > 1e-9 {
-            set(app, json!({"step": step}));
+        for (name, param, current) in [(tl!("Interval"), "step", g.step), (tl!("Interval across"), "stepY", g.step_y.unwrap_or(0.0))] {
+            if param == "stepY" && g.mgrs {
+                continue;
+            }
+            let input_label = ui.label(name);
+            let mut step = current;
+            let drag = Dragged::lend(ui, key(param), &mut step);
+            let none = if param == "stepY" { tl!("Same") } else { tl!("Auto") };
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut step)
+                        .update_while_editing(false)
+                        .range(0.0..=most)
+                        .speed(speed)
+                        .max_decimals(4)
+                        .custom_formatter(|v, _| {
+                            if v <= 0.0 {
+                                none.to_string()
+                            } else if measured {
+                                // (The system's units: metres for UTM.)
+                                format!("{v}")
+                            } else {
+                                format!("{v}°")
+                            }
+                        }),
+                )
+                .on_hover_text(if measured { tl!("In the coordinate system's units: metres for UTM.") } else { tl!("In degrees.") })
+                .labelled_by(input_label.id);
+            if drag.settled(ui, &r, &mut step) && (step - current).abs() > 1e-9 {
+                set(app, json!({ param: step }));
+            }
+            ui.end_row();
         }
-        ui.end_row();
         let input_label = ui.label(tl!("Style"));
         egui::ComboBox::from_id_salt(("grid_style", id))
             .selected_text(tl!(g.style.label()))
@@ -237,6 +275,8 @@ fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, id: u
         if let Some(pt) = text_size_row(ui, tl!("Label size"), key("labelSize"), g.label_size) {
             set(app, json!({"labelSize": pt}));
         }
+        // On unless turned off: left as it is, the labels' usual white border.
+        crate::textform::halo_rows(app, ui, key("halo"), &g.halo, GRID_LABEL_INK, &|app, options| set(app, options));
         if measured {
             let input_label = ui.label(tl!("MGRS labels"));
             let mut mgrs = g.mgrs;
@@ -308,6 +348,17 @@ fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, id: u
             });
             ui.end_row();
         }
+        let at_label = ui.label(tl!("Labels at"));
+        let choices = ui.horizontal(|ui| {
+            let outside = g.label_position == LabelPosition::Outside;
+            for (label, v) in [(tl!("Inside"), false), (tl!("Outside"), true)] {
+                if ui.selectable_label(outside == v, label).clicked() && outside != v {
+                    set(app, json!({"labelPosition": if v { "outside" } else { "inside" }}));
+                }
+            }
+        });
+        choices.response.labelled_by(at_label.id);
+        ui.end_row();
         ui.label(tl!("Side labels"));
         ui.horizontal(|ui| {
             let vertical = g.label_orientation == Orientation::Vertical;
@@ -323,11 +374,11 @@ fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, id: u
 
 /// A measured grid's coordinate system, typed (EPSG:25832, WKT or a PROJ string) and set when the
 /// field is left; empty is the map's when projected, else the UTM zone at the frame's centre.
-fn crs_row(app: &mut RustGisApp, ui: &mut Ui, g: &Grid, id: u32, set: &dyn Fn(&mut RustGisApp, Value)) {
+fn crs_row(app: &mut RustGisApp, ui: &mut Ui, g: &Grid, li: usize, id: u32, set: &dyn Fn(&mut RustGisApp, Value)) {
     let input_label = ui.label(tl!("Coordinate system"));
-    let key = egui::Id::unique(("grid_crs", id));
+    let key = (li, id, Field::Own("crs"));
     let current = g.crs.clone().unwrap_or_default();
-    let mut buf = ui.data(|d| d.get_temp::<String>(key)).unwrap_or_else(|| current.clone());
+    let mut buf = draft(app, &key, &current);
     let (hint, help) = if g.mgrs {
         (
             tl!("The map's UTM zone, else the frame's"),
@@ -343,13 +394,12 @@ fn crs_row(app: &mut RustGisApp, ui: &mut Ui, g: &Grid, id: u32, set: &dyn Fn(&m
     };
     let r =
         ui.add(egui::TextEdit::singleline(&mut buf).hint_text(hint).desired_width(150.0)).labelled_by(input_label.id).on_hover_text(help);
-    if r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(key, buf));
-    } else {
-        ui.data_mut(|d| d.remove::<String>(key));
-        if r.lost_focus() && buf.trim() != current {
-            set(app, json!({"crs": buf.trim()}));
+    if r.lost_focus() {
+        if let Some(crs) = send(app, &key, &current, buf.trim().to_string()) {
+            set(app, json!({"crs": crs}));
         }
+    } else if r.has_focus() {
+        app.layout.typing.insert(key, buf);
     }
     ui.end_row();
 }
@@ -421,7 +471,7 @@ pub(super) fn frame_sections(
     if let ElementKind::MapFrame { grid, .. } = &e.kind {
         ui.add_space(4.0);
         egui::CollapsingHeader::new(tl!("Grid")).id_salt(("frame_grid", id)).default_open(grid.is_some()).show(ui, |ui| {
-            grid_properties(app, ui, grid.as_ref(), id, &|app, g| update(app, json!({"grid": g})));
+            grid_properties(app, ui, grid.as_ref(), li, id, &|app, g| update(app, json!({"grid": g})));
         });
     }
     if let ElementKind::MapFrame { sections, .. } = &e.kind {
@@ -429,23 +479,48 @@ pub(super) fn frame_sections(
         egui::CollapsingHeader::new(tl!("Section Lines")).id_salt(("frame_sections", id)).default_open(!sections.is_empty()).show(
             ui,
             |ui| {
-                if let Some(direction) = section_rows(app, ui, layout, id, sections, &update) {
+                if let Some(direction) = section_rows(app, ui, layout, li, id, sections, &update) {
                     let _ = app.run("layout.addElement", json!({"layout": li, "kind": "section", "frame": id, "direction": direction}));
                 }
             },
         );
     }
-    // The extent indicator this frame draws (another frame's extent): its colour and width.
-    if let ElementKind::MapFrame { extent_of: Some(of), extent_color, extent_width, .. } = &e.kind {
-        let other = layout.element(*of).map_or_else(|| of.to_string(), |o| o.name.clone());
+    // The extent indicators this frame draws (other frames' extents): each one's colour and
+    // width. Several are told apart by `of`; a frame's only one is changed without it.
+    let indicators = e.kind.extent_indicators();
+    if !indicators.is_empty() {
+        let several = indicators.len() > 1;
+        let title = if several { tl!("Extent Indicators") } else { tl!("Extent Indicator") };
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(tl!("Extent Indicator")).id_salt(("frame_indicator", id)).default_open(true).show(ui, |ui| {
-            ui.label(egui::RichText::new(crate::i18n::fmt("Outlines {frame}", &[("frame", &other)])).size(11.5));
-            let range = rustgis_engine::map::layout::MIN_INDICATOR_WIDTH..=rustgis_engine::map::layout::MAX_INDICATOR_WIDTH;
-            let line = Outline { key: "extentIndicator", drag: drag_key("extentWidth"), color: *extent_color, width: *extent_width, range };
-            outline_rows(app, ui, ("indicator_props", id), line, None, &update);
-            if ui.button(tl!("Remove Extent Indicator")).clicked() {
-                update(app, json!({"extentIndicator": false}));
+        egui::CollapsingHeader::new(title).id_salt(("frame_indicator", id)).default_open(true).show(ui, |ui| {
+            for i in &indicators {
+                let mut other = layout.element(i.of).map_or_else(|| i.of.to_string(), |o| o.name.clone());
+                if several {
+                    // Frames often share a name: the id tells the rows apart, as in the menu.
+                    other = format!("{other} ({})", i.of);
+                }
+                ui.label(egui::RichText::new(crate::i18n::fmt("Outlines {frame}", &[("frame", &other)])).size(11.5));
+                let of = i.of;
+                let one = |app: &mut RustGisApp, mut change: Value| {
+                    if several {
+                        change["extentIndicator"]["of"] = json!(of);
+                    }
+                    update(app, change);
+                };
+                let range = rustgis_engine::map::layout::MIN_INDICATOR_WIDTH..=rustgis_engine::map::layout::MAX_INDICATOR_WIDTH;
+                let drag = drag_key(&format!("extentWidth{of}"));
+                let line = Outline { key: "extentIndicator", drag, color: i.color, width: i.width, range };
+                outline_rows(app, ui, ("indicator_props", id, of), line, None, &one);
+                ui.push_id(of, |ui| {
+                    if ui.button(tl!("Remove Extent Indicator")).clicked() {
+                        let remove = if several { json!({"of": of, "remove": true}) } else { json!(false) };
+                        update(app, json!({"extentIndicator": remove}));
+                    }
+                });
+            }
+            let mut numbered = e.kind.numbers_extents();
+            if ui.checkbox(&mut numbered, tl!("Number them")).changed() {
+                update(app, json!({"extentNumbers": numbered}));
             }
         });
     }

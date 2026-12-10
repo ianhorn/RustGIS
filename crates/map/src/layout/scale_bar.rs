@@ -101,6 +101,12 @@ impl ScaleBarStyle {
 
 /// The most divisions a scale bar has.
 pub const MAX_SCALE_DIVISIONS: usize = 10;
+/// The longest division a scale bar is asked for, in its units (#3741): past any bar a page draws
+/// (a million kilometres in metres).
+pub const MAX_SCALE_DIVISION_VALUE: f64 = 1e9;
+/// The shortest division a scale bar is asked for, in its units: far below it every label would
+/// read 0, and the bar is under a pixel anyway.
+pub const MIN_SCALE_DIVISION_VALUE: f64 = 1e-3;
 
 pub(super) fn divisions() -> usize {
     4
@@ -230,15 +236,15 @@ impl ScaleBarFit {
     }
 }
 
-/// What a file's scale bar decimals that are no count at all (negative, fractional, not a number)
-/// read as: read from a file only, never kept. `Layout::clamp` sends it back to automatic and
-/// counts it.
+/// What a file's scale bar or colorbar decimals that are no count at all (negative, fractional,
+/// not a number) read as: read from a file only, never kept. `Layout::clamp` sends it back to
+/// automatic and counts it.
 pub(super) const SCALE_DECIMALS_INVALID: u8 = u8::MAX;
 
-/// A scale bar's decimals as a file holds them, of whatever JSON kind: null or the word "auto"
-/// (any case, trimmed) as automatic, a whole number from 0 to 253 as it is, a whole number past
-/// that as 254 (more than any count, so `Layout::clamp` cuts it to the most), and anything else
-/// (negative, fractional, another word, a flag, a list, an object) as
+/// A scale bar's or colorbar's decimals as a file holds them, of whatever JSON kind: null or the
+/// word "auto" (any case, trimmed) as automatic, a whole number from 0 to 253 as it is, a whole
+/// number past that as 254 (more than any count, so `Layout::clamp` cuts it to the most), and
+/// anything else (negative, fractional, another word, a flag, a list, an object) as
 /// [`SCALE_DECIMALS_INVALID`]. So `Layout::clamp` brings every invalid value into range and says
 /// so, rather than the whole layout failing to load or a bad value passing as a good one.
 pub(super) fn de_scale_decimals<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {

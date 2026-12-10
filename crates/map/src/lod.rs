@@ -26,8 +26,13 @@ pub const THIN_ABOVE: usize = 200_000;
 /// it draws from the full geometry (zoomed in past the vertex spacing, or many tiny features).
 pub const MIN_SAVING: f64 = 0.25;
 
-/// How many levels a layer keeps.
-pub const LEVELS_KEPT: usize = 3;
+/// How many levels a layer keeps: as many as a tilted view has bands
+/// ([`crate::camera::MAX_TILT_BANDS`]), each drawn at the level of its own scale, so the bands of
+/// one view don't push each other's copies out and thin the layer again every frame. The copies
+/// stay within [`CACHE_BYTES`], and a far band's are small. It also bounds, for every layer, a
+/// streamed source's thinning decisions and the levels found not worth a copy: each as small as
+/// a level's key.
+pub const LEVELS_KEPT: usize = crate::camera::MAX_TILT_BANDS;
 
 /// Additional geometry retained for display levels per layer, excluding original/projected data.
 pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -36,8 +41,9 @@ pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// each thread takes several turns, in a layer of few rows.
 const CHUNK_ROWS: usize = 256;
 
-/// A level of fewer vertices than this is built on the calling thread alone.
-const THREADS_FROM_VERTICES: usize = 50_000;
+/// Work of fewer vertices than this is done on the calling thread alone: starting threads would
+/// cost more than they save ([`threads_for`]; the map view's meshes follow it too).
+pub const THREADS_FROM_VERTICES: usize = 50_000;
 
 /// What building a row takes beside its result, per vertex: each run projected (16 bytes a vertex),
 /// which vertices to keep, and the kept ones, before the row is counted in the budget.
@@ -118,7 +124,7 @@ pub(crate) enum Rows {
 /// ([`Rows`]). Original extents are transformed separately so thinning cannot change culling or
 /// splats. Both the geometry and its extent table fit in the optional display-cache budget.
 pub(crate) fn display(
-    features: &[rustgis_data::Feature],
+    features: &rustgis_data::Features,
     rows: Rows,
     revision: u64,
     level: i32,
@@ -127,14 +133,14 @@ pub(crate) fn display(
 ) -> Result<Display, Refused> {
     #[cfg(test)]
     DISPLAY_BUILDS.set(DISPLAY_BUILDS.get() + 1);
-    let eligible: usize = features.iter().filter_map(|f| f.geometry.as_ref()).map(thinnable).sum();
+    let eligible: usize = features.rows().filter_map(|f| f.geometry()).map(thinnable).sum();
     if !whole_layer_eligible && eligible <= THIN_ABOVE {
         return Err(Refused::Unfit);
     }
     let extent_bytes = features.len().checked_mul(std::mem::size_of::<rustgis_geom::Extent>()).ok_or(Refused::Unfit)?;
     let budget = budget.checked_sub(extent_bytes).ok_or(Refused::Unfit)?;
     let geometries = project_budgeted(features, rows, level, budget).ok_or(Refused::Unfit)?;
-    let all: usize = features.iter().filter_map(|f| f.geometry.as_ref()).map(vertices).sum();
+    let all: usize = features.rows().filter_map(|f| f.geometry()).map(vertices).sum();
     let kept: usize = geometries.iter().flatten().map(vertices).sum();
     if !whole_layer_eligible && kept as f64 > all as f64 * (1.0 - MIN_SAVING) {
         return Err(Refused::SavesTooLittle(rows));
@@ -142,9 +148,9 @@ pub(crate) fn display(
     // Mercator is monotone in both axes; two opposite corners bound every source vertex. Rows in
     // map coordinates already have their extents there.
     let extents = features
-        .iter()
+        .rows()
         .map(|f| {
-            let e = f.geometry.as_ref().map_or(rustgis_geom::Extent::EMPTY, Geometry::extent);
+            let e = f.geometry().map_or(rustgis_geom::Extent::EMPTY, Geometry::extent);
             if e.is_empty() || rows == Rows::MapUnits {
                 e
             } else {
@@ -163,14 +169,14 @@ pub(crate) fn display(
 /// rows simplified as they are when they are in the map's coordinates ([`Rows`]). Callers apply
 /// their own eligibility and saving rules; exact consumers already have extents and need no second
 /// extent table.
-pub(crate) fn project_budgeted(features: &[rustgis_data::Feature], rows: Rows, level: i32, budget: usize) -> Option<Vec<Option<Geometry>>> {
+pub(crate) fn project_budgeted(features: &rustgis_data::Features, rows: Rows, level: i32, budget: usize) -> Option<Vec<Option<Geometry>>> {
     #[cfg(test)]
     LEVEL_BUILDS.set(LEVEL_BUILDS.get() + 1);
     let tol = tolerance(level);
-    map_budgeted(
-        features,
+    map_budgeted_at(
+        features.len(),
         budget,
-        |f| f.geometry.as_ref(),
+        |row| features.geometry(row),
         |g| match rows {
             Rows::LonLat => project_thinned(g, &crate::projection::Flat::Mercator, tol),
             Rows::MapUnits => simplify(g, tol),
@@ -226,10 +232,11 @@ fn map_budgeted_at<'g>(
     map_budgeted_rows(len, budget, threads, |row| geometry(row).map(&build))
 }
 
-/// The threads to build a level of `total` vertices on, the biggest row taking `biggest` bytes to
-/// build ([`row_scratch`]): at most `most`, one below [`THREADS_FROM_VERTICES`], and as many as
-/// `scratch` bytes hold beyond one thread's, each building a row as big as the biggest.
-fn threads_for(total: usize, biggest: usize, most: usize, scratch: usize) -> usize {
+/// The threads to do work of `total` vertices on (a level, or the map view's meshes), the biggest
+/// item taking `biggest` bytes to do (a level's [`row_scratch`]): at most `most`, one below
+/// [`THREADS_FROM_VERTICES`], and as many as `scratch` bytes hold beyond one thread's, each doing
+/// an item as big as the biggest.
+pub fn threads_for(total: usize, biggest: usize, most: usize, scratch: usize) -> usize {
     if total < THREADS_FROM_VERTICES {
         return 1;
     }

@@ -66,6 +66,7 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     crate::project::check_format(text, "layer file")?;
     let mut file = read(text)?;
     let label_notices = crate::project::label_losses::group_file_notices(text, &file.layers, outermost(&file), true);
+    let effect_notices = crate::project::label_losses::effect_notices(file.layers.iter());
     let picture_notices = crate::project::picture_notices(&file.layers, []);
     // A binding in a file is no authority to use a login here.
     for l in &mut file.layers {
@@ -80,6 +81,9 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     for notice in label_notices {
         s.notify(notice, false);
     }
+    for (code, text) in effect_notices {
+        s.notify_loss(code, text);
+    }
     for notice in picture_notices {
         s.notify_text(notice, false);
     }
@@ -91,7 +95,7 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     }
     s.notify(format!("Added {}", pasted_what(placed.layers.len(), placed.groups.len())), false);
     placed.say(s, "Add Layer File");
-    super::layer::settle_added(s, &placed.layers);
+    super::layer::settle_added(s, &placed.layers)?;
     Ok(json!({"layers": placed.layers, "groups": placed.groups, "unmasked": placed.unmasked}))
 }
 
@@ -148,7 +152,8 @@ pub(crate) fn output_within(s: &mut Session, p: &Value, out: Output<'_>) -> Resu
     let mut budget = super::items::MAX_EMBED;
     let layers: Vec<Layer> = layers.into_iter().map(|l| super::items::embed_layer(l, &mut budget)).collect();
     let linked: Vec<&str> = layers.iter().filter(|l| l.linked_file().is_some()).map(|l| l.name.as_str()).collect();
-    let linked = super::items::linked_said("Save Layer File", "the layer file", &linked);
+    let edited: Vec<&str> = layers.iter().filter(|l| l.edits_saved_outside()).map(|l| l.name.as_str()).collect();
+    let linked = super::items::linked_said("Save Layer File", "the layer file", &linked, &edited);
     let name = groups.first().map(|g| g.name.clone()).unwrap_or_default();
     let bytes = super::items::durable_bytes_with(s, layers, |layers| crate::project::group_file_within(&groups, layers, out))?;
     Ok((name, bytes, linked))
@@ -159,6 +164,11 @@ fn read(text: &str) -> Result<GroupFile, String> {
     let file: GroupFile = serde_json::from_str(text).map_err(|e| format!("not a RustGIS layer file: {e}"))?;
     check(&file).map_err(|e| format!("the layer file is damaged: {e}"))?;
     Ok(file)
+}
+
+/// The layers of the group file in `text`, with nothing said of what reading them changed.
+pub(crate) fn layers_in(text: &str) -> Result<Vec<Layer>, String> {
+    read(text).map(|file| file.layers)
 }
 
 /// The name of the file's first outermost group, which notices name it by.
@@ -279,6 +289,27 @@ mod tests {
         assert_eq!(s.active_layer, Some(cities.id));
         s.run("edit.undo", &Value::Null).unwrap();
         assert_eq!((names(&s), s.map().groups.len()), (before, 2));
+    }
+
+    /// A file need not keep a group's layers together (a hand-edited one): its layers are added in
+    /// the file's order and each group's gathered (by Add Layer File's repair of the map, as when a
+    /// project opens), so the group's layers end up together (#3353).
+    #[test]
+    fn a_group_file_with_a_group_split_by_another_layer_adds_it_together() {
+        let mut s = sample();
+        let mut file = group_file(&s);
+        let rivers = serde_json::to_value(s.map().layer_by_name("Rivers").unwrap()).unwrap();
+        let layers = file["layers"].as_array().cloned().unwrap();
+        assert_eq!(layers.len(), 2);
+        file["layers"] = json!([layers[0].clone(), rivers, layers[1].clone()]);
+        s.run("map.new", &json!({"name": "Second"})).unwrap();
+        s.run("layer.addLayerFile", &json!({"text": file.to_string()})).unwrap();
+        let m = s.map();
+        let places = m.groups.iter().find(|g| g.name == "Places").map(|g| g.id).unwrap();
+        let inside: Vec<usize> =
+            m.layers.iter().enumerate().filter(|(_, l)| m.group_layers(places).contains(&l.id)).map(|(i, _)| i).collect();
+        assert_eq!(inside.len(), 2, "{:?}", names(&s));
+        assert_eq!(inside.last().copied(), inside.first().map(|i| i + 1), "the group's layers stay together: {:?}", names(&s));
     }
 
     /// Add Data and a drop (`layer.addData` on the path) read it too, and `"group"` places it

@@ -2295,13 +2295,26 @@ fn grid_labels(root: &Node, env: [&str; 2], north_first: bool) -> Option<(String
 /// doesn't say its system is read in it. `None` for longitude/latitude, a system RustGIS doesn't
 /// read, and any other address.
 pub fn coverage_request_system(url: &str) -> Option<crate::raster::Crs> {
+    let decoded = |v: &str| v.replace("%3A", ":").replace("%3a", ":").replace("%2F", "/").replace("%2f", "/");
+    let named = coverage_request_named(url).map(decoded)?;
+    projected_system(&named).map(|(_, crs)| crs)
+}
+
+/// The system a WCS GetCoverage address names, as written: WCS 2.0's `OUTPUTCRS`, WCS 1.0's
+/// `RESPONSE_CRS`, else its `CRS`. `None` for an address naming none, and any other address.
+fn coverage_request_named(url: &str) -> Option<&str> {
     let is = |key: &str, value: &str| query_value(url, key).is_some_and(|v| v.eq_ignore_ascii_case(value));
     if !(is("service", "wcs") && is("request", "getcoverage")) {
         return None;
     }
-    let decoded = |v: &str| v.replace("%3A", ":").replace("%3a", ":").replace("%2F", "/").replace("%2f", "/");
-    let named = ["outputcrs", "response_crs", "crs"].iter().find_map(|k| query_value(url, k)).map(decoded)?;
-    projected_system(&named).map(|(_, crs)| crs)
+    // An empty value names nothing.
+    ["outputcrs", "response_crs", "crs"].iter().find_map(|k| query_value(url, k).filter(|v| !v.trim().is_empty()))
+}
+
+/// Whether a WCS GetCoverage address names the system it asks its coverage in at all (as
+/// [`coverage_request_system`] reads it), whichever system that is.
+pub fn coverage_request_names_system(url: &str) -> bool {
+    coverage_request_named(url).is_some()
 }
 
 /// Whether a coverage's axis labels name the north-south axis first (`N E`), the east-west one
@@ -2333,7 +2346,8 @@ fn ordered(b: [f64; 4]) -> Option<[f64; 4]> {
 /// A box in `crs` as a longitude/latitude one: its edges' places, sixteen along each; `None`
 /// when one has no place in longitude/latitude.
 fn lonlat_of(b: [f64; 4], crs: crate::raster::Crs) -> Option<[f64; 4]> {
-    let t = crs.transformer().ok()?;
+    // A box, its probes too: not a missing grid's loss.
+    let t = crs.transformer().ok()?.unnoted();
     let [x0, y0, x1, y1] = b;
     let mut out = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     const STEPS: usize = 16;
@@ -2374,7 +2388,7 @@ fn lonlat_of(b: [f64; 4], crs: crate::raster::Crs) -> Option<[f64; 4]> {
 /// A longitude/latitude `area` as a box in `crs` (its edges' places, sixteen along each), within
 /// `envelope`; `None` when an edge has no place there or they don't meet.
 fn area_in(area: [f64; 4], crs: crate::raster::Crs, envelope: [f64; 4]) -> Option<[f64; 4]> {
-    let t = crs.transformer().ok()?;
+    let t = crs.transformer().ok()?.unnoted();
     let [w, s, e, n] = area;
     let mut out = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     const STEPS: usize = 16;
@@ -2514,14 +2528,17 @@ pub struct RecordPage {
 /// Characters of a search's words a catalogue is asked for.
 pub const MAX_SEARCH_WORDS: usize = 200;
 
-/// A search's words as a catalogue is asked for them, and how many characters were left out: those
-/// XML can't hold (control characters), and those past [`MAX_SEARCH_WORDS`].
+/// A search's words as a catalogue is asked for them, and how many characters were left out:
+/// other control characters and U+FFFE/U+FFFF, which XML can't hold, and those past
+/// [`MAX_SEARCH_WORDS`]. A tab or line break (any control character that is white space) is a
+/// space between words, not left out, so the words on either side stay apart.
 pub fn search_words(words: &str) -> (String, usize, usize) {
     let words = words.trim();
-    let kept: Vec<char> = words.chars().filter(|c| !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}')).collect();
-    let unwritable = words.chars().count() - kept.len();
+    let spaced = words.chars().map(|c| if c.is_control() && c.is_whitespace() { ' ' } else { c });
+    let kept: Vec<char> = spaced.filter(|c| !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}')).collect();
+    let left_out = words.chars().count() - kept.len();
     let text: String = kept.iter().take(MAX_SEARCH_WORDS).collect();
-    (text.trim().to_string(), unwritable, kept.len().saturating_sub(MAX_SEARCH_WORDS))
+    (text.trim().to_string(), left_out, kept.len().saturating_sub(MAX_SEARCH_WORDS))
 }
 
 /// The GetRecords request (CSW 2.0.2, Dublin Core records) of a search: words anywhere in the
@@ -2694,7 +2711,11 @@ fn merc_to_lonlat(x: f64, y: f64) -> (f64, f64) {
 fn arcgis_extent(e: &serde_json::Value) -> Option<[f64; 4]> {
     let f = |k: &str| e.get(k).and_then(|v| v.as_f64());
     let (x0, y0, x1, y1) = (f("xmin")?, f("ymin")?, f("xmax")?, f("ymax")?);
-    let wkid = e.pointer("/spatialReference/latestWkid").or_else(|| e.pointer("/spatialReference/wkid")).and_then(|w| w.as_i64())?;
+    // The first of latestWkid and wkid that RustGIS reads, as a layer's own system is chosen: an
+    // extent it can't convert in that system has no box, not one read in the other.
+    let mercator = |c: u32| matches!(c, 3857 | 102100 | 102113 | 900913);
+    let wkid = crate::filegdb::arcgis_codes(e.get("spatialReference")?)
+        .find(|c| *c == 4326 || mercator(*c) || crate::filegdb::crs_of_code(*c).is_some())?;
     match wkid {
         4326 => lonlat_box(x0, y0, x1, y1),
         3857 | 102100 | 102113 | 900913 => {
@@ -2704,7 +2725,7 @@ fn arcgis_extent(e: &serde_json::Value) -> Option<[f64; 4]> {
         }
         // Another system RustGIS reads: its box converted, its edges followed.
         _ => {
-            let crs = crate::filegdb::crs_of_code(u32::try_from(wkid).ok()?)?;
+            let crs = crate::filegdb::crs_of_code(wkid)?;
             let b = crs.to(crate::raster::Crs::LonLat).ok()?.extent(&rustgis_geom::Extent { min_x: x0, min_y: y0, max_x: x1, max_y: y1 });
             if b.is_empty() {
                 return None;
@@ -2717,7 +2738,11 @@ fn arcgis_extent(e: &serde_json::Value) -> Option<[f64; 4]> {
 /// Whether a cached map service's tiles are Web Mercator's own pyramid (zoom 0 at 156543 m/px).
 fn arcgis_mercator_cache(v: &serde_json::Value) -> bool {
     let Some(ti) = v.get("tileInfo") else { return false };
-    let wkid = ti.pointer("/spatialReference/latestWkid").or_else(|| ti.pointer("/spatialReference/wkid")).and_then(|w| w.as_i64());
+    // The first of latestWkid and wkid that RustGIS reads, as an extent's code is chosen.
+    let mercator = |c: u32| matches!(c, 3857 | 102100 | 102113);
+    let wkid = ti
+        .get("spatialReference")
+        .and_then(|r| crate::filegdb::arcgis_codes(r).find(|c| mercator(*c) || crate::filegdb::crs_of_code(*c).is_some()));
     let first = ti.pointer("/lods/0/resolution").and_then(|r| r.as_f64());
     let level0 = ti.pointer("/lods/0/level").and_then(|l| l.as_i64());
     let rows = ti.get("rows").and_then(|r| r.as_i64()).unwrap_or(256);
@@ -3481,14 +3506,6 @@ fn edges(bytes: &[u8]) -> (String, String) {
     (String::from_utf8_lossy(head).into_owned(), String::from_utf8_lossy(tail).into_owned())
 }
 
-/// The number after a JSON key (`"numberMatched": 1234`), in `text`.
-fn number_after(text: &str, key: &str) -> Option<u64> {
-    let at = text.find(&format!("\"{key}\""))? + key.len() + 2;
-    let rest = text.get(at..)?.trim_start().strip_prefix(':')?.trim_start();
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
-}
-
 /// Whether `text` holds `"key": true`.
 fn is_true(text: &str, key: &str) -> bool {
     text.match_indices(&format!("\"{key}\"")).any(|(i, m)| {
@@ -3496,22 +3513,235 @@ fn is_true(text: &str, key: &str) -> bool {
     })
 }
 
-/// A note when a service's GeoJSON answer is only part of what it holds: an ArcGIS layer past its
-/// record limit (`exceededTransferLimit`), or an OGC API or WFS 2.0 page (`numberMatched` above
-/// `numberReturned`, or a `next` link).
-pub fn partial_note(bytes: &[u8]) -> Option<String> {
-    let (head, tail) = edges(bytes);
-    if is_true(&head, "exceededTransferLimit") || is_true(&tail, "exceededTransferLimit") {
-        return Some("the server sent its first features only (its record limit); the rest aren't read".into());
+/// Whether an address is one whose features RustGIS can read page by page past one answer: an
+/// ArcGIS layer's query for JSON, GeoJSON or protocol buffers (`f`) that doesn't ask for a window
+/// of its own (`resultOffset`, `resultRecordCount`), a WFS 2.0 `GetFeature` request for GeoJSON or
+/// an OGC API `items` address that doesn't ask for another format (`f`).
+pub fn pageable(url: &str) -> bool {
+    let format = |key| query_value(url, key).map(|f| f.to_ascii_lowercase());
+    let arcgis = || {
+        is_arcgis_query(url) && !asks_window(url) && format("f").is_some_and(|f| ["json", "pjson", "geojson", "pbf"].contains(&f.as_str()))
+    };
+    let wfs = || is_wfs_query(url) && format("OUTPUTFORMAT").is_some_and(|f| f.contains("json"));
+    let items = || ends_with_items(base(url)) && format("f").is_none_or(|f| f.contains("json"));
+    arcgis() || wfs() || items()
+}
+
+/// Whether an ArcGIS query asks for a window of its own, which is read as asked.
+fn asks_window(url: &str) -> bool {
+    ["resultOffset", "resultRecordCount"].iter().any(|k| query_value(url, k).is_some())
+}
+
+/// What to say beside a service address's answer added as it came, when it is only part of what
+/// the service holds, with how to read every page when the address is [`pageable`]. A protocol
+/// buffer answer's cut is already said by its reader: only how is added.
+pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
+    const HOW: &str = "to read every page: Add Data From URL › Advanced › Read every page, or layer.addUrl with \"allPages\": true";
+    let pages = pageable(url);
+    // Any `GetFeature` request says its cut, also one paging leaves as asked (WFS 1.x, its own
+    // `COUNT` or `STARTINDEX`).
+    if !(pages || is_arcgis_query(url) || is_get_feature(url)) {
+        return None;
     }
-    let n = |k: &str| number_after(&head, k).or_else(|| number_after(&tail, k));
-    if let (Some(matched), Some(returned)) = (n("numberMatched"), n("numberReturned"))
+    if crate::esripbf::is_esripbf(bytes) {
+        // No feature is decoded to learn that the answer was cut.
+        let cut = pages && crate::esripbf::read_page_within(bytes, "", 0).is_ok_and(|p| p.exceeded_transfer_limit);
+        return cut.then(|| HOW.to_string());
+    }
+    cut_note(url, bytes, true).map(|(note, read_on)| if pages && read_on { format!("{note}; {HOW}") } else { note })
+}
+
+/// What to say beside a service's features as its reader left them, when they are only part of
+/// what it holds. A JSON answer short only by its total isn't judged here: joined pages keep the
+/// first page's `totalFeatures`, and the paged and WFS 1.x readers say their own shortfall, so
+/// it would be said twice or wrongly. A single answer short only by its total goes unsaid.
+pub fn answer_cut(url: &str, bytes: &[u8]) -> Option<String> {
+    cut_note(url, bytes, false).map(|(note, _)| note)
+}
+
+/// The members of a feature answer that can say it is cut, each by its last value when repeated,
+/// as the readers that add the features keep it.
+#[derive(Default)]
+struct CutMembers<'a> {
+    exceeded: Option<serde_json::Value>,
+    properties: Option<&'a RawValue>,
+    matched: Option<serde_json::Value>,
+    returned: Option<serde_json::Value>,
+    total: Option<serde_json::Value>,
+    links: Option<serde_json::Value>,
+    features: Option<Count>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for CutMembers<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Members<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for Members<'a> {
+            type Value = CutMembers<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<CutMembers<'a>, A::Error> {
+                let mut found = CutMembers::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "exceededTransferLimit" => found.exceeded = map.next_value()?,
+                        "properties" => found.properties = map.next_value()?,
+                        "numberMatched" => found.matched = map.next_value()?,
+                        "numberReturned" => found.returned = map.next_value()?,
+                        "totalFeatures" => found.total = map.next_value()?,
+                        "links" => found.links = map.next_value()?,
+                        "features" => found.features = map.next_value()?,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(found)
+            }
+        }
+        d.deserialize_map(Members(std::marker::PhantomData))
+    }
+}
+
+/// How many items an array holds, none of them kept.
+struct Count(usize);
+
+impl<'de> Deserialize<'de> for Count {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Items;
+        impl<'de> serde::de::Visitor<'de> for Items {
+            type Value = Count;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> std::result::Result<Count, A::Error> {
+                let mut n = 0;
+                while items.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    n += 1;
+                }
+                Ok(Count(n))
+            }
+        }
+        d.deserialize_seq(Items)
+    }
+}
+
+/// Whether a feature answer is cut, judged in JSON by its top-level members wherever they sit,
+/// in one pass that keeps no feature (a feature's attributes of those names say nothing), and in
+/// GML by its root ([`gml_cut`]). With the note, whether paging reads on from this answer: an OGC
+/// API one only by a `next` link it follows, a GML one never. `totals` also judges a JSON WFS
+/// answer by its total ([`wfs_short_note`]). None for an answer that is neither.
+fn cut_note(url: &str, bytes: &[u8], totals: bool) -> Option<(String, bool)> {
+    // A count asked for holds no features by design.
+    if is_get_feature(url) && query_value(url, "RESULTTYPE").is_some_and(|v| v.eq_ignore_ascii_case("hits")) {
+        return None;
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if bytes.trim_ascii_start().starts_with(b"<") {
+        return gml_cut(url, bytes).map(|note| (note, false));
+    }
+    let answer: CutMembers = serde_json::from_slice(bytes).ok()?;
+    let properties = answer.properties.and_then(|p| serde_json::from_str::<serde_json::Value>(p.get()).ok());
+    let flagged = |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_bool) == Some(true);
+    if flagged(answer.exceeded.as_ref()) || flagged(properties.as_ref().and_then(|p| p.get("exceededTransferLimit"))) {
+        return Some((RECORD_LIMIT.into(), true));
+    }
+    let followed = answer.links.as_ref().is_some_and(|links| next_page(url, &serde_json::json!({ "links": links })).is_some());
+    let read_on = followed || !ends_with_items(base(url));
+    let number = |v: &Option<serde_json::Value>| v.as_ref().and_then(serde_json::Value::as_u64);
+    // OGC API Features may leave `numberReturned` out: its features say it.
+    let counted = || answer.features.as_ref().filter(|_| ends_with_items(base(url))).map(|count| count.0 as u64);
+    if let (Some(matched), Some(returned)) = (number(&answer.matched), number(&answer.returned).or_else(counted))
         && matched > returned
     {
-        return Some(format!("the server sent {returned} of its {matched} features (one page); the rest aren't read"));
+        return Some((one_page_of(returned, matched), read_on));
     }
-    let next = |t: &str| t.contains("\"rel\":\"next\"") || t.contains("\"rel\": \"next\"");
-    (next(&head) || next(&tail)).then(|| "the server sent one page of its features; the rest aren't read".into())
+    let next = |link: &serde_json::Value| link.get("rel").and_then(serde_json::Value::as_str) == Some("next");
+    if answer.links.as_ref().and_then(serde_json::Value::as_array).is_some_and(|links| links.iter().any(next)) {
+        return Some((ONE_PAGE.into(), read_on));
+    }
+    let total = number(&answer.total).or_else(|| number(&answer.matched));
+    answer
+        .features
+        .filter(|_| totals && is_get_feature(url))
+        .and_then(|Count(read)| wfs_short_note(url, total, read))
+        .map(|note| (note, true))
+}
+
+/// A note when a GML feature collection says it is only part of what the service holds, by its
+/// root's attributes: WFS 2.0's `numberMatched` above `numberReturned` or a `next` address, or
+/// WFS 1.1's `numberOfFeatures` reaching the `MAXFEATURES` asked for. Reading stops at the root's
+/// start tag: the answer's head is read, then twice as much while the tag isn't whole in it.
+fn gml_cut(url: &str, bytes: &[u8]) -> Option<String> {
+    let mut end = EDGE;
+    loop {
+        let head = String::from_utf8_lossy(bytes.get(..end).unwrap_or(bytes));
+        if let Some(root) = root_tag(&head) {
+            return root_cut(url, &root);
+        }
+        if end >= bytes.len() {
+            return None;
+        }
+        end = end.saturating_mul(2);
+    }
+}
+
+/// The first element's start tag in `text`, when it is whole there.
+fn root_tag(text: &str) -> Option<quick_xml::events::BytesStart<'_>> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(text);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) => return Some(e),
+            Ok(Event::Eof) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// [`gml_cut`] of a root element's start tag.
+fn root_cut(url: &str, root: &quick_xml::events::BytesStart) -> Option<String> {
+    if root.local_name().into_inner() != "FeatureCollection" {
+        return None;
+    }
+    let attribute = |name: &str| root.attributes().flatten().find(|a| a.key.local_name().into_inner() == name);
+    let number = |name: &str| attribute(name)?.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.trim().parse::<u64>().ok();
+    if let (Some(matched), Some(returned)) = (number("numberMatched"), number("numberReturned"))
+        && matched > returned
+    {
+        return Some(one_page_of(returned, matched));
+    }
+    if attribute("next").is_some() {
+        return Some(ONE_PAGE.into());
+    }
+    let read = usize::try_from(number("numberOfFeatures")?).ok()?;
+    wfs_short_note(url, None, read)
+}
+
+/// A note when a WFS answer of `read` features may be short of what the service holds, by its
+/// total (`totalFeatures`, or `numberMatched`), or, for WFS 1.x with no total, by reaching the
+/// `MAXFEATURES` it asked for.
+fn wfs_short_note(url: &str, total: Option<u64>, read: usize) -> Option<String> {
+    match total {
+        Some(total) => (total > read as u64).then(|| {
+            format!("{read} of {total} WFS features read: the server reported more features than it returned; the read may be incomplete")
+        }),
+        None => query_value(url, "MAXFEATURES")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&limit| is_legacy_wfs_query(url) && limit > 0 && read >= limit)
+            .map(|limit| {
+                format!(
+                    "{read} WFS features read: the requested limit of {limit} was reached without a next link; the read may be incomplete"
+                )
+            }),
+    }
+}
+
+const RECORD_LIMIT: &str = "the server sent its first features only (its record limit); the rest aren't read";
+const ONE_PAGE: &str = "the server sent one page of its features; the rest aren't read";
+
+fn one_page_of(returned: u64, matched: u64) -> String {
+    format!("the server sent {returned} of its {matched} features (one page); the rest aren't read")
 }
 
 /// The fewest features [`max_paged_features`] allows, and its limit in the browser.
@@ -3679,8 +3909,12 @@ pub(crate) fn arcgis_error_text(v: &serde_json::Value) -> Option<String> {
     Some(format!("service error: {code}: {message}"))
 }
 
+/// What [`page_error_detail`] says of a cause it can't show: a constant, so no address leaks.
+const HIDDEN_CAUSE: &str = " (its cause isn't shown, as it holds the address)";
+
 /// An optional detail for a page notice. URL paths can hold keys. When an error contains
-/// an address, repeat only a parsed status or a fixed reason from the fetcher.
+/// an address, repeat only a parsed status or a fixed reason from the fetcher; another cause is
+/// said to exist ([`HIDDEN_CAUSE`]) but not shown.
 fn page_error_detail(error: &str) -> String {
     use crate::diagnostics::fetch_reason::*;
     if error.contains("://") {
@@ -3698,7 +3932,8 @@ fn page_error_detail(error: &str) -> String {
                         .find_map(|(reason, separator)| tail.strip_prefix(reason)?.starts_with(separator).then_some(reason))
                 })
             });
-        return reason.map_or_else(String::new, |reason| format!(" ({reason})"));
+        // A cause that matches none holds the address, so it isn't shown; that one exists is.
+        return reason.map_or_else(|| HIDDEN_CAUSE.to_string(), |reason| format!(" ({reason})"));
     }
     let mut error = crate::diagnostics::redact(error);
     crate::diagnostics::cut_with_ellipsis(&mut error, MAX_REASON);
@@ -3765,10 +4000,14 @@ fn is_wfs_query(url: &str) -> bool {
         && !is("RESULTTYPE", "hits")
 }
 
+/// Whether a request asks a WFS for features, in any version.
+fn is_get_feature(url: &str) -> bool {
+    [("SERVICE", "WFS"), ("REQUEST", "GetFeature")].iter().all(|(k, v)| query_value(url, k).is_some_and(|s| s.eq_ignore_ascii_case(v)))
+}
+
 /// Whether a feature request uses legacy WFS, whose reported totals can expose a short read.
 fn is_legacy_wfs_query(url: &str) -> bool {
-    [("SERVICE", "WFS"), ("REQUEST", "GetFeature")].iter().all(|(k, v)| query_value(url, k).is_some_and(|s| s.eq_ignore_ascii_case(v)))
-        && query_value(url, "VERSION").is_some_and(|v| v.starts_with("1."))
+    is_get_feature(url) && query_value(url, "VERSION").is_some_and(|v| v.starts_with("1."))
 }
 
 /// Replaces WFS presentation parameters, retaining the query, filters and authentication.
@@ -4021,7 +4260,7 @@ pub enum Step {
     Done(Vec<u8>, Option<String>),
     /// An ArcGIS layer read in protocol buffer pages (`f=pbf`, see [`begin_with_pbf`]): its
     /// features, what reading them said, and a note when some were left unread.
-    Decoded(Box<crate::Dataset>, crate::ReadReport, Option<String>),
+    Decoded(Box<crate::Dataset>, Box<crate::ReadReport>, Option<String>),
     /// The features couldn't be fetched at all: why.
     Failed(String),
 }
@@ -4088,7 +4327,7 @@ enum Phase {
         order: WfsOrder,
     },
     /// An OGC API or WFS page, retaining the largest reported legacy total across the chain.
-    Linked { total: Option<u64> },
+    Linked { total: Option<u64>, pages: usize, empty_streak: usize },
     /// An ArcGIS page, `size` long from an offset, in `order`. `start` is the first such page's
     /// first feature (a server that ignores the offset sends it again), once it is read; until
     /// then `first` keeps the first page as it came, to fall back on (none: the address asked
@@ -4142,6 +4381,11 @@ fn split_page(bytes: &[u8]) -> Result<Option<(serde_json::Value, Vec<Box<RawValu
     Ok(Some((serde_json::Value::Object(rest.map_err(|e| e.to_string())?), features)))
 }
 
+/// Most linked pages (`Phase::Linked`) followed in one read, even if each page returns few items.
+const MAX_LINKED_PAGES: usize = 10_000;
+/// Most consecutive empty linked pages followed before stopping an endless chain of empty `next` links.
+const MAX_EMPTY_LINKED_PAGES: usize = 50;
+
 /// Most arrays and objects a page may nest, as reading it into values allows (serde_json's limit).
 const MAX_DEPTH: usize = 127;
 
@@ -4186,12 +4430,9 @@ fn first_value(features: &[Box<RawValue>]) -> Option<serde_json::Value> {
 /// (ids are numbered within each page, two pages may start with the same row, and a page sent
 /// again may be cut shorter by the limit).
 fn first_mark(page: &crate::esripbf::Page) -> Option<serde_json::Value> {
-    let f = page.dataset.features.first()?;
-    let id = page
-        .object_id_field
-        .and_then(|i| f.attrs.get(i))
-        .filter(|id| **id != crate::Value::Null)
-        .and_then(|id| serde_json::to_value(id).ok());
+    let f = page.dataset.features.row(0)?;
+    let id =
+        page.object_id_field.and_then(|i| f.get(i)).filter(|id| **id != crate::Value::Null).and_then(|id| serde_json::to_value(id).ok());
     id.or_else(|| Some(serde_json::Value::String(format!("{:016x}", page.fingerprint))))
 }
 
@@ -4213,7 +4454,7 @@ fn first_mark(page: &crate::esripbf::Page) -> Option<serde_json::Value> {
 ///
 /// The pages' features end up in one collection, with the first page's other members and
 /// without its paging ones. A first page that leads nowhere is done at once, unchanged (and
-/// [`partial_note`] says what it holds).
+/// [`answer_cut`] says what it holds).
 pub fn begin(url: &str, max: usize) -> Step {
     start(url, max, false)
 }
@@ -4230,7 +4471,7 @@ pub fn begin_with_pbf(url: &str, max: usize) -> Step {
 /// [`begin`], reading an ArcGIS layer in protocol buffer pages when `pbf` and it lists them.
 fn start(url: &str, max: usize, pbf: bool) -> Step {
     // A query that asks for a window of its own is read as asked.
-    let paged = is_arcgis_query(url) && ["resultOffset", "resultRecordCount"].iter().all(|k| query_value(url, k).is_none());
+    let paged = is_arcgis_query(url) && !asks_window(url);
     let (next, phase) =
         if paged { (arcgis_layer_url(url), Phase::Describe { pbf }) } else { (url.to_string(), Phase::First { paging: None }) };
     Step::Fetch(Box::new(Pages {
@@ -4266,7 +4507,14 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
     }
     let Ok(Some((doc, mut features))) = split_page(&first) else { return Step::Done(first, None) };
     let (next, phase) = if linked && let Some(next) = next_page(url, &doc) {
-        (next, Phase::Linked { total: doc.get("totalFeatures").and_then(serde_json::Value::as_u64) })
+        (
+            next,
+            Phase::Linked {
+                total: doc.get("totalFeatures").and_then(serde_json::Value::as_u64),
+                pages: 1,
+                empty_streak: usize::from(features.is_empty()),
+            },
+        )
     } else if limited
         && exceeded(&doc)
         && let Some(paging) = paging
@@ -4283,23 +4531,8 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
     } else if wfs {
         (wfs_page_url(url, None, 0, None), Phase::WfsHits)
     } else {
-        let read = features.len();
-        let note =
-            if legacy_wfs && let Some(total) = doc.get("totalFeatures").and_then(serde_json::Value::as_u64).filter(|n| *n > read as u64) {
-                Some(format!(
-                    "{read} of {total} WFS features read: the server reported more features than it returned; the read may be incomplete"
-                ))
-            } else if legacy_wfs
-                && doc.get("totalFeatures").and_then(serde_json::Value::as_u64).is_none()
-                && let Some(limit) = query_value(url, "MAXFEATURES").and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0)
-                && read >= limit
-            {
-                Some(format!(
-                    "{read} WFS features read: the requested limit of {limit} was reached without a next link; the read may be incomplete"
-                ))
-            } else {
-                None
-            };
+        let total = doc.get("totalFeatures").and_then(serde_json::Value::as_u64);
+        let note = if legacy_wfs { wfs_short_note(url, total, features.len()) } else { None };
         return Step::Done(first, note);
     };
     let pages = Pages {
@@ -4465,7 +4698,12 @@ impl Pages {
                 // Bound the XML tree while the original feature rows are still held.
                 let Some(schema) = std::str::from_utf8(&bytes)
                     .ok()
-                    .and_then(|text| crate::xml::parse(text, ParsingOptions { nodes_limit: 4096, ..ParsingOptions::default() }).ok())
+                    // A byte order mark and leading space set aside, as the other XML readers do;
+                    // DTDs still refused.
+                    .and_then(|text| {
+                        let text = text.trim_start_matches('\u{feff}').trim_start();
+                        crate::xml::parse(text, ParsingOptions { nodes_limit: 4096, ..ParsingOptions::default() }).ok()
+                    })
                 else {
                     return self.stop("the feature description couldn't be parsed or is too large; the rest aren't read".into());
                 };
@@ -4586,6 +4824,7 @@ impl Pages {
                 return self.stop(why);
             }
         };
+        let mut linked_stop: Option<String> = None;
         let following = match &mut self.phase {
             Phase::WfsOffsets { matched, offset, size, ids, unidentified, overlap, duplicates, order } => {
                 let returned = more.len();
@@ -4674,9 +4913,25 @@ impl Pages {
                 }
                 exceeded(&page).then(|| arcgis_page_url(&self.url, read + more.len(), *size, order.as_deref()))
             }
-            Phase::Linked { total } => {
+            Phase::Linked { total, pages, empty_streak } => {
                 *total = (*total).max(page.get("totalFeatures").and_then(serde_json::Value::as_u64));
-                next_page(&self.next, &page)
+                *pages += 1;
+                if more.is_empty() {
+                    *empty_streak += 1;
+                } else {
+                    *empty_streak = 0;
+                }
+                let next = next_page(&self.next, &page);
+                if next.is_some() {
+                    if *empty_streak >= MAX_EMPTY_LINKED_PAGES {
+                        linked_stop = Some(format!(
+                            "the server sent {MAX_EMPTY_LINKED_PAGES} empty pages in a row while still giving a next link; the rest aren't read"
+                        ));
+                    } else if *pages >= MAX_LINKED_PAGES {
+                        linked_stop = Some(format!("the server's next links ran past {MAX_LINKED_PAGES} pages; the rest aren't read"));
+                    }
+                }
+                next
             }
             _ => next_page(&self.next, &page),
         };
@@ -4688,6 +4943,9 @@ impl Pages {
         self.features.extend(more);
         if self.features.len() > self.max {
             return self.finish_at_max();
+        }
+        if let Some(why) = linked_stop {
+            return self.stop(why);
         }
         match following {
             Some(n) => {
@@ -4701,7 +4959,7 @@ impl Pages {
                 self.phase = Phase::WfsHits;
                 self.advance()
             }
-            None if let Phase::Linked { total } = self.phase
+            None if let Phase::Linked { total, .. } = self.phase
                 && is_legacy_wfs_query(&self.url) =>
             {
                 let read = self.features.len();
@@ -4779,7 +5037,7 @@ impl Pages {
         let report = page.report;
         match &mut self.decoded {
             None => {
-                self.placed_as = placed_as(&page.dataset, &page.losses, asked_system(&self.url).is_some());
+                self.placed_as = placed_as(&page.dataset, &page.losses, asked_system(&self.url));
                 self.decoded = Some((page.dataset, report, page.losses));
             }
             Some((ds, joined, losses)) => {
@@ -4792,7 +5050,7 @@ impl Pages {
                 // system (`placed_as`), or their positions would be taken for another's. A page
                 // without positions says nothing, and until a page has some, the joined pages take
                 // the system of the next.
-                let page_as = placed_as(&page.dataset, &page.losses, asked_system(&self.url).is_some());
+                let page_as = placed_as(&page.dataset, &page.losses, asked_system(&self.url));
                 let other_crs = matches!((&self.placed_as, &page_as), (Some(joined), Some(this)) if joined != this);
                 let none = crate::GeometryType::None;
                 let other_type =
@@ -4899,7 +5157,7 @@ impl Pages {
         let max = self.max;
         self.features.truncate(max);
         if let Some((ds, ..)) = &mut self.decoded {
-            ds.features.truncate(max);
+            ds.features.truncate_rows(max);
         }
         // Not through `stop`, whose "N WFS features read:" would say the count twice.
         let note = match self.phase {
@@ -4940,10 +5198,11 @@ impl Pages {
             // In degrees as each page joined was judged (`placed_as`), not by the pages' extent
             // together: pages in degrees in different axis orders stay in degrees.
             let degrees = self.placed_as.is_some_and(|p| p.degrees);
-            // Only when no page named one: a system a page named is kept.
+            // Only when no page named one, or those that did named the system asked for: a
+            // system a page named is kept.
             if (losses.no_crs || losses.unread_code)
-                && ds.crs.is_none()
                 && let Some(asked) = asked_system(&self.url)
+                && ds.crs.is_none_or(|c| c == asked)
                 && !degrees
             {
                 ds.held_in = asked;
@@ -4974,7 +5233,7 @@ impl Pages {
                 }
             }
             report.messages.extend(losses.messages());
-            return Step::Decoded(Box::new(ds), report, note);
+            return Step::Decoded(Box::new(ds), Box::new(report), note);
         }
         // Done before a page was read (a limit of none).
         if self.doc.is_null() {
@@ -5356,7 +5615,7 @@ fn bounds_in(bounds: [f64; 4], crs: crate::raster::Crs) -> Option<[f64; 4]> {
     // Web Mercator has no place for the poles: a world layer's box is taken to its edge.
     let pole = if crs == crate::raster::Crs::WebMercator { MERCATOR_EDGE } else { 90.0 };
     let (w, e, s, n) = ((w - mx).max(-180.0), (e + mx).min(180.0), (s - my).max(-pole), (n + my).min(pole));
-    let t = crs.transformer().ok()?;
+    let t = crs.transformer().ok()?.unnoted();
     let mut out = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     const STEPS: usize = 16;
     for i in 0..=STEPS {
@@ -5378,8 +5637,9 @@ fn inside(extent: [f64; 4], b: [f64; 4]) -> bool {
     extent[0] >= b[0] && extent[1] >= b[1] && extent[2] <= b[2] && extent[3] <= b[3]
 }
 
-/// What a page with positions says of its system: the one it names (`None`: none, or one by a
-/// code RustGIS can't use, both read in the system asked for when it is projected), and, naming
+/// What a page with positions says of its system: the one it names (`None`: none, one by a code
+/// RustGIS can't use, or the projected system asked for itself, all read in the system asked for,
+/// which is why such pages join), and, naming
 /// none, whether its positions are in degrees (when a projected system was asked for). `None` for
 /// a page without positions.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5390,10 +5650,11 @@ struct PlacedAs {
     turned: bool,
 }
 
-fn placed_as(ds: &crate::Dataset, losses: &crate::esripbf::Losses, projected_asked: bool) -> Option<PlacedAs> {
-    if !ds.features.iter().any(|f| f.geometry.is_some()) {
+fn placed_as(ds: &crate::Dataset, losses: &crate::esripbf::Losses, asked: Option<crate::raster::Crs>) -> Option<PlacedAs> {
+    if !ds.features.rows().any(|f| f.geometry().is_some()) {
         return None;
     }
+    let projected_asked = asked.is_some();
     // Only where a projected system was asked for does it matter whether positions naming none
     // are in degrees: otherwise they are read as longitude/latitude, as one naming WGS 84 is, so
     // those pages join, as on main; one naming another system doesn't.
@@ -5406,6 +5667,11 @@ fn placed_as(ds: &crate::Dataset, losses: &crate::esripbf::Losses, projected_ask
         let as_is = !e.is_empty() && in_degrees([e.min_x, e.min_y, e.max_x, e.max_y]);
         let turned = !e.is_empty() && !as_is && in_degrees([e.min_y, e.min_x, e.max_y, e.max_x]);
         return Some(PlacedAs { named: None, degrees: as_is || turned, turned });
+    }
+    // Naming the system asked for: read in it, as a page naming none and not in degrees is, so
+    // the two join.
+    if ds.crs.is_some() && ds.crs == asked {
+        return Some(PlacedAs { named: None, degrees: false, turned: false });
     }
     Some(PlacedAs { named: Some(ds.crs.unwrap_or(crate::raster::Crs::LonLat)), degrees: false, turned: false })
 }
@@ -5528,6 +5794,9 @@ pub enum Assumed {
     /// It named no system, and its positions are in degrees though a projected system was asked
     /// for (a server that didn't convert): read in longitude/latitude.
     DegreesUnnamed,
+    /// Its positions are north first, but turning them round would take more memory than a read
+    /// may ([`turn_limit`]): read as they came.
+    TooLargeToTurn,
 }
 
 impl Assumed {
@@ -5537,7 +5806,9 @@ impl Assumed {
     pub fn loss(self) -> Option<crate::loss::LossCode> {
         match self {
             Assumed::Unnamed | Assumed::NotDegrees => None,
-            Assumed::Unread | Assumed::InDegrees | Assumed::InAsked | Assumed::DegreesUnnamed => Some(crate::loss::LossCode::AssumedCrs),
+            Assumed::Unread | Assumed::InDegrees | Assumed::InAsked | Assumed::DegreesUnnamed | Assumed::TooLargeToTurn => {
+                Some(crate::loss::LossCode::AssumedCrs)
+            }
         }
     }
 
@@ -5562,8 +5833,25 @@ impl Assumed {
             Assumed::DegreesUnnamed => {
                 "{n} service answer(s) named no coordinate system, and their positions are in degrees though another system was asked for: read in longitude/latitude"
             }
+            Assumed::TooLargeToTurn => {
+                "{n} service answer(s) were too large to turn their positions round (north first), so they are read as they came and may draw out of place: filter the layer or ask a smaller area"
+            }
         }
     }
+}
+
+/// The least memory [`turn_limit`] allows, and its limit in the browser.
+const TURN_FLOOR: usize = 512 << 20;
+/// The most memory [`turn_limit`] allows, however much the computer has.
+const TURN_CEILING: usize = 3 << 30;
+/// What turning an answer's positions round takes, a multiple of its bytes ([`rewritten`]).
+const TURN_COST: usize = 16;
+
+/// Most memory, in bytes, turning an answer's positions round may take: on the desktop a quarter
+/// of the computer's memory, from [`TURN_FLOOR`] up to [`TURN_CEILING`]; less once RustGIS holds
+/// more than half of it ([`crate::memory::planned`], #2431).
+fn turn_limit() -> usize {
+    crate::memory::planned(TURN_FLOOR, TURN_CEILING, 1)
 }
 
 /// A service's GeoJSON answer to `url` made ready to read: in the projected system `url` asks it
@@ -5578,7 +5866,8 @@ impl Assumed {
 /// naming another system RustGIS reads is read in it; with no bounds, or positions that fit none
 /// of them, it is read as it names itself, else as asked.
 ///
-/// What it assumed is given back to be said: a system named that RustGIS doesn't read, or none
+/// What it assumed is given back to be said (second), and positions it left unturned for their
+/// size (third, [`Assumed::TooLargeToTurn`]): a system named that RustGIS doesn't read, or none
 /// where the positions can't be checked, read as asked; a system named against what the positions
 /// show. Positions turned round because the layer's bounds show them north first aren't said:
 /// the bounds decide it, as they do for [`fix_axes`].
@@ -5589,8 +5878,52 @@ impl Assumed {
 /// The common case, an answer in the system asked for that names it or none, takes no copy: a
 /// member is added at its end, in place. Turning positions round, or replacing a member, reads
 /// the whole answer, as [`fix_axes`] does.
-pub fn place_answer(bytes: Vec<u8>, url: &str, bounds: Option<[f64; 4]>) -> (Vec<u8>, Option<Assumed>) {
-    let Some(crs) = asked_system(url) else { return (fix_axes(&bytes, bounds).unwrap_or(bytes), None) };
+pub fn place_answer(bytes: Vec<u8>, url: &str, bounds: Option<[f64; 4]>) -> (Vec<u8>, Option<Assumed>, Option<Assumed>) {
+    place_answer_within(bytes, url, bounds, turn_limit())
+}
+
+/// [`place_answer`] turning positions round only within `limit` bytes of memory ([`TURN_COST`]
+/// times the answer): past it they are read as they came, and [`Assumed::TooLargeToTurn`] comes
+/// back third, beside anything else it assumed, both to be said.
+fn place_answer_within(bytes: Vec<u8>, url: &str, bounds: Option<[f64; 4]>, limit: usize) -> (Vec<u8>, Option<Assumed>, Option<Assumed>) {
+    let too_large = bytes.len().saturating_mul(TURN_COST) > limit;
+    let Some(crs) = asked_system(url) else {
+        if too_large && latitude_first(positions_extent(&bytes), bounds) {
+            return (bytes, None, Some(Assumed::TooLargeToTurn));
+        }
+        return (fix_axes(&bytes, bounds).unwrap_or(bytes), None, None);
+    };
+    place_within(bytes, crs, bounds, too_large)
+}
+
+/// [`place_answer`] for an answer asked in `crs`; `too_large` to turn its positions round.
+fn place_within(
+    bytes: Vec<u8>,
+    crs: crate::raster::Crs,
+    bounds: Option<[f64; 4]>,
+    too_large: bool,
+) -> (Vec<u8>, Option<Assumed>, Option<Assumed>) {
+    // Set when positions that should be turned round are left as they came.
+    let unturned = std::cell::Cell::new(false);
+    let turned = |turn: bool| {
+        if turn && too_large {
+            unturned.set(true);
+            false
+        } else {
+            turn
+        }
+    };
+    let (bytes, assumed) = place_turned(bytes, crs, bounds, &turned);
+    (bytes, assumed, unturned.get().then_some(Assumed::TooLargeToTurn))
+}
+
+/// [`place_within`]: `turned` says whether positions that should be turned round are.
+fn place_turned(
+    bytes: Vec<u8>,
+    crs: crate::raster::Crs,
+    bounds: Option<[f64; 4]>,
+    turned: &dyn Fn(bool) -> bool,
+) -> (Vec<u8>, Option<Assumed>) {
     let Some((extent, top)) = scan_answer(&bytes) else { return (bytes, None) };
     let named = named(top.crs.as_ref(), crs);
     // Named in another system RustGIS reads: read in it, unless its positions are in degrees
@@ -5600,13 +5933,14 @@ pub fn place_answer(bytes: Vec<u8>, url: &str, bounds: Option<[f64; 4]>) -> (Vec
     // system asked for is put in one (`rewritten`).
     // (An object with no `type` isn't GeoJSON: named in place as before, for the reader to refuse.)
     let collection = top.kind.as_deref().is_none_or(|k| k == "FeatureCollection");
-    let as_asked = |bytes: Vec<u8>, turn: bool| rewritten(&bytes, Some(crs_member(crs)), turn).unwrap_or(bytes);
+    let as_asked = |bytes: Vec<u8>, turn: bool| rewritten(&bytes, Some(crs_member(crs)), turned(turn)).unwrap_or(bytes);
     // Turned round when latitude first: as `fix_axes` judges it, from the extent read already, or
     // when only that order lies within degrees' range.
     let lonlat = |bytes: Vec<u8>, drop_member: bool| {
         let only_turned = extent.is_some_and(|[x0, y0, x1, y1]| !in_degrees([x0, y0, x1, y1]) && in_degrees([y0, x0, y1, x1]));
         // Turned by the bounds only into degrees' range.
-        let turn = only_turned || (latitude_first(extent, bounds) && extent.is_some_and(|[x0, y0, x1, y1]| in_degrees([y0, x0, y1, x1])));
+        let turn =
+            turned(only_turned || (latitude_first(extent, bounds) && extent.is_some_and(|[x0, y0, x1, y1]| in_degrees([y0, x0, y1, x1]))));
         if turn || drop_member { rewritten(&bytes, None, turn).unwrap_or(bytes) } else { bytes }
     };
     match (at, named) {
@@ -5749,6 +6083,20 @@ mod document_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tile cache's code is the first of latestWkid and wkid that RustGIS reads: one it can't
+    /// read falls back to Web Mercator's wkid, and one it reads that isn't Web Mercator stays not.
+    #[test]
+    fn a_mercator_cache_falls_back_to_its_wkid() {
+        let cache = |sr: serde_json::Value| serde_json::json!({"tileInfo": {"rows": 256, "spatialReference": sr, "lods": [{"level": 0, "resolution": 156_543.033_928_041}]}});
+        assert!(arcgis_mercator_cache(&cache(serde_json::json!({"wkid": 102100, "latestWkid": 3857}))));
+        assert!(arcgis_mercator_cache(&cache(serde_json::json!({"wkid": 102100, "latestWkid": 999_999}))));
+        assert!(!arcgis_mercator_cache(&cache(serde_json::json!({"wkid": 102100, "latestWkid": 4326}))));
+        // An extent its first readable code can't hold has no box, rather than one read in the other.
+        let extent =
+            serde_json::json!({"xmin": 200, "ymin": 40, "xmax": 201, "ymax": 41, "spatialReference": {"latestWkid": 4326, "wkid": 3857}});
+        assert_eq!(arcgis_extent(&extent), None);
+    }
 
     #[test]
     fn capabilities_and_collections_preserve_only_the_explicit_login() {
@@ -5943,6 +6291,14 @@ mod tests {
         let bern = parse("https://x.org/arcgis/rest/services/A/FeatureServer", lv95.as_bytes()).unwrap();
         let [w, so, e, n] = bern.layers[0].bbox.unwrap();
         assert!(w < 7.44 && e > 7.44 && so < 46.95 && n > 46.95 && e - w < 2.0 && n - so < 1.5, "{:?}", bern.layers[0].bbox);
+        // A latestWkid RustGIS doesn't read falls back to the wkid, as a layer's own system does.
+        let newer = lv95.replace(r#"{"wkid": 2056}"#, r#"{"wkid": 2056, "latestWkid": 999999}"#);
+        assert_ne!(newer, lv95);
+        let newer = parse("https://x.org/arcgis/rest/services/A/FeatureServer", newer.as_bytes()).unwrap();
+        assert_eq!(newer.layers[0].bbox, bern.layers[0].bbox);
+        // Web Mercator's old and new codes stay Web Mercator.
+        let [w, so, e, n] = s.layers[0].bbox.unwrap();
+        assert!((w + 8.98).abs() < 0.01 && so.abs() < 1e-9 && (e - 8.98).abs() < 0.01 && (n - 8.94).abs() < 0.01, "{:?}", s.layers[0].bbox);
         // In longitude/latitude, or a system RustGIS doesn't read (said): asked in EPSG:4326.
         // A system given only as WKT has no code to ask for it by: said too.
         for (sr, note) in [
@@ -6388,6 +6744,39 @@ mod tests {
         assert!(fix_axes(deep.as_bytes(), hamburg).is_none());
     }
 
+    /// Positions north first are turned round only within the memory a read may take: past it,
+    /// the answer is read as it came and that is said; under it, turned and nothing said.
+    #[test]
+    fn an_answer_too_large_to_turn_is_read_as_it_came_and_said() {
+        let wfs = "https://x.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=a&OUTPUTFORMAT=application%2Fjson&SRSNAME=EPSG:2056&COUNT=50000";
+        let bern = Some([7.3, 46.9, 7.5, 47.0]);
+        let north_first = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1200000,2600000]}}]}"#;
+        let first = |bytes: &[u8]| {
+            let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            v["features"][0]["geometry"]["coordinates"][0].as_f64().unwrap()
+        };
+        let (turned, _, said) = place_answer_within(north_first.as_bytes().to_vec(), wfs, bern, usize::MAX);
+        assert_eq!((first(&turned), said), (2_600_000.0, None));
+        let (kept, _, said) = place_answer_within(north_first.as_bytes().to_vec(), wfs, bern, 1);
+        assert_eq!((first(&kept), said), (1_200_000.0, Some(Assumed::TooLargeToTurn)));
+        // Another assumption is kept beside it: a system named that RustGIS doesn't read.
+        let unread = north_first.replace(
+            r#""type":"FeatureCollection","#,
+            r#""type":"FeatureCollection","crs":{"type":"name","properties":{"name":"EPSG:999999"}},"#,
+        );
+        let (_, other, said) = place_answer_within(unread.into_bytes(), wfs, bern, 1);
+        assert_eq!((other, said), (Some(Assumed::Unread), Some(Assumed::TooLargeToTurn)));
+        assert_eq!(Assumed::TooLargeToTurn.loss(), Some(crate::loss::LossCode::AssumedCrs));
+        // Not asked in a projected system: latitude first by the bounds, as `fix_axes` judges it.
+        let lonlat = wfs.replace("EPSG:2056", "EPSG:4326");
+        let hamburg = Some([9.7, 53.4, 10.3, 53.7]);
+        let lat_first = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[53.55,9.99]}}]}"#;
+        let (turned, _, said) = place_answer_within(lat_first.as_bytes().to_vec(), &lonlat, hamburg, usize::MAX);
+        assert_eq!((first(&turned), said), (9.99, None));
+        let (kept, _, said) = place_answer_within(lat_first.as_bytes().to_vec(), &lonlat, hamburg, 1);
+        assert_eq!((kept.as_slice(), said), (lat_first.as_bytes(), Some(Assumed::TooLargeToTurn)));
+    }
+
     /// A WFS or ArcGIS answer asked in a projected system is read in it (#2032): named when it
     /// isn't, turned round when written north first, and read as longitude/latitude when the
     /// server answered in it anyway; an answer naming another system is left to it. Judged
@@ -6564,7 +6953,7 @@ mod tests {
                     let a = if pages.next_url().contains("/query") { page.clone() } else { layer.to_vec() };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -6647,6 +7036,46 @@ mod tests {
             }
         };
         assert_eq!((ds.features.len(), ds.coord_crs()), (2, lv95));
+        // A page naming the system asked for and one naming none, both in it, either way round:
+        // joined in it, and the one naming none isn't said to be read as longitude/latitude.
+        let asked_or_none = |id: u64, named: bool, more: bool| {
+            let mut parts = vec![number(7, 0)];
+            if named {
+                parts.push(message(8, &number(1, 2056)));
+            }
+            parts.extend([transform(false, 1.0, 0.0, 0.0), field("OBJECTID", 6)]);
+            if more {
+                parts.push(number(9, 1));
+            }
+            parts.push(feature(&[uint(id), geometry(&[], &[2_600_000, 1_200_000])]));
+            answer(&parts)
+        };
+        for first_named in [false, true] {
+            let mut step = begin_with_pbf(query, 100);
+            let (ds, report, note) = loop {
+                match step {
+                    Step::Fetch(pages) => {
+                        let url = pages.next_url().to_string();
+                        let a = if !url.contains("/query") {
+                            paged.to_vec()
+                        } else if url.contains("resultOffset=1") {
+                            asked_or_none(2, !first_named, false)
+                        } else {
+                            asked_or_none(1, first_named, true)
+                        };
+                        step = (*pages).land(Ok(a));
+                    }
+                    Step::Decoded(ds, report, note) => break (*ds, *report, note),
+                    other => panic!("{other:?}"),
+                }
+            };
+            assert_eq!((ds.features.len(), ds.coord_crs(), ds.crs), (2, lv95, Some(lv95)), "first named: {first_named}: {note:?}");
+            assert!(note.as_deref().is_none_or(|n| !n.contains("another coordinate system")), "{note:?}");
+            assert!(!report.messages.iter().any(|m| m.contains("longitude/latitude")), "{:?}", report.messages);
+            for f in ds.features.iter() {
+                assert_eq!(f.geometry, Some(crate::Geometry::Point(crate::Coord::new(2_600_000.0, 1_200_000.0))));
+            }
+        }
         // Two pages with positions: one naming WGS 84, one LV03; and two naming none, one in
         // degrees, one not. Each pair stops after its first page, as read alone.
         let page_at = |id: u64, code: Option<u64>, x: i64, y: i64, more: bool| {
@@ -6733,7 +7162,7 @@ mod tests {
                     };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -6762,7 +7191,7 @@ mod tests {
                     let a = if pages.next_url().contains("/query") { bad_wkt.clone() } else { layer.to_vec() };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -6781,7 +7210,7 @@ mod tests {
                     let a = if pages.next_url().contains("/query") { degrees.clone() } else { layer.to_vec() };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -6809,23 +7238,227 @@ mod tests {
     }
 
     #[test]
+    fn addresses_read_page_by_page_say_when_an_answer_added_as_it_came_is_cut() {
+        let arcgis = "https://x.org/arcgis/rest/services/A/FeatureServer/2/query?where=1%3D1&f=geojson";
+        let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=application%2Fjson";
+        // Its default format, GML, isn't read in pages.
+        let gml = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a";
+        let legacy = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a";
+        let items = "https://x.org/collections/a/items?f=json";
+        for url in [arcgis, wfs, items, "https://x.org/collections/a/items", "https://x.org/collections/a/items?f=application%2Fgeo%2Bjson"]
+        {
+            assert!(pageable(url), "{url}");
+        }
+        // Neither a query asking for a window of its own, which is read as asked, nor WFS 1.x,
+        // which has no offset pages, is offered more than it would read.
+        let windowed = format!("{arcgis}&resultRecordCount=2");
+        for url in [
+            "https://x.org/a.geojson",
+            "https://x.org/a.csv",
+            "",
+            "not an address",
+            "https://x.org/query?f=geojson",
+            // Items asked for in another format aren't read in pages.
+            "https://x.org/collections/a/items?f=csv",
+            &windowed,
+            legacy,
+            gml,
+        ] {
+            assert!(!pageable(url), "{url}");
+        }
+        let cut = br#"{"type":"FeatureCollection","features":[],"properties":{"exceededTransferLimit":true}}"#;
+        let whole = br#"{"type":"FeatureCollection","features":[]}"#;
+        let said = unread_pages(arcgis, cut).unwrap();
+        assert!(said.contains("record limit") && said.contains("layer.addUrl with \"allPages\": true"), "{said}");
+        assert_eq!(unread_pages(arcgis, whole), None);
+        // An address that can't be paged says nothing, as before.
+        assert_eq!(unread_pages("https://x.org/a.geojson", cut), None);
+        // A query with a window of its own is read as asked: the cut is said, with no way to
+        // read more that it wouldn't follow.
+        let counted = format!("{wfs}&COUNT=2");
+        let startindex = format!("{wfs}&STARTINDEX=2");
+        for url in [windowed.as_str(), legacy, &counted, &startindex] {
+            assert!(!pageable(url), "{url}");
+            let said = unread_pages(url, cut).unwrap();
+            assert!(said.contains("record limit") && !said.contains("allPages"), "{url}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_wfs_answer_added_as_it_came_says_a_shortfall_only_its_total_shows() {
+        let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=json";
+        let counted = format!("{wfs}&COUNT=2");
+        let legacy = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a&MAXFEATURES=2";
+        let of = |total: &str| format!(r#"{{"type":"FeatureCollection",{total}"features":[{{"id":1}},{{"id":2}}]}}"#).into_bytes();
+        for total in [r#""totalFeatures":3,"#, r#""numberMatched":3,"#] {
+            for url in [wfs, &counted, legacy] {
+                let said = unread_pages(url, &of(total)).unwrap_or_else(|| panic!("{url} {total}"));
+                assert!(said.contains("2 of 3 WFS features read"), "{url}: {said}");
+                assert_eq!(said.contains("allPages"), url == wfs, "{url}: {said}");
+            }
+        }
+        // As many as the total, or a total that isn't a number, is whole.
+        for total in [r#""totalFeatures":2,"#, r#""totalFeatures":"unknown","#, ""] {
+            assert_eq!(unread_pages(&counted, &of(total)), None, "{total}");
+        }
+        // WFS 1.x with no total, as many as it asked for at most: it may be cut, as the paged
+        // reader says.
+        let said = unread_pages(legacy, &of("")).unwrap();
+        assert!(said.contains("requested limit of 2 was reached"), "{said}");
+        // Another service's total isn't judged by this rule.
+        assert_eq!(unread_pages("https://x.org/collections/a/items", &of(r#""totalFeatures":3,"#)), None);
+    }
+
+    #[test]
+    fn a_cut_answer_is_judged_by_its_top_level_members() {
+        let arcgis = "https://x.org/arcgis/rest/services/A/FeatureServer/2/query?where=1%3D1&f=json";
+        let counted = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=json&COUNT=2";
+        let items = "https://x.org/collections/a/items";
+        let pad = "x".repeat(70 * 1024);
+        let rows = r#""features":[{"id":1},{"id":2}]"#;
+        let said = |url: &str, members: String| unread_pages(url, format!("{{{members}}}").as_bytes());
+        // Totals count wherever they sit, between large members too.
+        for total in [r#""totalFeatures":3"#, r#""numberMatched":3"#] {
+            let note = said(counted, format!(r#""a":"{pad}",{total},"b":"{pad}",{rows}"#)).unwrap_or_else(|| panic!("{total}"));
+            assert!(note.contains("2 of 3 WFS features read"), "{note}");
+        }
+        assert_eq!(said(counted, format!(r#""a":"{pad}","totalFeatures":2,"b":"{pad}",{rows}"#)), None);
+        // An ArcGIS flag after a large member, and a next link however it is spaced.
+        let note = said(arcgis, format!(r#""fields":"{pad}","exceededTransferLimit":true,"features":["{pad}"]"#)).unwrap();
+        assert!(note.contains("record limit") && note.contains("allPages"), "{note}");
+        let note =
+            said(items, format!(r#""links" : [ {{ "rel" : "next", "href" : "https://x.org/collections/a/items?offset=2" }} ], {rows}"#))
+                .unwrap();
+        assert!(note.contains("one page") && note.contains("allPages"), "{note}");
+        // A feature's own attributes of those names say nothing of the answer.
+        for attributes in [
+            r#""exceededTransferLimit":true"#,
+            r#""numberMatched":9,"numberReturned":1,"totalFeatures":9"#,
+            r#""links":[{"rel":"next","href":"https://x.org/n"}]"#,
+        ] {
+            for url in [arcgis, counted, items] {
+                let one = format!(r#""features":[{{"type":"Feature","properties":{{{attributes}}}}}]"#);
+                assert_eq!(said(url, one), None, "{url} {attributes}");
+            }
+        }
+        // An ArcGIS query is offered pages only in a format they can be read in.
+        let query = "https://x.org/arcgis/rest/services/A/FeatureServer/2/query?where=1%3D1";
+        for f in ["json", "pjson", "geojson", "pbf", "GeoJSON"] {
+            assert!(pageable(&format!("{query}&f={f}")), "{f}");
+        }
+        for url in [query.to_string(), format!("{query}&f=html"), format!("{query}&f=kmz")] {
+            assert!(!pageable(&url), "{url}");
+            let note = unread_pages(&url, br#"{"exceededTransferLimit":true,"features":[]}"#).unwrap();
+            assert!(!note.contains("allPages"), "{note}");
+        }
+    }
+
+    #[test]
+    fn any_next_link_says_a_cut_and_the_wfs_1_reader_counts_as_it_did() {
+        // A next link paging wouldn't follow (another format, no address) still says more is there,
+        // with no way to read it advised.
+        for link in [r#"{"rel":"next","type":"text/html","href":"https://x.org/n"}"#, r#"{"rel":"next"}"#] {
+            let answer = format!(r#"{{"links":[{link}],"features":[]}}"#);
+            let said = unread_pages("https://x.org/collections/a/items", answer.as_bytes()).unwrap_or_else(|| panic!("{link}"));
+            assert!(said.contains("one page") && !said.contains("allPages"), "{said}");
+        }
+        // The service path's WFS 1.x reader judges by `totalFeatures` and `MAXFEATURES` only.
+        let url = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a&MAXFEATURES=1";
+        let answer = br#"{"type":"FeatureCollection","numberMatched":1,"features":[{"id":1}]}"#.to_vec();
+        let Step::Done(_, note) = read_first(url, answer, 100, None) else { panic!("a WFS 1.x answer without a next link is done") };
+        assert!(note.is_some_and(|n| n.contains("requested limit of 1 was reached")));
+    }
+
+    #[test]
+    fn an_items_answer_short_of_its_matched_count_says_so_without_number_returned() {
+        let items = "https://x.org/collections/a/items?f=json";
+        // With no next link, paging reads no more than this answer: none is advised.
+        let said = unread_pages(items, br#"{"numberMatched":3,"features":[{"id":1},{"id":2}]}"#).unwrap();
+        assert!(said.contains("2 of its 3 features") && !said.contains("allPages"), "{said}");
+        let linked = br#"{"numberMatched":3,"links":[{"rel":"next","href":"https://x.org/collections/a/items?offset=2"}],"features":[{"id":1},{"id":2}]}"#;
+        assert!(unread_pages(items, linked).unwrap().contains("allPages"));
+        // A WFS count asked for is no cut.
+        let hits = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=json&RESULTTYPE=hits";
+        assert_eq!(unread_pages(hits, br#"{"numberMatched":5,"numberReturned":0,"features":[]}"#), None);
+        assert_eq!(unread_pages(items, br#"{"numberMatched":2,"features":[{"id":1},{"id":2}]}"#), None);
+        // With no features to count, nothing is claimed.
+        assert_eq!(unread_pages(items, br#"{"numberMatched":3}"#), None);
+    }
+
+    #[test]
     fn partial_answers_pointed_out() {
+        let url = "https://x.org/collections/a/items";
+        let said = |bytes: &[u8]| answer_cut(url, bytes);
         assert!(
-            partial_note(br#"{"type":"FeatureCollection","features":[],"properties":{"exceededTransferLimit":true}}"#)
+            said(br#"{"type":"FeatureCollection","features":[],"properties":{"exceededTransferLimit":true}}"#)
                 .is_some_and(|n| n.contains("record limit"))
         );
         assert!(
-            partial_note(br#"{"type":"FeatureCollection","numberMatched": 25000, "numberReturned":10000,"features":[]}"#)
+            said(br#"{"type":"FeatureCollection","numberMatched": 25000, "numberReturned":10000,"features":[]}"#)
                 .is_some_and(|n| n.contains("10000 of its 25000"))
         );
-        assert!(partial_note(br#"{"type":"FeatureCollection","features":[],"links":[{"rel":"next","href":"x"}]}"#).is_some());
-        assert!(
-            partial_note(
-                br#"{"type":"FeatureCollection","numberMatched":3,"numberReturned":3,"features":[],"exceededTransferLimit":false}"#
-            )
-            .is_none()
+        assert!(said(br#"{"type":"FeatureCollection","features":[],"links":[{"rel":"next","href":"x"}]}"#).is_some());
+        assert_eq!(
+            said(br#"{"type":"FeatureCollection","numberMatched":3,"numberReturned":3,"features":[],"exceededTransferLimit":false}"#),
+            None
         );
-        assert!(partial_note(b"").is_none());
+        assert_eq!(said(b""), None);
+        // A repeated member counts by its last value, as the reader that adds the features keeps it.
+        let repeated = br#"{"numberMatched":1,"features":[],"numberMatched":25,"numberReturned":1,"features":[{"id":1}]}"#;
+        assert!(said(repeated).is_some_and(|n| n.contains("1 of its 25")), "{:?}", said(repeated));
+        // Joined pages keep the first page's `totalFeatures`: their reader says a shortfall itself.
+        let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a&MAXFEATURES=1";
+        assert_eq!(answer_cut(wfs, br#"{"totalFeatures":3,"features":[{"id":1}]}"#), None);
+    }
+
+    #[test]
+    fn a_cut_gml_answer_is_judged_by_its_root() {
+        let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a";
+        let legacy = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a&MAXFEATURES=10";
+        let root = |attributes: &str| format!(r#"<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0" {attributes}/>"#);
+        let next = r#"next="https://x.org/n""#;
+        let cases = [
+            (wfs, r#"numberMatched="25" numberReturned="2""#.to_string(), Some("2 of its 25 features")),
+            (wfs, format!(r#"numberMatched="25" numberReturned="2" {next}"#), Some("2 of its 25 features")),
+            // A count written with character references is the same count.
+            (wfs, r#"numberMatched="&#50;5" numberReturned="2""#.to_string(), Some("2 of its 25 features")),
+            (legacy, r#"numberOfFeatures="&#x31;0""#.to_string(), Some("requested limit of 10 was reached")),
+            (wfs, r#"numberMatched="2" numberReturned="2""#.to_string(), None),
+            (wfs, r#"numberMatched="0" numberReturned="0""#.to_string(), None),
+            (wfs, format!(r#"numberMatched="unknown" numberReturned="2" {next}"#), Some("one page")),
+            (wfs, r#"numberMatched="unknown" numberReturned="2""#.to_string(), None),
+            (legacy, r#"numberOfFeatures="10""#.to_string(), Some("requested limit of 10 was reached")),
+            (legacy, r#"numberOfFeatures="5""#.to_string(), None),
+        ];
+        for (url, attributes, expected) in cases {
+            let plain = root(&attributes);
+            for answer in [
+                plain.clone(),
+                format!("<?xml version=\"1.0\"?>\n<!-- a server -->\n{plain}"),
+                format!("\u{feff}<?xml version=\"1.0\"?>{plain}"),
+            ] {
+                for said in [unread_pages(url, answer.as_bytes()), answer_cut(url, answer.as_bytes())] {
+                    match expected {
+                        Some(part) => {
+                            assert!(said.as_ref().is_some_and(|n| n.contains(part) && !n.contains("allPages")), "{answer}: {said:?}")
+                        }
+                        None => assert_eq!(said, None, "{answer}"),
+                    }
+                }
+            }
+        }
+        // A root past the answer's first 64 KiB is read all the same.
+        let late = format!("<?xml version=\"1.0\"?><!--{}-->{}", "x".repeat(200 * 1024), root(r#"numberMatched="25" numberReturned="2""#));
+        assert!(unread_pages(wfs, late.as_bytes()).is_some_and(|n| n.contains("2 of its 25 features")));
+        assert!(answer_cut(wfs, late.as_bytes()).is_some());
+        // Another root, broken XML and an address that asks no service say nothing.
+        for answer in [r#"<other numberMatched="25" numberReturned="2"/>"#, "<wfs:FeatureCollection numberMatched=", "<", "<!--"] {
+            assert_eq!(unread_pages(wfs, answer.as_bytes()), None, "{answer}");
+        }
+        let cut = root(r#"numberMatched="25" numberReturned="2""#);
+        assert_eq!(unread_pages("https://x.org/a.gml", cut.as_bytes()), None);
+        assert_eq!(unread_pages(&format!("{wfs}&RESULTTYPE=hits"), cut.as_bytes()), None);
+        assert_eq!(answer_cut(&format!("{wfs}&RESULTTYPE=hits"), cut.as_bytes()), None);
     }
 
     /// A WFS server can cap a page without linking to the next one (#1262).
@@ -6853,6 +7486,33 @@ mod tests {
         </xsd:sequence></xsd:complexType>
         <xsd:element name="roads" type="roadsType"/>
     </xsd:schema>"#;
+
+    /// A feature description with space or a byte order mark before its root is read as one
+    /// without: the retry in sort order still runs.
+    #[test]
+    fn a_wfs_schema_with_leading_space_still_sorts_the_retry() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
+        let first = br#"{"features":[{"id":"roads.tmp-9","properties":{"record_number":"9"}},{"id":"roads.tmp-2","properties":{"record_number":"2"}}]}"#;
+        for lead in ["\n  ", "\u{feff}", "\u{feff}\n "] {
+            let spaced = [lead.as_bytes(), WFS_SORT_SCHEMA].concat();
+            let sorted_first = br#"{"features":[{"id":"roads.tmp-1","properties":{"record_number":1}},{"id":"roads.tmp-2","properties":{"record_number":2}}]}"#;
+            let sorted_next = br#"{"features":[{"id":"roads.tmp-9","properties":{"record_number":3}}]}"#;
+            let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+                match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                    (Some("DescribeFeatureType"), None, None) => Ok(spaced.clone()),
+                    (_, None, None) => Ok(br#"<FeatureCollection numberMatched="3"/>"#.to_vec()),
+                    (_, Some("2"), None) => Err("http status: 400".into()),
+                    (_, Some("0"), Some("record_number")) => Ok(sorted_first.to_vec()),
+                    (_, Some("2"), Some("record_number")) => Ok(sorted_next.to_vec()),
+                    _ => panic!("unexpected request: {next}"),
+                }
+            });
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["roads.tmp-1", "roads.tmp-2", "roads.tmp-9"], "{lead:?}: {note:?}");
+            assert_eq!(note, None);
+        }
+    }
 
     /// A server without a natural order needs the same explicit sort from offset zero onward.
     #[test]
@@ -6943,7 +7603,11 @@ mod tests {
                 ),
                 "the first sorted page had a missing or unusable sort value",
             ),
-            (None, Err("cannot read https://wfs.example.org/private-path"), "the first sorted page couldn't be read;"),
+            (
+                None,
+                Err("cannot read https://wfs.example.org/private-path"),
+                "the first sorted page couldn't be read (its cause isn't shown, as it holds the address);",
+            ),
         ] {
             let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
                 match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
@@ -7114,7 +7778,7 @@ mod tests {
             ("http status: 500", " (http status: 500)"),
             ("http status: 500: https://wfs.example.org/private-path", " (HTTP 500)"),
             ("the request timed out", " (the request timed out)"),
-            ("cannot read https://wfs.example.org/private-path", ""),
+            ("cannot read https://wfs.example.org/private-path", HIDDEN_CAUSE),
             ("https://wfs.example.org/private-path: that address is never fetched", " (that address is never fetched)"),
         ] {
             let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
@@ -7153,7 +7817,10 @@ mod tests {
             assert_eq!(page_error_detail(&error), format!(" ({reason})"), "{text}");
             assert_eq!(page_error_detail(&format!("untrusted prefix {error}")), format!(" ({reason})"));
         }
-        assert_eq!(page_error_detail("https://example.invalid/private-path: other text"), "");
+        // A cause that holds the address: that there is one is said, never the address.
+        let hidden = page_error_detail("https://example.invalid/private-path: other text");
+        assert_eq!(hidden, HIDDEN_CAUSE);
+        assert!(!hidden.contains("example.invalid") && !hidden.contains("private-path"), "{hidden}");
     }
 
     /// The caller's sort stays in the feature requests, and hits never add an inferred sort.
@@ -7531,7 +8198,7 @@ mod tests {
         assert_eq!((ids(&joined), note), (vec![0, 1, 2, 3, 4, 5], None));
         let v: serde_json::Value = serde_json::from_slice(&joined).unwrap();
         assert!(v["type"] == "FeatureCollection" && v.get("links").is_none() && v.get("numberMatched").is_none());
-        assert!(partial_note(&joined).is_none());
+        assert!(answer_cut(url, &joined).is_none());
         let (joined, note) = join_pages(url, page(0, Some("items?page=1")), 3, &mut get);
         assert_eq!(ids(&joined), [0, 1, 2]);
         assert!(note.is_some_and(|n| n.contains("first 3 features")));
@@ -7817,7 +8484,7 @@ mod tests {
         let blank = |ids: &[u64]| {
             let mut p = page(ids, lonlat, point);
             let i = p.object_id_field.unwrap();
-            p.dataset.features[0].attrs[i] = crate::Value::Null;
+            p.dataset.features.set_value(0, i, crate::Value::Null);
             p
         };
         let Step::Fetch(first) = fresh().join_page(blank(&[0, 1])) else { panic!("the first page") };
@@ -7972,7 +8639,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&joined).unwrap();
         assert_eq!(v["type"], "FeatureCollection");
         assert!(v.pointer("/properties/exceededTransferLimit").is_none());
-        assert!(partial_note(&joined).is_none());
+        assert!(answer_cut(query, &joined).is_none());
         // A layer under its record limit: its description and one page.
         let mut asked = Vec::new();
         let answer = server(layer(r#", "maxRecordCount": 5"#));
@@ -8022,7 +8689,7 @@ mod tests {
             let (joined, note) = join_pages(query, page(0, 2), 100, |u| answer(&mut asked, u));
             assert_eq!((joined, note), (page(0, 2), None));
             assert_eq!(asked.len(), 1);
-            assert!(partial_note(&page(0, 2)).is_some_and(|n| n.contains("record limit")));
+            assert!(answer_cut(query, &page(0, 2)).is_some_and(|n| n.contains("record limit")));
         }
         // A server that ignores `resultOffset` sends its first page again: not read twice.
         let (joined, note) =
@@ -9910,7 +10577,10 @@ mod tests {
         assert_eq!(literal(r"100%_a\b"), r"%100\%\_a\\b%");
         assert_eq!(literal("a\u{7}b\u{FFFF}c"), "%abc%");
         assert_eq!(literal(&"é".repeat(250)), format!("%{}%", "é".repeat(200)));
-        assert_eq!(search_words(" a\tb "), ("ab".to_string(), 1, 0));
+        // A tab or line break keeps the words apart; another control character is left out.
+        assert_eq!(search_words(" a\tb\nc "), ("a b c".to_string(), 0, 0));
+        assert_eq!(search_words("a\u{0B}b\u{0C}c\u{85}d"), ("a b c d".to_string(), 0, 0));
+        assert_eq!(search_words("a\u{7}b"), ("ab".to_string(), 1, 0));
         assert_eq!(search_words(&"é".repeat(250)), ("é".repeat(200), 0, 50));
         assert_eq!(search_words("solos"), ("solos".to_string(), 0, 0));
 
@@ -10136,5 +10806,24 @@ mod tests {
         assert_eq!(s.layers.len(), MAX_LISTED_LAYERS + 1);
         assert_eq!(s.listed, Some(MAX_LISTED_LAYERS));
         assert!(!s.notes.iter().any(|n| n.contains(PAST_READ_LIMIT)), "{:?}", s.notes);
+    }
+
+    #[test]
+    fn linked_pages_stop_on_endless_empty_next_chain() {
+        let url = "https://api.example.org/collections/a/items?page=0";
+        let empty = |next: usize| {
+            format!(
+                r#"{{"type":"FeatureCollection","features":[],"links":[{{"rel":"next","type":"application/geo+json","href":"items?page={next}"}}]}}"#
+            )
+            .into_bytes()
+        };
+        let mut calls = 0usize;
+        let (_joined, note) = join_pages(url, empty(1), 100, |_u| {
+            calls += 1;
+            assert!(calls <= MAX_EMPTY_LINKED_PAGES * 2, "linked paging did not stop on endless empty next links");
+            Ok(empty(calls + 1))
+        });
+        assert!(calls <= MAX_EMPTY_LINKED_PAGES, "expected cutoff after consecutive empty pages, got {calls} fetches");
+        assert!(note.is_some_and(|n| n.contains("empty pages")), "missing empty-page stop notice");
     }
 }

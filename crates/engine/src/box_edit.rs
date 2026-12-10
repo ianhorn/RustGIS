@@ -163,7 +163,7 @@ impl Session {
     /// Only unchanged boxes constructed in this session get constrained handles. Imported
     /// polygons and boxes whose vertices were independently edited are never silently refitted.
     pub fn box_spec(&self, layer: u32, row: usize) -> Option<BoxSpec> {
-        let g = self.map().layer(layer)?.dataset.features.get(row)?.geometry.as_ref()?;
+        let g = self.map().layer(layer)?.dataset.features.geometry(row)?;
         self.constructions.get(Cache::key(self, layer, row)?, g).and_then(|r| r.spec.box_spec().cloned())
     }
 }
@@ -219,6 +219,11 @@ fn parsed(p: &Value, previous_frame: Option<&Frame>) -> Result<BoxSpec, String> 
 fn row(p: &Value) -> Result<usize, String> {
     p.get("row").and_then(Value::as_u64).and_then(|r| usize::try_from(r).ok()).ok_or_else(|| "row is required".into())
 }
+pub(crate) fn prospective(s: &Session, p: &Value) -> Result<Geometry, String> {
+    let id = s.layer_id(p)?;
+    check_layer(s, id)?;
+    parsed(p, None)?.built()?.stored(s, id)
+}
 pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     reject_table(p)?;
     let id = s.layer_id(p)?;
@@ -244,7 +249,7 @@ pub(crate) fn remember(s: &mut Session, id: u32, row: usize, spec: BoxSpec) -> R
     if key.3 == u64::MAX {
         return Err("feature IDs have reached their limit; create a fresh layer for boxes".into());
     }
-    let g = s.map().layer(id).and_then(|l| l.dataset.features.get(row)?.geometry.clone()).ok_or("box geometry is missing")?;
+    let g = s.map().layer(id).and_then(|l| l.dataset.features.geometry(row)).cloned().ok_or("box geometry is missing")?;
     if !spec.built()?.as_stored(s, id, &g)? {
         return Err("an edit rule changed the box geometry".into());
     }
@@ -258,7 +263,7 @@ pub(crate) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     let row = row(p)?;
     let key = Cache::key(s, id, row).ok_or("no such feature")?;
-    let g = s.map().layer(id).and_then(|l| l.dataset.features.get(row)).and_then(|f| f.geometry.as_ref()).ok_or("missing box geometry")?;
+    let g = s.map().layer(id).and_then(|l| l.dataset.features.geometry(row)).ok_or("missing box geometry")?;
     let before = s
         .constructions
         .get(key, g)
@@ -654,7 +659,7 @@ mod tests {
         let b = spec();
         assert!(s.run("edit.addBox", &json!({"box":b,"attributes":{"missing":"lost"}})).is_err());
         assert!(s.map().layer(id).unwrap().dataset.features.is_empty());
-        s.map_mut().layer_mut(id).unwrap().dataset.features.push(rustgis_data::Feature {
+        s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(rustgis_data::Feature {
             id: u64::MAX,
             geometry: Some(b.geometry().unwrap()),
             attrs: vec![],

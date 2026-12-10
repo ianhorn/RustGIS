@@ -101,7 +101,7 @@ fn postgis_lv95_live() {
     }
     let baseline = s.map().layer(id).unwrap().dataset.features.clone();
     if let Some(pg) = s.map_mut().layer_mut(id).unwrap().postgis.as_mut() {
-        pg.versions = rustgis_map::source::versions_of(&baseline, &pg.versions, &Default::default());
+        pg.versions = rustgis_map::source::versions_of(baseline.rows(), &pg.versions, &Default::default());
     }
     let before = text(&mut db, 2);
     s.run("edit.setValue", &json!({"layer": "T", "row": row_of(&s, 2), "field": "name", "value": "Thoune"})).unwrap();
@@ -123,7 +123,7 @@ fn postgis_lv95_live() {
     }
     let baseline = s.map().layer(id).unwrap().dataset.features.clone();
     if let Some(pg) = s.map_mut().layer_mut(id).unwrap().postgis.as_mut() {
-        pg.versions = rustgis_map::source::versions_of(&baseline, &pg.versions, &Default::default());
+        pg.versions = rustgis_map::source::versions_of(baseline.rows(), &pg.versions, &Default::default());
     }
     let bytes = |db: &mut postgres::Client, id: i32| -> String {
         db.query_one(
@@ -211,9 +211,8 @@ fn a_geopackage_edit_session_works_in_the_tables_own_system() {
         let l = s.map_mut().layer_mut(id).unwrap();
         l.dataset = rustgis_data::io::project(&l.dataset, Crs::LonLat).unwrap();
         l.touch_geometry();
-        let features: Vec<_> = l.dataset.features.iter().cloned().collect();
         if let Some(g) = l.gpkg.as_mut() {
-            g.versions = rustgis_map::source::versions_of(&features, &g.versions, &Default::default());
+            g.versions = rustgis_map::source::versions_of(l.dataset.features.rows(), &g.versions, &Default::default());
         }
     }
     s.run("edit.setValue", &json!({"layer": "T", "row": row_of(&s, 2), "field": "name", "value": "Thoune"})).unwrap();
@@ -250,12 +249,11 @@ fn a_geopackage_layer_held_in_a_third_system_saves_twice_in_place() {
         let l = s.map_mut().layer_mut(id).unwrap();
         l.dataset = rustgis_data::io::project(&l.dataset, utm).unwrap();
         l.touch_geometry();
-        let features: Vec<_> = l.dataset.features.iter().cloned().collect();
         if let Some(g) = l.gpkg.as_mut() {
-            g.versions = rustgis_map::source::versions_of(&features, &g.versions, &Default::default());
+            g.versions = rustgis_map::source::versions_of(l.dataset.features.rows(), &g.versions, &Default::default());
         }
-        let Some(Geometry::Point(c)) = features[0].geometry.clone() else { panic!() };
-        c
+        let Some(Geometry::Point(c)) = l.dataset.features.geometry(0) else { panic!() };
+        *c
     };
     let blob = || -> Vec<u8> {
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -273,6 +271,49 @@ fn a_geopackage_layer_held_in_a_third_system_saves_twice_in_place() {
         assert_eq!(l.dataset.features.iter().next().unwrap().geometry, Some(Geometry::Point(in_utm)), "{name}");
         assert_eq!(blob(), bern, "{name}: the table keeps it as stored");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new feature of a GeoPackage layer held in a third system with a coordinate that isn't a
+/// number is named as one on save, not as "row new".
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_geopackage_save_names_a_new_feature_as_one() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value, raster::Crs};
+    let dir = std::env::temp_dir().join(format!("rustgis-held-gpkg-unread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("towns.gpkg");
+    let lv95 = Crs::from_epsg(2056).unwrap();
+    let utm = Crs::from_epsg(32632).unwrap();
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push(Some(Geometry::Point(Coord::new(2_600_000.123, 1_200_000.456))), vec![Value::Text("Bern".into())]);
+    ds.push(Some(Geometry::Point(Coord::new(2_601_000.0, 1_201_000.0))), vec![Value::Text("Thun".into())]);
+    ds.crs = Some(lv95);
+    ds.held_in = lv95;
+    rustgis_data::io::write_path_in(&ds, &path, lv95).unwrap();
+    let load = |s: &mut Session| {
+        let loaded = s.run("gpkg.addLayer", &json!({"path": path, "table": "towns", "name": "T"})).unwrap();
+        let id = loaded["layer"].as_u64().unwrap() as u32;
+        s.map_mut().editing.settings.enabled = true;
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.dataset = rustgis_data::io::project(&l.dataset, utm).unwrap();
+        l.touch_geometry();
+        if let Some(g) = l.gpkg.as_mut() {
+            g.versions = rustgis_map::source::versions_of(l.dataset.features.rows(), &g.versions, &Default::default());
+        }
+        id
+    };
+    // A new feature whose coordinate isn't a number.
+    let mut s = Session::new(Project::default());
+    let id = load(&mut s);
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.dataset.push(Some(Geometry::Point(Coord::new(f64::NAN, 5_000_000.0))), vec![Value::Text("Nowhere".into())]);
+        l.touch_geometry();
+    }
+    let e = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap_err();
+    assert!(e.contains("a new feature: its geometry has a coordinate that isn't a number") && !e.contains("row new"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

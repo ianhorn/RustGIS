@@ -32,6 +32,8 @@ mod assistant;
 mod copies;
 mod edit;
 mod form;
+#[cfg(all(test, target_os = "linux"))]
+mod layout_reach;
 mod photos;
 mod track;
 
@@ -113,6 +115,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
     let shown = sheet(&ctx);
     // Each position the shell reported goes to the average and the track being taken; while a
     // track is being recorded, positions keep coming with the app out of sight.
+    follow_capture(app, &ctx);
     track::take(app, &ctx);
     // What Remove Unused Copies found or removed, off the window's thread.
     copies::poll(app, &ctx);
@@ -124,7 +127,11 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
         let typed = std::mem::take(&mut app.typed);
         let typed = assistant::take_typed(app, &ctx, typed);
         let mut state = form(&ctx);
-        state.take_typed(app, typed);
+        if capture_waiting(&state) {
+            app.typed.extend(typed);
+        } else {
+            state.take_typed(app, typed);
+        }
         set_form(&ctx, state);
     }
     // With positioning off (Hide My Position, or Android ending it), an average being taken
@@ -154,16 +161,24 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
         track::set_field(&ctx, field);
     }
     // A track being recorded says so over the bar, with its Stop, whatever sheet is up.
-    if let Some(recording) = track::field(&ctx).track {
+    if let Some(recording) = track::recording(&ctx) {
         let margin = egui::Margin::symmetric(12, 0);
         egui::Panel::bottom("touch_track").exact_size(TARGET).frame(frame.inner_margin(margin)).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(track::track_text(&recording, app.locate)).size(14.0).color(t.text));
+                ui.label(
+                    RichText::new(if track::saving(&ctx) {
+                        tl!("Saving track…").to_string()
+                    } else {
+                        track::track_text(&recording, app.locate)
+                    })
+                    .size(14.0)
+                    .color(t.text),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action(ui, &t, tl!("Stop"), 88.0, true, true) {
+                    if action(ui, &t, tl!("Stop"), 88.0, true, !track::saving(&ctx)) {
                         stop_track(app, &ctx);
                     }
-                    if !app.locate && action(ui, &t, tl!("Resume"), 96.0, false, true) {
+                    if !track::saving(&ctx) && !app.locate && action(ui, &t, tl!("Resume"), 96.0, false, true) {
                         app.locate = true;
                     }
                 });
@@ -181,7 +196,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
             egui::ScrollArea::horizontal().show(ui, |ui| ui.horizontal_centered(|ui| app.background_status(ui)));
         });
     }
-    // The Assistant working with its sheet lowered: what it is doing, and Stop.
+    // The Assistant’s activity or Full access warning with its sheet closed.
     if assistant::strip_shown(app, &ctx) {
         let margin = egui::Margin::symmetric(12, 0);
         egui::Panel::bottom("touch_assistant_strip")
@@ -202,7 +217,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
                 MORE_ROWS
                     + if app.locate {
                         MORE_POSITION_ROWS
-                    } else if track::field(&ctx).track.is_some() {
+                    } else if track::recording(&ctx).is_some() {
                         1
                     } else {
                         0
@@ -219,9 +234,12 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
         let groups = if shown == Sheet::More { MORE_GROUPS } else { 0 };
         let wanted = (rows + 1) as f32 * (TARGET + spacing) + groups as f32 * (GROUP + spacing) + 2.0 * SHEET_MARGIN;
         let share = if ctx.egui_wants_keyboard_input() { TYPING_SHARE } else { SHEET_SHARE };
+        let available = ui.available_height();
         let height = match shown {
-            Sheet::Assistant => ui.available_height() * assistant::height(&ctx).share().max(share),
-            _ => wanted.min(ui.available_height() * share),
+            Sheet::Assistant => {
+                (available * assistant::height(&ctx).share().max(share)).max(assistant::minimum_sheet_height(spacing)).min(available)
+            }
+            _ => wanted.min(available * share),
         };
         let margin = egui::Margin::symmetric(8, SHEET_MARGIN as i8);
         egui::Panel::bottom("touch_sheet").resizable(false).exact_size(height).frame(frame.inner_margin(margin)).show(
@@ -237,7 +255,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
         let above = ui.available_rect_before_wrap();
-        // ModelBuilder, when it is up in the map's place, takes its own taps.
+        // Model Designer, when it is up in the map's place, takes its own taps.
         let map = !app.mb.shown();
         app.map_view(ui);
         // With a sheet up, a tap on the map above it lowers the sheet and does nothing to the
@@ -249,7 +267,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
             }
         }
         // Layers, at the map's top-right corner (where a desktop's zoom buttons are); on the bar
-        // while ModelBuilder, with its own buttons there, is in the map's place.
+        // while Model Designer, with its own buttons there, is in the map's place.
         // Not on a strip of map too short for it (a full sheet): it comes back as the sheet lowers.
         let room = above.height() >= TARGET + 16.0;
         if map && room && layers_button(ui, &t, above, shown == Sheet::Layers) {
@@ -262,7 +280,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
             position(app, &ui.painter().with_clip_rect(map), fix, &t);
         }
         // The track being recorded, as it grows.
-        if let (Some(recording), Some((map, _))) = (track::field(&ctx).track, app.map.view_rect) {
+        if let (Some(recording), Some((map, _))) = (track::recording(&ctx), app.map.view_rect) {
             let painter = ui.painter().with_clip_rect(map);
             // One line for each run of points the view shows (a point behind the globe breaks it,
             // as do a break in the track and a step across the antimeridian, which would be drawn
@@ -341,6 +359,10 @@ fn pinched(ui: &Ui) -> bool {
 
 /// Starts recording a track, turning the device's position on when it is off.
 fn start_track(app: &mut RustGisApp, ctx: &egui::Context) {
+    if track::saving(ctx) {
+        app.session.notify(tl!("Wait for the track to save or press Cancel first."), true);
+        return;
+    }
     let mut state = track::field(ctx);
     state.track = Some(track::Track::new());
     track::set_field(ctx, state);
@@ -352,10 +374,20 @@ fn start_track(app: &mut RustGisApp, ctx: &egui::Context) {
 /// being recorded, and that is said, so its positions aren't lost: Stop tries again. Says whether
 /// no track is being recorded now.
 fn stop_track(app: &mut RustGisApp, ctx: &egui::Context) -> bool {
+    if track::saving(ctx) {
+        return false;
+    }
     let mut state = track::field(ctx);
     let Some(recorded) = state.track.take() else { return true };
     track::set_field(ctx, state);
-    let Err(kept) = track::finish(app, recorded) else { return true };
+    let kept = match track::finish(app, recorded) {
+        Ok(Some(pending)) => {
+            track::keep_save(ctx, pending);
+            return false;
+        }
+        Ok(None) => return true,
+        Err(track) => track,
+    };
     let mut state = track::field(ctx);
     state.track = Some(kept);
     track::set_field(ctx, state);
@@ -418,7 +450,7 @@ fn cross(painter: &egui::Painter, at: egui::Pos2, t: &Tokens) {
 }
 
 /// The bar's buttons, in order: Add Data, Capture, the Assistant once it is set up, and More,
-/// with Layers first while ModelBuilder is in the place of the map, which has its button.
+/// with Layers first while Model Designer is in the place of the map, which has its button.
 fn bar_buttons(app: &RustGisApp) -> Vec<Sheet> {
     let mut buttons = Vec::with_capacity(5);
     if app.mb.shown() {
@@ -468,7 +500,10 @@ fn bar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, shown: Sheet) {
 /// up. Says whether it was tapped.
 fn layers_button(ui: &mut Ui, t: &Tokens, map: Rect, on: bool) -> bool {
     let rect = Rect::from_min_size(egui::pos2(map.max.x - TARGET - 8.0, map.min.y + 8.0), Vec2::splat(TARGET));
-    let response = ui.interact(rect, egui::Id::unique("touch_layers_button"), Sense::click()).on_hover_text(tl!("Layers"));
+    let response = ui.interact(rect, egui::Id::unique("touch_layers_button"), Sense::click());
+    // Painted, so named for screen readers (and tests).
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tl!("Layers")));
+    let response = response.on_hover_text(tl!("Layers"));
     let fill = if on {
         t.checked
     } else if response.is_pointer_button_down_on() {
@@ -486,6 +521,7 @@ fn layers_button(ui: &mut Ui, t: &Tokens, map: Rect, on: bool) -> bool {
 /// was tapped.
 fn bar_button(ui: &mut Ui, t: &Tokens, icon: &str, label: &str, on: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), BAR), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
     let response = response.on_hover_text(label);
     if on || response.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect.shrink(4.0), CornerRadius::same(8), if on { t.checked } else { t.pressed });
@@ -570,6 +606,7 @@ fn swiped(ui: &Ui, row: &egui::Response) -> Option<Swipe> {
 /// tapped.
 fn icon_button(ui: &mut Ui, t: &Tokens, icon: &str, hint: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(TARGET), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
     let response = response.on_hover_text(hint);
     if response.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect.shrink(4.0), CornerRadius::same(8), t.pressed);
@@ -585,7 +622,7 @@ enum Row {
     Tile(usize),
 }
 
-/// Whether the project has more than one view (maps, layouts and an open ModelBuilder) to switch
+/// Whether the project has more than one view (maps, layouts and an open Model Designer) to switch
 /// between.
 fn has_views(app: &RustGisApp) -> bool {
     app.session.project.maps.len() + app.session.project.layouts.len() + usize::from(app.mb.open) > 1
@@ -595,19 +632,19 @@ fn has_views(app: &RustGisApp) -> bool {
 enum View {
     Map,
     Layout,
-    /// ModelBuilder, left open with its model (by Back to the map, say).
+    /// Model Designer, left open with its model (by Back to the map, say).
     Model,
 }
 
 /// The project's views, to switch between them where the desktop's tab strip isn't drawn: a chip
-/// for each map, then each layout, then ModelBuilder while it is open, the one in view marked.
-/// Nothing with one map, no layout and no ModelBuilder.
+/// for each map, then each layout, then Model Designer while it is open, the one in view marked.
+/// Nothing with one map, no layout and no Model Designer.
 fn views(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if !has_views(app) {
         return;
     }
     let (project, layout) = (&app.session.project, app.session.active_layout);
-    // ModelBuilder, when it is up, covers every view: none is in view, so any chip leaves it.
+    // Model Designer, when it is up, covers every view: none is in view, so any chip leaves it.
     let covered = app.mb.shown();
     // Each view's name, what it is, and whether it is in view. Read first: a tap runs a command,
     // which changes them.
@@ -621,7 +658,7 @@ fn views(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if app.mb.open {
         // As the desktop's tab names it.
         let model = if app.mb.name.trim().is_empty() { tl!("Untitled model").to_string() } else { app.mb.name.trim().to_string() };
-        let name = rustgis_ui_egui::i18n::fmt("ModelBuilder: {name}", &[("name", &model)]);
+        let name = rustgis_ui_egui::i18n::fmt("Model Designer: {name}", &[("name", &model)]);
         views.push((name, View::Model, covered));
     }
     egui::ScrollArea::horizontal().id_salt("touch_views").show(ui, |ui| {
@@ -633,12 +670,12 @@ fn views(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if !ui.add(chip).clicked() || on {
                     continue;
                 }
-                // As the desktop's tab row does: the view chosen comes out from under ModelBuilder,
-                // and ModelBuilder's chip brings its model back as it was left, over the view now
-                // in sight (`ui.modelBuilder` with no name).
+                // As the desktop's tab row does: the view chosen comes out from under Model Designer,
+                // and Model Designer's chip brings its model back as it was left, over the view now
+                // in sight (`ui.modelDesigner` with no name).
                 app.mb.active = false;
                 match view {
-                    View::Model => run(app, "ui.modelBuilder", Value::Null),
+                    View::Model => run(app, "ui.modelDesigner", Value::Null),
                     View::Layout => run(app, "layout.activate", json!({"name": name})),
                     View::Map => {
                         if app.session.active_layout.is_some() {
@@ -657,7 +694,6 @@ fn views(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// acted on, and its last button zooms to it.
 fn layers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     heading(ui, t, tl!("Layers"));
-    views(app, ui, t);
     // Read first: a row's button runs a command, which changes the lists it is drawn from.
     let map = app.session.map();
     let active = app.session.active_layer;
@@ -666,11 +702,15 @@ fn layers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         map.layers.iter().map(|l| (Row::Layer(l.id), l.name.clone(), l.visible, active == Some(l.id))).collect();
     rows.extend(map.tiles.iter().enumerate().map(|(i, tile)| (Row::Tile(i), tile.name.clone(), tile.visible, picked == Some(i))));
     if rows.is_empty() {
+        views(app, ui, t);
         ui.label(RichText::new(tl!("This map has no layers yet. Add Data puts one on it.")).color(t.text_dim));
         ui.add_space(8.0);
         return;
     }
+    // The views scroll with the rows: on a phone on its side the sheet is short, and together they
+    // leave the list a finger's height at least.
     egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+        views(app, ui, t);
         for (row, name, visible, chosen) in rows {
             ui.horizontal(|ui| {
                 ui.set_min_height(TARGET);
@@ -690,6 +730,7 @@ fn layers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     }
                     // The name takes the room between the two buttons, cut short when it is long.
                     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TARGET), Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, chosen, &name));
                     if chosen {
                         ui.painter().rect_filled(rect, CornerRadius::same(6), t.checked);
                     }
@@ -712,6 +753,8 @@ fn layers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// An icon button that shows a state: drawn dim when `on` is false. Says whether it was tapped.
 fn toggle_button(ui: &mut Ui, t: &Tokens, icon: &str, hint: &str, on: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(TARGET), Sense::click());
+    // Named for what a tap does, which says the state too.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
     let response = response.on_hover_text(hint);
     if response.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect.shrink(4.0), CornerRadius::same(8), t.pressed);
@@ -731,6 +774,8 @@ fn toggle_button(ui: &mut Ui, t: &Tokens, icon: &str, hint: &str, on: bool) -> b
 /// next feature's fields (by field name), and the vertices placed so far of a line or polygon.
 #[derive(Clone, Default)]
 struct Form {
+    /// The draft stays here, frozen, until the feature's actual result arrives.
+    pending: rustgis_ui_egui::Slot<CaptureWrite>,
     /// The layer a chip chose; `None` follows the active layer. A layer is named here by its
     /// `Layer::instance_id`, not its id: ids start again in each map and each project, and a
     /// choice or a draft must never pass to another map's layer of the same id.
@@ -767,8 +812,99 @@ struct Form {
     ///
     /// [`Services::enter_text`]: rustgis_ui_egui::Services::enter_text
     entering: Option<Entering>,
+    /// The opening [`Form::entering`] replaced while it was still open: its last text can arrive
+    /// after the next field was opened, and still belongs in its own field.
+    replaced: Option<Entering>,
+    /// The id of a late opening whose text was said not to be kept: it is said once.
+    late_said: Option<String>,
     /// How many times the system's text field was opened: each opening's id is its own.
     entries: u64,
+}
+
+struct CaptureWrite {
+    done: rustgis_ui_egui::Slot<rustgis_ui_egui::Landed>,
+    layer: u32,
+    instance: u64,
+    opened: u64,
+    map: u64,
+    kind: GeometryType,
+    state: u64,
+    photos: Option<(String, bool, usize)>,
+}
+impl CaptureWrite {
+    fn current(&self, app: &RustGisApp) -> bool {
+        app.session.opened == self.opened
+            && app.session.map().instance_id() == self.map
+            && app.session.map().layer(self.layer).is_some_and(|l| l.instance_id() == self.instance)
+    }
+}
+fn capture_slot(ctx: &egui::Context) -> rustgis_ui_egui::Slot<CaptureWrite> {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Form>(egui::Id::unique("touch_capture")).pending.clone())
+}
+fn capture_waiting(form: &Form) -> bool {
+    form.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+}
+fn follow_capture(app: &mut RustGisApp, ctx: &egui::Context) {
+    let slot = capture_slot(ctx);
+    let answer = {
+        let mut pending = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let answer = pending.as_ref().and_then(|p| p.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+        answer.and_then(|answer| pending.take().map(|pending| (pending, answer)))
+    };
+    let Some((write, answer)) = answer else {
+        return;
+    };
+    let mut state = form(ctx);
+    if !std::sync::Arc::ptr_eq(&slot, &state.pending) {
+        return;
+    }
+
+    let current = write.current(app);
+    let saved = capture_completed(app, &write, answer);
+    if current && state.shown == Some(write.instance) {
+        if saved {
+            state.values.clear();
+            state.vertices.clear();
+            state.photos.clear();
+            state.entering = None;
+            // A replaced field's late text belongs to the saved feature, not the next one.
+            state.replaced = None;
+        } else {
+            // Selection may have moved while saving: retain this draft on its own layer.
+            state.layer = Some(write.instance);
+        }
+    }
+    set_form(ctx, state);
+}
+fn capture_completed(app: &mut RustGisApp, write: &CaptureWrite, answer: rustgis_ui_egui::Landed) -> bool {
+    if !write.current(app) {
+        return false;
+    }
+    if !matches!(answer, rustgis_ui_egui::Landed::Ran(Ok(_))) {
+        // An intervening edit may have used the new field; an older failure must keep it.
+        if let Some((field, true, _)) = &write.photos
+            && app.session.state() == write.state
+            && app.run_by_user("edit.deleteField", json!({"layer":write.layer,"field":field})).is_ok()
+        {
+            app.session.notify(i18n::fmt("The {field} field added for it was taken away again.", &[("field", field)]), false);
+        }
+        return false;
+    }
+    let name = app.session.map().layer(write.layer).map(|l| l.name.as_str()).unwrap_or_default();
+    let added = match write.kind {
+        GeometryType::Polyline => i18n::fmt("Added a line to {layer}.", &[("layer", name)]),
+        GeometryType::Polygon => i18n::fmt("Added a polygon to {layer}.", &[("layer", name)]),
+        _ => i18n::fmt("Added a point to {layer}.", &[("layer", name)]),
+    };
+    let added = match &write.photos {
+        Some((field, _, count)) => i18n::fmt(
+            "{added} Its {n} photo(s) are named in its {field} field.",
+            &[("added", &added), ("n", &count.to_string()), ("field", field)],
+        ),
+        None => added,
+    };
+    app.session.notify(added, false);
+    true
 }
 
 /// The system's text field open for a field of the Capture form.
@@ -804,19 +940,44 @@ impl Form {
     /// in its field as it changes, until it closes, while Capture still adds to that field's layer
     /// and the layer still has the field. Text that no longer has its field is said, once, and
     /// what follows it let go. What an earlier opening sends (its close, arriving after the field
-    /// was opened again) belongs to no field here.
+    /// was opened again) belongs to no field here. The last text of an opening replaced by the
+    /// next one goes in its own field when that is another field still there; otherwise, and for
+    /// text of an opening this form no longer knows, it is said once.
     fn take_typed(&mut self, app: &mut RustGisApp, typed: Vec<Typed>) {
         for typed in typed {
+            if let Some(old) =
+                self.replaced.clone().filter(|r| matches!(&typed, Typed::Text { id, .. } | Typed::Closed { id, .. } if *id == r.id))
+            {
+                match typed {
+                    Typed::Text { id, text } => {
+                        let elsewhere = self.entering.as_ref().is_none_or(|e| e.instance != old.instance || e.field != old.field);
+                        if elsewhere && self.has_field(app, &old) {
+                            self.values.insert(old.field, text);
+                        } else if self.values.get(&old.field).map_or(!text.is_empty(), |v| *v != text) {
+                            self.replaced = None;
+                            self.late_said = Some(id);
+                            app.session.notify(
+                                i18n::fmt(
+                                    "What was typed for {field} wasn't kept: another field was opened while it was typed.",
+                                    &[("field", &old.field)],
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    Typed::Closed { .. } => self.replaced = None,
+                }
+                continue;
+            }
             let Some(open) = self.entering.clone() else { continue };
             match typed {
                 Typed::Text { id, text } if id == open.id => {
-                    let here = capture_layer(app, self).filter(|t| t.instance == open.instance && self.shown == Some(t.instance));
-                    let has_field =
-                        here.and_then(|t| app.session.map().layer(t.id)).is_some_and(|l| l.dataset.field_index(&open.field).is_some());
-                    if has_field {
+                    if self.has_field(app, &open) {
                         self.values.insert(open.field, text);
                     } else {
                         self.entering = None;
+                        // What follows it is let go: not said again once another field is opened.
+                        self.late_said = Some(id);
                         app.session.notify(
                             i18n::fmt(
                                 "What was typed for {field} wasn't kept: Capture no longer adds to its layer, or the layer no longer has the field.",
@@ -827,9 +988,21 @@ impl Form {
                     }
                 }
                 Typed::Closed { id, .. } if id == open.id => self.entering = None,
+                // An opening older than the one it replaced: which field it was is not kept.
+                Typed::Text { id, text } if !text.is_empty() && self.late_said.as_deref() != Some(id.as_str()) => {
+                    app.session.notify(tl!("What was typed wasn't kept: another field was opened while it was typed."), true);
+                    self.late_said = Some(id);
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Whether Capture still adds to the layer of the field `opened` was for, and the layer still
+    /// has that field.
+    fn has_field(&self, app: &RustGisApp, opened: &Entering) -> bool {
+        let here = capture_layer(app, self).filter(|t| t.instance == opened.instance && self.shown == Some(t.instance));
+        here.and_then(|t| app.session.map().layer(t.id)).is_some_and(|l| l.dataset.field_index(&opened.field).is_some())
     }
 }
 
@@ -908,6 +1081,10 @@ fn capture_layers(app: &RustGisApp) -> Vec<Target> {
 /// this map that takes features, else the active layer when it is one, else the top such layer.
 fn capture_layer(app: &RustGisApp, form: &Form) -> Option<Target> {
     let layers = capture_layers(app);
+    let pending = form.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|p| p.instance);
+    if let Some(instance) = pending {
+        return layers.into_iter().find(|l| l.instance == instance);
+    }
     let chosen = form.layer.and_then(|instance| layers.iter().find(|l| l.instance == instance));
     let active = app.session.active_layer.and_then(|id| layers.iter().find(|l| l.id == id));
     chosen.or(active).or(layers.first()).cloned()
@@ -917,7 +1094,9 @@ fn capture_layer(app: &RustGisApp, form: &Form) -> Option<Target> {
 /// its buttons (two rows of them for a line or polygon).
 fn capture_rows(app: &RustGisApp, ctx: &egui::Context) -> usize {
     let state = form(ctx);
-    let Some(target) = capture_layer(app, &state) else { return 2 };
+    let Some(target) = capture_layer(app, &state) else {
+        return 2;
+    };
     let layer = app.session.map().layer(target.id);
     let fields = layer
         .map_or(0, |l| l.dataset.fields.len() + usize::from(!l.design.templates.is_empty()) + usize::from(!form::required(l).is_empty()));
@@ -1016,7 +1195,10 @@ fn geometry(kind: GeometryType, vertices: &[(f64, f64)]) -> Option<Value> {
 /// refuses.
 fn add_feature(app: &mut RustGisApp, id: u32, form: &Form, geometry: Value) -> bool {
     let Some(layer) = app.session.map().layer(id) else { return false };
-    let (name, kind) = (layer.name.clone(), layer.geometry_type());
+    if capture_waiting(form) {
+        return false;
+    }
+    let (instance, kind) = (layer.instance_id(), layer.geometry_type());
     let mut attributes = serde_json::Map::new();
     let mut not_numbers = Vec::new();
     for field in &layer.dataset.fields {
@@ -1076,32 +1258,27 @@ fn add_feature(app: &mut RustGisApp, id: u32, form: &Form, geometry: Value) -> b
     if let Some(name) = template {
         feature["template"] = json!(name);
     }
-    if app.run_by_user("edit.addFeature", feature).is_err() {
-        // A photos field made for a feature that then wasn't added goes again: a refused add
-        // leaves the layer's design as it was.
-        if let Some((field, true, _)) = &photos_in
-            && app.run_by_user("edit.deleteField", json!({"layer": id, "field": field})).is_ok()
-        {
-            app.session
-                .notify(rustgis_ui_egui::i18n::fmt("The {field} field added for it was taken away again.", &[("field", field)]), false);
+    let done = rustgis_ui_egui::Slot::default();
+    let write = CaptureWrite {
+        done: done.clone(),
+        layer: id,
+        instance,
+        opened: app.session.opened,
+        map: app.session.map().instance_id(),
+        kind,
+        state: app.session.state(),
+        photos: photos_in,
+    };
+    let result = app.add_map_feature_by_user(feature, done.clone());
+    let answer = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(answer) = answer {
+        capture_completed(app, &write, answer)
+    } else {
+        if result.is_ok() {
+            *form.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(write);
         }
-        return false;
+        false
     }
-    let added = match kind {
-        GeometryType::Polyline => rustgis_ui_egui::i18n::fmt("Added a line to {layer}.", &[("layer", &name)]),
-        GeometryType::Polygon => rustgis_ui_egui::i18n::fmt("Added a polygon to {layer}.", &[("layer", &name)]),
-        _ => rustgis_ui_egui::i18n::fmt("Added a point to {layer}.", &[("layer", &name)]),
-    };
-    // Where its photos went: the layer's own field of that name, maybe.
-    let added = match photos_in {
-        Some((field, _, count)) => rustgis_ui_egui::i18n::fmt(
-            "{added} Its {n} photo(s) are named in its {field} field.",
-            &[("added", &added), ("n", &count.to_string()), ("field", &field)],
-        ),
-        None => added,
-    };
-    app.session.notify(added, false);
-    true
 }
 
 /// Whether the field `name` of a new feature takes a value from what the form chose: the default
@@ -1253,24 +1430,36 @@ fn action(ui: &mut Ui, t: &Tokens, label: &str, width: f32, main: bool, enabled:
 fn capture(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     heading(ui, t, tl!("Capture"));
     let ctx = ui.ctx().clone();
-    let available = ui.available_height();
-    let crowded = ctx.egui_wants_keyboard_input() && available < CROWDED_ROWS * TARGET;
-    // Measure the drawn controls so location, edit mode and wrapped labels all count.
-    let layout_id = egui::Id::unique("touch_capture_layout");
-    let previous = ctx.data(|data| data.get_temp::<(f32, bool)>(layout_id));
-    let form_room = TARGET + ui.spacing().item_spacing.y;
-    let fits = |actions_height| actions_height + form_room <= available;
-    let scroll_all = crowded || previous.is_none_or(|(height, _)| !fits(height));
-    let layout_changed = previous.is_none_or(|(_, scrolled)| scrolled != scroll_all);
-    let height = if scroll_all {
-        egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| capture_body(app, ui, t, crowded, true, layout_changed)).inner
-    } else {
-        capture_body(app, ui, t, crowded, false, layout_changed)
-    };
-    ctx.data_mut(|data| data.insert_temp(layout_id, (height, scroll_all)));
-    if scroll_all != (crowded || !fits(height)) {
-        ctx.request_repaint();
+    let waiting = capture_slot(&ctx).lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+    if waiting {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(tl!("Saving feature… Draft kept until the edit finishes."));
+        });
     }
+    ui.add_enabled_ui(!waiting, |ui| {
+        let available = ui.available_height();
+        let crowded = ctx.egui_wants_keyboard_input() && available < CROWDED_ROWS * TARGET;
+        // Measure the drawn controls so location, edit mode and wrapped labels all count.
+        let layout_id = egui::Id::unique("touch_capture_layout");
+        let previous = ctx.data(|data| data.get_temp::<(f32, bool)>(layout_id));
+        let form_room = TARGET + ui.spacing().item_spacing.y;
+        let fits = |actions_height| actions_height + form_room <= available;
+        let scroll_all = crowded || previous.is_none_or(|(height, _)| !fits(height));
+        let layout_changed = previous.is_none_or(|(_, scrolled)| scrolled != scroll_all);
+        let height = if scroll_all {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .show(ui, |ui| capture_body(app, ui, t, crowded, true, layout_changed))
+                .inner
+        } else {
+            capture_body(app, ui, t, crowded, false, layout_changed)
+        };
+        ctx.data_mut(|data| data.insert_temp(layout_id, (height, scroll_all)));
+        if scroll_all != (crowded || !fits(height)) {
+            ctx.request_repaint();
+        }
+    });
 }
 
 /// Draws the Capture controls and form once, then returns the height needed to pin the controls.
@@ -1302,7 +1491,7 @@ fn capture_body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, crowded: bool, sc
     state.editing = picked.map(|(_, e)| e);
     // Photos the camera took: for the feature being edited, attached to it now; else kept for
     // the next feature.
-    if !app.photos.is_empty() {
+    if !capture_waiting(&state) && !app.photos.is_empty() {
         let taken = std::mem::take(&mut app.photos);
         match picked.filter(|_| state.edit_mode) {
             Some((row, _)) => {
@@ -1419,6 +1608,9 @@ fn capture_body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, crowded: bool, sc
                 }
             });
         }
+    }
+    if capture_waiting(&state) {
+        ui.disable();
     }
     // The layer: one chip for each layer that takes features, in a row that scrolls sideways.
     egui::ScrollArea::horizontal().id_salt("touch_capture_layers").show(ui, |ui| {
@@ -1572,7 +1764,13 @@ fn capture_fields(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, target: &Target
                             };
                             state.entries += 1;
                             match enter(&entry) {
-                                Ok(()) => state.entering = Some(Entering { id, instance: target.instance, field: field.name.clone() }),
+                                Ok(()) => {
+                                    // With no field open, the opening replaced earlier is still the one whose text can come.
+                                    let new = Entering { id, instance: target.instance, field: field.name.clone() };
+                                    if let Some(old) = state.entering.replace(new) {
+                                        state.replaced = Some(old);
+                                    }
+                                }
                                 Err(e) => app.session.notify(e, true),
                             }
                         }
@@ -1863,7 +2061,7 @@ fn more(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             go_to_position(app);
         }
         // A track: where the device goes, drawn as it goes, and added to the map when stopped.
-        let recording = track::field(&ctx).track.is_some();
+        let recording = track::recording(&ctx).is_some();
         if app.locate || recording {
             let label = if recording { tl!("Stop the Track") } else { tl!("Record a Track") };
             if row(ui, t, "line_tool", label) {
@@ -1994,6 +2192,7 @@ fn copies_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
 /// A row of a sheet's list: an icon and a label, as wide as the sheet. Says whether it was tapped.
 fn row(ui: &mut Ui, t: &Tokens, icon: &str, label: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TARGET), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     if response.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect, CornerRadius::same(6), t.pressed);
     }
@@ -2457,8 +2656,8 @@ mod tests {
             assert_eq!((held.app.session.project.active_map, held.app.session.active_layout), (map, layout), "{name}");
             assert_eq!(sheet(&held.ctx), Sheet::Layers);
         }
-        // Over ModelBuilder, the map in view's own chip brings it back out.
-        run(&mut held.app, "ui.modelBuilder", json!({}));
+        // Over Model Designer, the map in view's own chip brings it back out.
+        run(&mut held.app, "ui.modelDesigner", json!({}));
         held.raise(Sheet::Layers, "Layers");
         let chip = held.find("Second").unwrap().center();
         held.touch(&[chip]);
@@ -2509,11 +2708,11 @@ mod tests {
         }
     }
 
-    /// ModelBuilder, left open in the desktop interface, has no tab here: its own button leaves it.
+    /// Model Designer, left open in the desktop interface, has no tab here: its own button leaves it.
     #[test]
-    fn model_builder_is_left_for_the_map_by_a_button_in_sight() {
+    fn model_designer_is_left_for_the_map_by_a_button_in_sight() {
         let mut held = Held::new();
-        run(&mut held.app, "ui.modelBuilder", json!({}));
+        run(&mut held.app, "ui.modelDesigner", json!({}));
         // A model on the canvas, never saved: every way back keeps it.
         held.app.mb.graph = serde_json::from_value(json!({"nodes": [{"id": "in", "kind": "input", "layer": "Cities"}]})).unwrap();
         held.frame(Vec::new());
@@ -2524,7 +2723,7 @@ mod tests {
         assert!(held.find("France").is_some());
         // Left open, its model is a view in the Layers sheet, which brings it back as it was.
         held.raise(Sheet::Layers, "Layers");
-        let chip = held.find("ModelBuilder: Model").unwrap().center();
+        let chip = held.find("Model Designer: Model").unwrap().center();
         held.touch(&[chip]);
         assert!(held.app.mb.shown());
         // With the sheet still up, Back to the map takes the first tap.
@@ -2534,7 +2733,7 @@ mod tests {
         assert!(!held.app.mb.shown(), "one tap goes back to the map");
         // Opened over a layout, it still goes back to the map.
         run(&mut held.app, "layout.new", json!({"name": "Sheet A"}));
-        run(&mut held.app, "ui.modelBuilder", json!({}));
+        run(&mut held.app, "ui.modelDesigner", json!({}));
         held.frame(Vec::new());
         let back = held.find("Back to the map").unwrap();
         held.touch(&[back.center()]);
@@ -2542,7 +2741,7 @@ mod tests {
         assert!(held.find("France").is_some());
         // The layout it was opened over is gone, and the chip still brings it back to stay.
         held.raise(Sheet::Layers, "Layers");
-        let chip = held.find("ModelBuilder: Model").unwrap().center();
+        let chip = held.find("Model Designer: Model").unwrap().center();
         held.touch(&[chip]);
         held.frame(Vec::new());
         held.frame(Vec::new());
@@ -2754,21 +2953,21 @@ mod tests {
         let mark = app.session.notice_mark();
         assert!(!add_point(&mut app, cities.id, &state));
         assert!(app.session.notices_since(mark).iter().any(|n| n.error));
-        // A code of no text is not offered: it would show as chosen whenever nothing is.
-        run(
-            &mut app,
-            "data.domain",
-            json!({"layer": cities.id, "field": text.name, "coded": [["", "None"], ["cap", "Capital"]], "force": true}),
-        );
-        let layer = app.session.map().layer(cities.id).unwrap();
-        assert_eq!(choices(layer, &text), Some(vec![("cap".into(), "Capital".into())]));
-        // With no code left to offer, the field is typed into, as one without a list is.
-        // (The command itself drops a code of no text; a design read from a project may hold one.)
+        // A code of no text is not offered: it would show as chosen whenever nothing is. The
+        // command refuses one; a design read from a project may still hold one.
+        let coded = json!({"layer": cities.id, "field": text.name, "coded": [["", "None"], ["cap", "Capital"]], "force": true});
+        assert!(app.session.run("data.domain", &coded).is_err());
         use rustgis_ui_egui::rustgis_engine::data::Value as Stored;
         use rustgis_ui_egui::rustgis_engine::map::design::{Domain, DomainKind};
+        let none = (Stored::Text(String::new()), "None".to_string());
         let mut copy = app.session.map().layer(cities.id).unwrap().clone();
-        copy.design.domains =
-            vec![Domain { field: text.name.clone(), kind: DomainKind::Coded(vec![(Stored::Text(String::new()), "None".into())]) }];
+        copy.design.domains = vec![Domain {
+            field: text.name.clone(),
+            kind: DomainKind::Coded(vec![none.clone(), (Stored::Text("cap".into()), "Capital".into())]),
+        }];
+        assert_eq!(choices(&copy, &text), Some(vec![("cap".into(), "Capital".into())]));
+        // With no code left to offer, the field is typed into, as one without a list is.
+        copy.design.domains = vec![Domain { field: text.name.clone(), kind: DomainKind::Coded(vec![none]) }];
         assert_eq!(choices(&copy, &text), None);
         // A template chosen and since removed is let go by the sheet, with a notice.
         set_form(&ctx, Form { shown: Some(cities.instance), template: Some("Gone".into()), ..Form::default() });
@@ -3177,6 +3376,89 @@ mod tests {
         assert!(said[0].starts_with("What was typed for note wasn't kept: Capture no longer adds to its layer"), "{said:?}");
     }
 
+    /// The system's text field sends its last text after the next field was opened in its place:
+    /// that text goes in its own field; once that field is open again, an older opening's text
+    /// can't be, and is said once.
+    #[test]
+    fn late_text_of_a_replaced_opening_fills_its_field_or_is_said() {
+        let ctx = egui::Context::default();
+        let mut app = RustGisApp::with_sample();
+        let cities = target(&mut app, GeometryType::Point);
+        for name in ["note", "memo", "size"] {
+            run(&mut app, "edit.addField", json!({"layer": cities.id, "name": name, "type": "text"}));
+        }
+        let fields = &app.session.map().layer(cities.id).unwrap().dataset;
+        let (note, memo) = (fields.field_index("note").unwrap(), fields.field_index("memo").unwrap());
+        app.services.enter_text = Some(Box::new(|_| Ok(())));
+        set_form(&ctx, Form { shown: Some(cities.instance), ..Form::default() });
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(411.0, 2400.0));
+        set_sheet(&ctx, Sheet::Capture);
+        let mut labels = std::collections::BTreeMap::new();
+        for _ in 0..3 {
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| chrome(&mut app, ui));
+            for painted in &output.shapes {
+                if let egui::epaint::Shape::Text(text) = &painted.shape
+                    && ["note", "memo", "size"].contains(&text.galley.text())
+                {
+                    labels.entry(text.galley.text().to_string()).or_insert(text.visual_bounding_rect());
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        let draw = |app: &mut RustGisApp| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| chrome(app, ui))
+                .drop_without_applying_deltas();
+        };
+        let tap = |app: &mut RustGisApp, name: &str| {
+            draw(app);
+            let label = labels[name];
+            let at = egui::pos2(label.left() + 160.0, label.center().y);
+            for pressed in [true, false] {
+                let events = vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ];
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                ctx.run_ui(input, |ui| chrome(app, ui)).drop_without_applying_deltas();
+            }
+        };
+        // Note opened and typed into, then memo opened before note's last text arrived.
+        tap(&mut app, "note");
+        let first = entry_id(cities.instance, note, 0);
+        app.typed.push(Typed::Text { id: first.clone(), text: "Lan".into() });
+        draw(&mut app);
+        tap(&mut app, "memo");
+        assert_eq!(form(&ctx).entering.map(|e| e.id), Some(entry_id(cities.instance, memo, 1)));
+        let mark = app.session.notice_mark();
+        app.typed.push(Typed::Text { id: first.clone(), text: "Lantern".into() });
+        app.typed.push(Typed::Closed { id: first.clone(), failed: None });
+        draw(&mut app);
+        assert_eq!(form(&ctx).values.get("note").map(String::as_str), Some("Lantern"));
+        assert!(app.session.notices_since(mark).is_empty());
+        // Note open again: what the first opening sends now is said once, and not kept.
+        tap(&mut app, "note");
+        let mark = app.session.notice_mark();
+        app.typed.push(Typed::Text { id: first.clone(), text: "Lanterns".into() });
+        app.typed.push(Typed::Text { id: first, text: "Lanterns!".into() });
+        draw(&mut app);
+        assert_eq!(form(&ctx).values.get("note").map(String::as_str), Some("Lantern"));
+        let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("What was typed wasn't kept: another field was opened"), "{said:?}");
+        // Note replaced by memo, memo closed, then size opened: note's late text still fills note.
+        let replaced = form(&ctx).entering.map(|e| e.id).unwrap();
+        tap(&mut app, "memo");
+        let closed = form(&ctx).entering.map(|e| e.id).unwrap();
+        app.typed.push(Typed::Closed { id: closed, failed: None });
+        draw(&mut app);
+        tap(&mut app, "size");
+        let mark = app.session.notice_mark();
+        app.typed.push(Typed::Text { id: replaced, text: "Lamp".into() });
+        draw(&mut app);
+        assert_eq!(form(&ctx).values.get("note").map(String::as_str), Some("Lamp"));
+        assert!(app.session.notices_since(mark).is_empty());
+    }
+
     #[test]
     fn a_photo_taken_goes_with_the_next_feature_or_to_the_feature_being_edited() {
         let ctx = egui::Context::default();
@@ -3273,6 +3555,30 @@ mod tests {
     }
 
     #[test]
+    fn capture_cleanup_keeps_a_photo_field_changed_while_reading() {
+        let mut app = RustGisApp::with_sample();
+        let id = target(&mut app, GeometryType::Point).id;
+        app.run_by_user("edit.enable", json!({"on":true})).unwrap();
+        let (field, made) = photos::ensure_field(&mut app, id).unwrap();
+        assert!(made);
+        let write = CaptureWrite {
+            done: rustgis_ui_egui::Slot::default(),
+            layer: id,
+            instance: app.session.map().layer(id).unwrap().instance_id(),
+            opened: app.session.opened,
+            map: app.session.map().instance_id(),
+            kind: GeometryType::Point,
+            state: app.session.state(),
+            photos: Some((field.clone(), true, 1)),
+        };
+        app.run_by_user("edit.setValue", json!({"layer":id,"row":0,"field":field,"value":"newer.jpg"})).unwrap();
+        assert!(!capture_completed(&mut app, &write, rustgis_ui_egui::Landed::NotRun("cancelled".into())));
+        let ds = &app.session.map().layer(id).unwrap().dataset;
+        let column = ds.field_index(&field).expect("newer photo data must not be removed by a failed older capture");
+        assert_eq!(ds.value(0, column).to_string(), "newer.jpg");
+    }
+
+    #[test]
     fn a_photos_field_the_layer_has_stays_typeable_and_one_not_of_text_is_said() {
         let mut app = RustGisApp::with_sample();
         let cities = target(&mut app, GeometryType::Point);
@@ -3326,7 +3632,7 @@ mod tests {
         let layer = app.session.map_mut().layer_mut(cities.id).unwrap();
         layer.dataset.hold_in(Crs::from_epsg(8857).unwrap()).unwrap();
         let id = layer.dataset.features[0].id;
-        layer.dataset.features[0].geometry = Some(Geometry::Point(Coord::new(1e9, 0.0)));
+        layer.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(1e9, 0.0))));
         assert!(edit::shape_ref(&app, cities.id, 0).is_none());
         let why = edit::unplaced(&app, cities.id, 0).unwrap();
         assert!(why.contains(&format!("feature {id} has a place")) && why.contains("can't be edited there"), "{why}");
@@ -3350,6 +3656,203 @@ mod tests {
         assert!(!edit::move_point(&mut app, cities.id, row, (5.0, 5.0)));
         assert_eq!(app.session.map().layer(cities.id).unwrap().dataset.features[row].geometry, before);
         assert!(app.session.notices_since(mark).iter().any(|n| n.error && n.text.contains("multipoint")));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn capture_keeps_its_draft_until_the_surface_edit_lands() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_ui_egui::rustgis_engine::data::raster::{ColorHint, Crs, FileRevision, GeoTransform, Raster, cogwrite};
+        struct File(std::path::PathBuf);
+        impl Drop for File {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let file = File(std::env::temp_dir().join(format!("rustgis-capture-surface-{}.tif", std::process::id())));
+        let mut raster = Raster::new(
+            "DEM",
+            1,
+            1,
+            vec![vec![7144.75]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        std::fs::write(&file.0, cogwrite::write(&raster, 0).unwrap()).unwrap();
+        raster.set_embedded_source_revision(FileRevision::of(&file.0).unwrap());
+        for outcome in ["success", "constraint", "cancel"] {
+            let mut app = RustGisApp::with_sample();
+            app.chrome = Some(chrome);
+            app.session.run("layer.template", &json!({"template":"lines","name":"Captured"})).unwrap();
+            let target = app.session.active_layer.unwrap();
+            let instance = app.session.map().layer(target).unwrap().instance_id();
+            app.session.run("layer.template", &json!({"template":"lines","name":"Other"})).unwrap();
+            let other = app.session.active_layer.unwrap();
+            if outcome == "constraint" {
+                app.session
+                    .run("data.attributeRule", &json!({"layer":target,"name":"refuse","kind":"constraint","expression":"1 = 0"}))
+                    .unwrap();
+            }
+            let mut layer =
+                rustgis_ui_egui::rustgis_engine::map::raster::RasterLayer::from_path(raster.clone(), file.0.display().to_string());
+            layer.in_place = true;
+            app.session.map_mut().add_raster("DEM", layer);
+            app.session.active_layer = Some(target);
+            app.session.run("edit.elevation", &json!({"mode":"surface","surface":"DEM"})).unwrap();
+            app.reads_off_frame = true;
+            let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(411., 914.)).build_ui_state(
+                |ui, state: &mut (RustGisApp, bool)| {
+                    if state.1 {
+                        state.0.logic(ui.ctx());
+                        state.0.ui(ui);
+                    } else {
+                        chrome(&mut state.0, ui);
+                    }
+                },
+                (app, false),
+            );
+            let ctx = h.ctx.clone();
+            set_sheet(&ctx, Sheet::Capture);
+            set_form(
+                &ctx,
+                Form {
+                    layer: None,
+                    shown: Some(instance),
+                    vertices: vec![(10.1, 45.8), (10.2, 45.8)],
+                    values: std::collections::BTreeMap::from([("name".into(), "retained draft".into())]),
+                    ..Form::default()
+                },
+            );
+            h.run_steps(2);
+            h.get_by_label("Finish Line").click();
+            h.run_steps(1);
+            assert_eq!(form(&ctx).vertices.len(), 2, "a queued receipt must not clear the draft");
+            assert_eq!(form(&ctx).values.get("name").map(String::as_str), Some("retained draft"));
+            h.run_steps(2); // Settle the pending label/status layout before locating Cancel.
+            if outcome == "cancel" {
+                h.get_by_label("Cancel").click();
+                h.run_steps(1);
+            }
+            if outcome != "success" {
+                h.state_mut().0.session.active_layer = Some(other);
+            }
+            h.state_mut().1 = true;
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while h.state().0.background_busy() {
+                assert!(std::time::Instant::now() < end);
+                h.run_steps(1);
+                std::thread::yield_now();
+            }
+            h.run_steps(1);
+            if outcome == "success" {
+                assert!(form(&ctx).vertices.is_empty());
+                assert!(form(&ctx).values.get("name").is_none_or(String::is_empty));
+                assert_eq!(h.state().0.session.map().layer(target).unwrap().dataset.features.len(), 1);
+            } else {
+                assert_eq!(form(&ctx).vertices.len(), 2);
+                assert_eq!(form(&ctx).values.get("name").map(String::as_str), Some("retained draft"));
+                assert!(h.state().0.session.map().layer(target).unwrap().dataset.features.is_empty());
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_surface_track_is_retained_until_real_save_completion() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_ui_egui::rustgis_engine::{
+            data::raster::{ColorHint, Crs, FileRevision, GeoTransform, Raster, cogwrite},
+            platform::Fix,
+        };
+        struct File(std::path::PathBuf);
+        impl Drop for File {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let file = File(std::env::temp_dir().join(format!("rustgis-track-surface-{}.tif", std::process::id())));
+        let mut raster = Raster::new(
+            "DEM",
+            1,
+            1,
+            vec![vec![7144.75]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        std::fs::write(&file.0, cogwrite::write(&raster, 0).unwrap()).unwrap();
+        raster.set_embedded_source_revision(FileRevision::of(&file.0).unwrap());
+        for outcome in ["success", "constraint", "cancel"] {
+            let mut app = RustGisApp::with_sample();
+            app.chrome = Some(chrome);
+            app.session.run("layer.template", &json!({"template":"lines","name":"Tracks"})).unwrap();
+            let target = app.session.active_layer.unwrap();
+            if outcome == "constraint" {
+                app.session
+                    .run("data.attributeRule", &json!({"layer":target,"name":"refuse","kind":"constraint","expression":"1 = 0"}))
+                    .unwrap();
+            }
+            let mut layer =
+                rustgis_ui_egui::rustgis_engine::map::raster::RasterLayer::from_path(raster.clone(), file.0.display().to_string());
+            layer.in_place = true;
+            app.session.map_mut().add_raster("DEM", layer);
+            app.session.run("edit.elevation", &json!({"mode":"surface","surface":"DEM"})).unwrap();
+            app.reads_off_frame = true;
+            let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(411., 914.)).build_ui_state(
+                |ui, state: &mut (RustGisApp, bool)| {
+                    if state.1 {
+                        state.0.logic(ui.ctx());
+                        state.0.ui(ui);
+                    } else {
+                        chrome(&mut state.0, ui);
+                    }
+                },
+                (app, false),
+            );
+            let ctx = h.ctx.clone();
+            start_track(&mut h.state_mut().0, &ctx);
+            for lon in [10.1, 10.2] {
+                h.state_mut().0.report_position(Fix { lon, lat: 45.8, accuracy: Some(3.), time: None, elapsed_realtime_nanos: None });
+            }
+            h.run_steps(1);
+            let mark = h.state().0.session.notice_mark();
+            assert!(!stop_track(&mut h.state_mut().0, &ctx), "a queued acknowledgement is not a completed track save");
+            assert!(track::saving(&ctx));
+            assert!(track::field(&ctx).track.is_none(), "recording pauses until the original input is saved");
+            h.state_mut().0.report_position(Fix { lon: 10.3, lat: 45.8, accuracy: Some(3.), time: None, elapsed_realtime_nanos: None });
+            h.run_steps(1);
+            assert_eq!(track::recording(&ctx).unwrap().points.len(), 2, "the retained input stays frozen");
+            assert!(!h.state().0.session.notices_since(mark).iter().any(|n| n.text.starts_with("Added the track")));
+            if outcome == "cancel" {
+                h.get_by_label("Cancel").click();
+                h.run_steps(1);
+            }
+            h.state_mut().1 = true;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while h.state().0.background_busy() {
+                assert!(std::time::Instant::now() < deadline, "track save never completed");
+                h.run_steps(1);
+                std::thread::yield_now();
+            }
+            h.run_steps(1);
+            let app = &h.state().0;
+            let ds = &app.session.map().layer(target).unwrap().dataset;
+            if outcome == "success" {
+                assert!(track::field(&ctx).track.is_none());
+                assert_eq!(ds.features.len(), 1);
+                assert_eq!(ds.value(0, ds.field_index("z").unwrap()).as_f64(), Some(7144.75));
+            } else {
+                assert_eq!(track::field(&ctx).track.as_ref().map(|t| t.points.len()), Some(2));
+                assert!(ds.features.is_empty());
+            }
+        }
     }
 
     #[test]

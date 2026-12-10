@@ -4,8 +4,8 @@
 
 **Home › Select** picks features by clicking or dragging a box. Open **Select options** to choose
 **Select by Polygon** (click vertices; click the first vertex or double-click to finish), **Select by
-Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance and click
-its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
+Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance (up to
+5,000 km) and click its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
 centre to reuse that distance or edit the box to correct it. Bare numbers use metres or feet,
 following the measurement setting; `m`, `km`, `ft` and `mi` suffixes select units explicitly.
 Use a decimal point and no thousands separators. Shift adds to the selection; Ctrl/Cmd removes;
@@ -15,7 +15,12 @@ distance and retained geographic prefilter; its outline and readout are approxim
 features near the outline may be excluded. The radius outline must stay between 85.05°S and
 85.05°N; a radius crossing that limit is refused. A feature reaching beyond 85.05°, where Web
 Mercator stops, is measured on the ground instead, so it may be selected outside the outline or
-left out inside it. The main Select button remains click/rectangle selection.
+left out inside it. On the desktop, Select by Radius measures the features on a thread of its own,
+with progress and **Cancel** in the status bar; Cancel leaves the selection as it was. A result is
+dropped, with a notice, if the project, the map or a searched layer's rows, query or display filters
+changed while it ran (zooming does not drop it, unless the zoom changes which layers or filters apply); Shift and Ctrl/Cmd apply to the selection as it is
+when the result lands. The browser searches in one step. The main Select button remains
+click/rectangle selection.
 All selection tools take only features that are drawn, in selectable layers: a definition query or
 a display filter hiding a feature keeps it out, and a click picks the feature drawn on top among the
 selectable layers. **Select By Attributes** takes a SQL clause and checks it as you type and shows how many rows
@@ -48,6 +53,22 @@ table is in use the arrow keys don't pan, turn or tilt the map or nudge a layout
 scroll the map or layout and they do again. While you type in a cell or in **Filter rows…**, the
 keys are the text box's. A shortcut you give an arrow key or Enter still runs its command.
 
+**Detach**, at the end of the table's toolbar, moves the table to a window of its own, for a
+second monitor: a system window on the desktop, a window inside the app in the browser. There it
+fills the window rather than a strip under the map, with the same layer or table, sorting, filter,
+current cell and selected rows. It is the same table, not a copy: a row selected in it is selected
+on the map at once, and the other way round. **Attach**, or closing the window, puts it back under
+the map, and `ui.table.window` does either (`{"detached": true}` or `{"detached": false}`; the other
+of the two without it; with no table open, it only puts the window back). Closing the table (**×**) closes its window too, and the next table opened
+(++ctrl+t++) opens in a window again until it is attached. In the desktop window the shortcuts with
+Ctrl (⌘) work as in the app, acting on the table (++ctrl+a++ selects all its rows), the arrow keys
+and Enter move and open the current cell, and other keys stay in the window. A modal dialog, a
+question or the command search comes up in the main window, which comes forward; the table waits,
+greyed, and says why. Whether the table is in its window, and where the desktop window was and how
+large, are kept in your settings (not the project, as the monitors belong to the computer) and come
+back the next time the app starts; a window whose place is on a monitor no longer there opens over
+the main window. The touch interface has no table window.
+
 Right-click a row for **Zoom To**, **Remove from Selection**, **Copy** (the feature, as
 **Copy** in the ribbon does), **Copy Value** (the text of the cell clicked; a number is copied in
 full and a picture gives its stored data) and **Delete** (Undo brings the rows back; greyed while
@@ -55,8 +76,9 @@ editing is off and on a layer read in place from its file). A right-click on a r
 on it does. One on a selected row keeps the selection, and Zoom To, Copy and Delete then act on the
 layer's whole selection, as their labels count it and as the table's toolbar does (selected rows a
 filter hides are among them); choosing one of them clears any selection in other layers.
-**Remove from Selection** takes out only the row clicked. In a standalone table only Copy Value
-can be chosen; the other rows are greyed.
+**Remove from Selection** takes out only the row clicked. In a standalone table, Zoom To and Copy
+are greyed (its rows have no shape and aren't features to paste); Remove from Selection, Copy
+Value and Delete act on its own selection.
 
 Right-click a column header for **Hide Column**, **Move Left**, **Move Right** and **Show All
 Columns**. A hidden column is only left out of the table: export, selection, expressions and the
@@ -64,9 +86,20 @@ map are unchanged. The toolbar says how many columns are hidden, and clicking it
 Hiding the column the rows are sorted by clears the sort. The order and hidden columns are kept
 per table until another project is opened, and are not saved in the project.
 
+**Rename Column…** in the same menu opens the column's name for typing: press Enter to show the
+column by the new name, or click elsewhere (including Close Table) to keep it. Escape cancels the
+rename. The new name is the field's alias, which appears in table headers and layout tables.
+Expressions, symbology, labels and data exports use the field's own name, which the header's
+tooltip gives. Clear the alias and press Enter to show the field's name again. A
+renamed column is saved with the project and kept when Reload Data reads the layer again, and
+Undo takes the rename back. Scripts and the Assistant rename a column with `edit.fieldAlias`.
+
 **Statistics…** in the same menu shows the count, sum, mean, minimum, maximum and standard
 deviation of a number column in a small window, without making a table. With **Selected only** on
-it covers the selected rows, otherwise every row; the window says which. Empty values are counted
+it covers the selected rows, otherwise every row; the window says which. Rows the layer's
+definition query hides are left out, of the selection too, as the tools read a layer; the window
+and a notice say how many. A query that hides every row gives no numbers rather than an error, and
+a query that no longer reads isn't applied, with a notice. Empty values are counted
 apart, and numbers that aren't finite (NaN, infinity) are left out and counted in a notice. The
 standard deviation is the population one (divided by n), as in Summary Statistics. A column of
 whole numbers is added up exactly, so a sum, minimum or maximum past 2^53 keeps all its digits;
@@ -75,10 +108,12 @@ sum or mean too large for a decimal number is left out, with a notice. A text or
 its count, distinct values (up to 100,000 entries or 8 MiB of distinct text; beyond either bound, a notice gives the lower bound), and
 first and last in order. The count runs in the background in the desktop app, with progress and
 Cancel. Scripts run `table.statistics` (`"layer"`, `"field"` or `"index"` (the field's zero-based position in dataset order, for columns of the same name; Move Left/Right does not change it), and `"selected"` for the selected rows only), which
-answers the same numbers as JSON. Headless scripts can call it synchronously. In a desktop
+answers the same numbers as JSON, with `"definitionQuery"` (whether a query was applied) and
+`"hiddenByQuery"` (how many rows it left out). Headless scripts can call it synchronously. In a desktop
 window, use the column menu or a direct attached-MCP command; synchronous script and embedded
 assistant calls are refused rather than holding the window. It changes nothing in the project,
-so there is nothing to undo. Selected-only results close when the selection changes.
+so there is nothing to undo. Selected-only results close when the selection changes, and any
+result closes when the definition query changes.
 
 A text column's menu also has **Convert to Date** and **Convert to Date and Time**
 (`edit.convertField`, `"type"`: `date` or `datetime`). A dialog lists only presets that read
@@ -124,8 +159,10 @@ that it cannot keep.
 Text that doesn't match becomes empty, and a notice counts those rows and shows the first
 few; undo brings the text back. Digits past the microsecond are rounded to it, and a notice
 counts those. A field with text and none of it a date is refused and stays text. A field with
-a domain, subtypes or contingent values, or one a definition query or display filter would no
-longer read as dates (comparing it with a number), is refused.
+a domain, subtypes, a subtype default, contingent values or a calculation rule, or one a
+definition query or display filter would no longer read as dates (comparing it with a number),
+is refused. Design names its field ignoring case, so with two fields named the same but for case
+it belongs to the first of them.
 
 #### Editing a standalone table
 
@@ -156,21 +193,40 @@ by case cannot be changed there.
 
 The `edit.*` commands take the table as `"table"` (its name or id) instead of `"layer"`:
 `edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.calculateField`,
-and `edit.addFeature` with `"attributes"` and no geometry, which adds a row. As for a layer, a
-notice says when a field can't hold a value whole (a fraction in a whole-number field), and when
-an attribute names no field. A new row's attributes match exact field names first, then a unique
-match ignoring case; an ambiguous name is refused. When two keys reach the same field, a notice
-names the key left out.
+`edit.addFeature` with `"attributes"` and no geometry, which adds a row, and `edit.delete` with
+`"rows"`, which deletes them. As for a layer, a notice says when a field can't hold a value whole
+(a fraction in a whole-number field), and when an attribute names no field. A new row's
+attributes match exact field names first, then a unique match ignoring case; an ambiguous name is
+refused. When two keys reach the same field, a notice names the key left out.
 
 A table's rows live in the project, as they were copied in when it was added: edits change the
 project, not the CSV or other file the table came from. **Export Table** writes the edited table
 to a file: right-click the table in the Layers pane, or search for it in Command Search (scripts
-use `share.exportTable`). Tables have no selection yet, so rows can't be deleted.
+use `share.exportTable`).
+
+Select a standalone table's rows as a layer's: click a row, Ctrl-click (⌘-click) to add or take
+one away, or press Ctrl+A (⌘A) for them all; **Selected only** then shows just those. While
+editing is on, **Delete selected rows** in the toolbar, **Delete** in a row's menu or the Delete
+key deletes them, and Undo brings them back. A table's selection belongs to its view: it isn't
+saved with the project, selecting isn't an Undo step, and it is forgotten whenever the table's
+rows change (a row added or deleted, a value edited, an Undo, by the view, a script or the
+command line), so it never points at another row. While the table is the pane in use (you last
+clicked in it), the Delete key deletes its selected rows and never the features selected on the
+map; click the map first to delete those. Ctrl+A selects the table's rows there even while a
+layout is open. While an earlier edit of the table is still being made, its rows can't be
+deleted, and a value typed in one of its cells isn't written, until that edit has finished: the
+row numbers would name other records once it has. Scripts and the command line delete rows by
+number with `edit.delete`, giving `"table"` and `"rows"`: row numbers from 0, and `[first, last]`
+for a run of rows, both ends included (`[0, 3, [5, 9]]` deletes rows 0, 3 and 5 to 9). If the
+selection contains too many separate ranges, delete it in smaller groups. As with
+the other table writes above, the AI Assistant and MCP clients can't delete a table's rows on the
+desktop.
 
 ```text
 edit.setValue={"table":"sites","row":0,"field":"street","value":"Rue Cler"}
 edit.addFeature={"table":"sites","attributes":{"id":3,"street":"Quai Branly"}}
 edit.calculateField={"table":"sites","field":"visits","expression":"visits + 1"}
+edit.delete={"table":"sites","rows":[0,[2,4]]}
 ```
 
 <figure markdown="span">
@@ -553,10 +609,11 @@ east–west), and the tool says how many features reach that far. For a layer in
 (see above), the tolerance is a length in that system, the same everywhere. A feature without
 geometry is left out, and the tool says how many. A tolerance of 0 leaves every line and polygon as
 it is. Otherwise a line or polygon with a coordinate missing, or a longitude too far out to place,
-is left as it was; a latitude past ±90° is taken as the pole; a line part of fewer than 2 vertices
-beside a longer one is left out; and, in a run that can't be canceled, a feature too intricate to
-simplify whole within the work allowed keeps more vertices than asked in part of it (a run you can
-cancel takes no limit, looking at Cancel within each feature). The tool says how many of each.
+is left as it was; in longitude/latitude, a latitude past ±90° is taken as the pole; a line part of
+fewer than 2 vertices beside a longer one is left out; and, in a run that can't be canceled, a
+feature too intricate to simplify whole within the work allowed keeps more vertices than asked in
+part of it (a run you can cancel takes no limit, looking at Cancel within each feature). The tool
+says how many of each.
 
 **Kernel Density** (`kernelDensity`) calculates a continuous magnitude-per-unit-area raster
 surface from point features using a Quartic (biweight, default) or Gaussian kernel (truncated at 3σ and
@@ -648,7 +705,8 @@ same for its chosen rows. Spatial Join's Largest overlap refuses affected select
 join features before writing output. Ordinary polar caps and whole-world rectangles remain
 measurable. Measure Area explains the ambiguity and still shows the perimeter.
 Spatial Join's **Largest overlap** ranks overlaps by their area or length on the same ellipsoid.
-The same WGS 84 measure backs the attribute table's **Calculate Geometry** (`edit.calculateGeometry`), the
+The same WGS 84 measure backs the attribute table's **Calculate Geometry** (`edit.calculateGeometry`,
+unless it is given a projected `epsg`, where it is planar and differs: see [Editing](editing.md)), the
 [expressions](expressions.md#values)' `$area`, `$perimeter` and `$length`, the map's
 **Measure** tools on the Earth, and every network tool's edge and route lengths, so all of these
 read the same number for the same geometry, with one exception. A polygon ring with a full-turn
@@ -791,7 +849,22 @@ before `crs` was there; so does a layer read in a system that can't hold a raste
 geocentric one) or that this version can't project to, with a notice saying which. A script
 written when these tools worked in degrees is told: the notice names the extent, pixel size or range
 it gave, now read in the layer's units, and says when a given extent holds none of the points. Another geographic `crs` is refused, and points the system can't
-hold are left out and counted.
+hold are left out and counted. A raster made in degrees refuses an extent that degrees can't
+hold (a latitude past ±90, a longitude past ±360, or more than 360° across), such as one in
+metres given without `crs`; the error says to set `crs` to the extent's projected system. The
+environment's extent is in longitude and latitude (a layer's or the full extent is converted to
+them) and is held to the same limits: Environments refuses four numbers past them; a view
+showing the world repeated is taken as the whole world's longitudes when it is wider than a turn,
+or cut at ±360 when it is panned past them (the tools compare longitudes without wrapping at
+±180, so a view from 170 to 370 holds the features at 170 to 180, not those at -180 to -170); and the
+Geostatistical Wizard refuses an extent past them however it was set (one saved in an older
+project, for example), asking to set it again. A layer whose coordinates don't match its system,
+such as metres read as degrees, can give one too, and its points land in the wrong place wherever
+they are converted: fix its system with Define Projection, then set the environment's extent again.
+In a raster made in degrees, IDW Interpolation, Ordinary Kriging and the Wizard also refuse points
+past a latitude of ±90 or a longitude of ±360, whether an extent is given or the grid is to be made
+around the points. The error counts them and names Define Projection, to give
+the layer the system its coordinates are in; when only some points are wrong, fix those.
 
 **Ordinary Kriging** (`kriging`) estimates both a value and its uncertainty. Set `input` and a
 numeric `field`, then choose a `model`: **Spherical** (default), **Exponential** or **Gaussian**.
@@ -812,6 +885,25 @@ boundary; they are kept unchanged. Check these features before using the result 
 index, where a tiny sliver can make an apparently empty page. A genuine small piece of a very
 large input can also trigger this notice. Pieces at or above the ratio give no sliver notice,
 and empty intersections are still left out.
+
+Clip writes polygon features with their own vertices where it can, so that a border a clipped
+feature shares with a neighbour the clip leaves whole is usually still the neighbour's, vertex for
+vertex. A feature it keeps whole (wholly inside a mask and clear of its edges, valid, and of up to
+10,000 vertices) is written as the layer has it, its rings only closed and wound as the overlay winds
+them; one of several polygons, which are unioned first, gets its vertices back as below. A feature a clip edge crosses is cut by the boolean
+overlay, which rounds coordinates to a fine grid (about a billionth of the size of the feature and
+its masks together) and leaves out vertices in the middle of straight edges; Clip puts back each of
+the feature's vertices the overlay moved by no more than half a step of that grid (a step, for a
+feature of several polygons) and, next to those, the ones it left out along the edges it kept. A
+vertex put back on a mask's edge can be up to that half step outside the mask, as far as the
+overlay's own rounding moves one (a step, for a feature of several polygons). The new vertices, where a clip edge crosses the feature, are where
+the overlay put them (unless one is within half a step of one of the feature's own), and a straight
+stretch between two of them doesn't get back the vertices left out of it. Where the clip crosses
+both neighbours, the vertex where it crosses their border is worked out for each one and can differ
+between them by up to a step of the grid. An output feature that putting the vertices back would
+leave with a vertex twice in a ring, a ring's area gone or turned over, or (for an output feature of
+up to 10,000 vertices in all its parts) anything else Check Geometry would find, is written as the
+overlay gave it, and Clip says how many output features were (`changed.overlay-grid`).
 
 **Erase** (`erase`) removes from `input` features (points, lines or polygons) their parts inside
 the `erase` polygons. An erase polygon's edge counts as inside it, as for Clip, so a point on the
@@ -880,15 +972,37 @@ field), empty ones included. Selections in both layers are honoured.
 gp.run={"tool":"split","params":{"input":"roads","split":"districts","field":"name"}}
 ```
 
+Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split cut polygons with the
+same boolean overlay as Clip, and put back a cut polygon's own vertices in the same way, within half
+a step of the overlay's grid (a step, for a feature of several polygons): the border a cut polygon
+shares with a neighbour the tool leaves whole is usually still the neighbour's, vertex for vertex.
+Where a part borders a polygon the tool writes too, it gets that polygon's vertices back as well,
+within a step: Update's input polygon those of the update polygons that cut it, Union's or
+Symmetrical Difference's those of the overlay polygons that cut it, and their overlay polygon,
+outside the input, those of the input polygons that overlap it; so an input polygon's parts and an
+overlay polygon's meet where those vertices are. The borders can still differ in places: where a
+mask's edge crosses the feature's, the crossing is as the overlay put it, on each part's own grid,
+and a vertex near it can come back on one side and not the other; and where both layers have
+vertices of their own along an edge between vertices they share, a part gets one layer's: Update's
+rest of an input polygon the update polygon's, which it writes whole, and Union's and Symmetrical
+Difference's parts their own. Where borders must match exactly, check them with a topology tool. A
+part whose vertices can't be put back is written as the overlay gave it, and the tool says, in one
+notice, of how many input (and overlay) features it wrote such a part (`changed.overlay-grid`).
+Union and Symmetrical Difference write an overlay polygon of one part that no input polygon
+overlaps as the layer has it, as Clip writes a feature it keeps whole. A line's vertices are still
+rounded to the overlay's grid where it is cut.
+
 Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split leave out a
 feature of the clip, erase, overlay, update or split layer with no polygon, and say how many: one
 without geometry, a point or line in the polygon layer (as Minimum Bounding Geometry's flat hulls
-are), or an empty polygon. Clip also leaves out a mask whose polygons, unioned, have no area, and
-the others a feature of several parts that, unioned, come to nothing (Update writes it as it is),
-saying how many. Clip also says how many input features it leaves out for having no geometry, or
-an empty one. When none of the features of that layer is left, Clip, Intersect and Split, whose
-result would be empty, stop with an error. In all of them, a feature selected twice in that layer is
-used once.
+are), an empty polygon, or one with a coordinate that isn't a number. Clip also leaves out a mask
+whose polygons, unioned, have no area, and the others a feature of several parts that, unioned, come
+to nothing (Update writes it as it is), saying how many. An input polygon with a coordinate that
+isn't a number is left out by Clip, Intersect and Split and kept uncut by the others, and a line is
+broken at one; each is said, with how many. Clip also says how many input features it leaves out
+for having no geometry, or an empty one. When none of the features of that layer is left, Clip,
+Intersect and Split, whose result would be empty, stop with an error. In all of them, a feature
+selected twice in that layer is used once.
 
 **Near** (`near`) copies `input` and adds, for each feature, the nearest feature of `near`: its OID
 as the attribute table shows it (`near_fid`), the distance to it (`near_dist`, in `units`,
@@ -1023,7 +1137,7 @@ In the Tools pane, use **Add statistic** to pick each field and statistic. The s
 offers the operations supported by that field's type, including percentiles `P1` through `P99`
 for numeric fields. Use **Add field** under **Case Fields** to group by several fields. Move
 entries up or down to choose their output order, or remove them. Leaving Statistics empty keeps
-the single **Statistics Field** shortcut. These lists are also available in ModelBuilder; for an
+the single **Statistics Field** shortcut. These lists are also available in Model Designer; for an
 input produced by another tool, type its field names before running the model.
 
 | Statistic | What it is |
@@ -1137,7 +1251,7 @@ gp.run={"tool":"pivotTable","params":{"input":"incomes","fields":"county","pivot
 | A | 10 | 11 | |
 | B | 20 | | 22 |
 
-Use **Add field** under **Row Fields** in the Tools pane or ModelBuilder to choose several row
+Use **Add field** under **Row Fields** in the Tools pane or Model Designer to choose several row
 fields and order them with **Move up** and **Move down**.
 
 Without `statistic`, each row and pivot value can have one record at most; the tool names the
@@ -1535,7 +1649,11 @@ version RustGIS works with, and only then installs it in its data folder
 (by default `~/.local/share/rustgis/geolibre` on Linux, `~/Library/Application Support/RustGIS/geolibre`
 on macOS, `%LOCALAPPDATA%\RustGIS\geolibre` on Windows). `RUSTGIS_APP_DATA_DIR` overrides the
 data folder; Linux also honours `XDG_DATA_HOME`. From the command line, `gp.installGeolibre`
-does the same.
+installs the same runner synchronously. The desktop install card shows download progress and
+**Cancel**, then **Cancelling…** while a cancelled read unwinds. Cancellation is checked
+between network reads and before the runner replaces an installed copy; a blocked read must end
+or time out first. A notice reports success with the tool count, or failure, even if the Tools
+pane was closed while the installation ran.
 
 To remove it, click **Uninstall** beside *GeoLibre* at the top of the Tools pane, then
 **Confirm uninstall** (`gp.uninstallGeolibre` from the command line): RustGIS deletes the runner
@@ -1545,7 +1663,10 @@ You can install the tools again at any time. In the browser,
 **Remove** unloads the tools and stops loading them when RustGIS starts.
 
 An existing desktop runner is kept when RustGIS updates. To update a runner installed by RustGIS
-in place, run `gp.installGeolibre` from the command line in the updated RustGIS build. It downloads
+in place, run `gp.installGeolibre` from the command line in the updated RustGIS build, as the
+same user as the desktop app and with the same `RUSTGIS_APP_DATA_DIR` (and on Linux
+`XDG_DATA_HOME`), or none when the app uses the default folder; another folder installs a second
+runner the app doesn't use. It downloads
 and checks the replacement before changing the installed program, so a download or verification
 failure leaves the installed runner in place. Restart the desktop app afterwards to reload its
 tools. For a runner you located yourself, download the new release and use **Locate…**.
@@ -1588,6 +1709,17 @@ fix it (also when another runner is used instead; `gp.geolibre` gives it as `pas
 the tools, or locate a runner in that range. A download that fails or is refused
 leaves an installed runner as it was.
 
+A runner in that range but older than the release this RustGIS was built for (the one **Install**
+fetches) is still used, but fixes made since it don't reach its tools. The Tools pane then says so
+under **GeoLibre**, with an **Update** button that installs that release. It can't be pressed while
+a tool, a model, a script or the Assistant runs, and while it installs, a GeoLibre tool's **Run** in
+the Tools pane waits. `gp.geolibre` gives the note as `outdated`, and the first tool run of that
+runner, finished or failed, normally says it too. The desktop remembers the runner Update, Install
+or **Locate…** picks and uses it again at the next start, while it is still there, ahead of
+`RUSTGIS_GEOLIBRE`. Where no runner is remembered (the command line, Python, MCP),
+`RUSTGIS_GEOLIBRE` comes ahead of the installed runner, so when it names the older runner the note
+says to point it at a newer runner or unset it.
+
 Field-name parameters (`field`, `*_field`, `fields` and `*_fields`) have a **Fields** menu beside
 the text box. Pick an input layer or table first, then choose one of its fields. For tools with
 several inputs, the longest matching input-name prefix selects the source: for example,
@@ -1603,6 +1735,13 @@ list syntax, and check the tool's own help for what a weight field left blank me
 - Raster inputs are passed as their own files; vector layers (or their selection) are written
   in the first raster input's coordinate system, or, with no raster input, the UTM zone around
   the data. The latter uses metres; data spanning more than 40° of longitude stays in degrees.
+- The runner writes vector outputs as GeoJSON, usually in WGS 84 longitude/latitude.
+  **Reproject Vector**'s output is then held in the system you asked for (its EPSG code, or an ESRI
+  code EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
+  default, with a `.prj` that says it. Where RustGIS doesn't know the code, or a place can't be
+  held in it (Web Mercator past 85.05°), the layer stays in longitude/latitude, and a
+  [`dropped.crs-name`](loss-codes.md#dropped.crs-name) notice says so; export it with a `crs` to
+  write it in another system.
 - Tools that take several layers (a composite's bands, a mosaic's tiles) list them in order:
   **Add** picks a layer, and ▲ ▼ change its place (the order of the bands, for a composite). From
   the command line, name them separated by `;`: `"inputs":"red;green;blue"`. In the desktop app
@@ -1815,14 +1954,15 @@ too, so a file that opened earlier in the session can be refused later.
 | `densityCells`: cells of a Kernel Density raster | 16 million | 16 bytes a cell | 512 million |
 | `bufferBytes`: memory for Buffer's output and Select Layer By Location's buffered selectors | 512 MiB (128 MiB in the web app) | the bytes themselves | 8 GiB |
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
-| `undoBytes`: estimated feature rows, attributes and geometry kept only in Undo and Redo | 256 MiB | the bytes themselves | 4 GiB |
+| `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
 | `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 5 bytes for each byte of the file (about 800 MiB for every 16 GB) | 4 GiB |
 | `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF, GeoJSON not read in place, and the like; KML, KMZ, LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
-Undo history keeps up to 40 steps. When the estimated memory for saved copies of features
-exceeds `undoBytes`, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
-It keeps the newest Undo step even if that step alone exceeds the limit. The first time this
-happens in a project, a message says so. Edits can still create a temporary full copy of a layer.
+RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
+To stay within these limits, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
+It keeps the newest Undo step even if that step alone exceeds the memory budget. A message appears the first
+time each limit causes steps to be dropped in a project. Edits can still create a
+temporary full copy of a layer.
 
 Before an edit of a layer's or table's features or fields, RustGIS checks that this copy fits
 beside what it already holds: the open layers, tables and rasters, what only Undo and Redo keep,
@@ -1894,9 +2034,16 @@ moves to is read with a short form of its help.
 Accepting a command on a line of its own adds its braces: with its required keys ready for their
 values, the cursor at the first (`map.goToXY {"lon": , "lat": }`), or empty with the cursor inside
 when every key may be left out; a command with no parameters gets none, and a line that has
-parameters keeps them. While you type a command's parameters (the cursor inside its `{…}`), the same help stays by the cursor;
-Escape closes it. A quote that starts a key in a command's braces opens the list of its keys not
-given yet, beside the highlighted key's description; accepting one closes it with its colon
+parameters keeps them. While you type a command's parameters (the cursor inside its `{…}`), the same
+help shows beside the Script pane, level with the line, so the script stays in view. With no room on
+either side it shows by the cursor, short: the signature, cut off past two lines, and the parameter
+the cursor is in, with **More** for the whole help and **Less** to go back (Ctrl+Shift+Space does
+either; on macOS too it is the Ctrl key); a command with no parameters keeps its whole help, with
+no button. Escape closes it. If the help is in the way, drag the grip at its top to move it: it
+shows there from then on, until you close the app, and a double-click on the grip puts it back
+where it goes by itself. A quote that starts a key in a command's
+braces opens the list of its keys not given yet, beside the highlighted key's description; accepting
+one closes it with its colon
 (`"size": `). The same goes in a key's own object, or in each object of its list, for the keys the
 command's description gives it (`topology.rules {"add": {"rule": …}}`). In a `gp.run` line, a
 quote after `"tool": ` opens the list of the tools, beside the highlighted tool's help; accepting
@@ -1949,6 +2096,27 @@ before the same one steps over it, as does a `"` typed before the quote that end
 Backspace in an empty `{}`, `[]` or `""` deletes both. The lists open in a quote that closed
 itself, and accepting keeps that quote. Pasting adds nothing.
 
+The **Script** pane's **Detach** moves its editor to a window of its own, with the script's lines
+numbered: a system window on the desktop, a window inside the app in the browser. The pane's Script
+tab closes, and with no other tab the map takes its room. **Attach**, or closing the window, puts
+the editor back in the pane with the same script and results, and `ui.script.window` does either
+(`{"detached": true}` or `{"detached": false}`; the other of the two without it). While it is out,
+opening the Script pane says where the editor is and brings its window forward. In the desktop
+window the shortcuts with Ctrl (⌘) work as in the app, keys without it stay in the window,
+**Details…** and the right-click menu open there, and a modal dialog, a question or the command
+search comes up in the main window, which comes forward; the editor waits while one asks, and says
+so. The system is asked to draw attention to that window too, which is all it can do on Wayland,
+where a window can't raise itself. In the system window there is no room beside it, so the help of
+a command's parameters shows by the cursor, short, with **More**. Whether the editor is in its
+window, and where the desktop window was and how large, are kept in your settings, not the project,
+for the next time the app starts, as for [the attribute table](#the-attribute-table).
+
+**Collapse long lines**, beside Detach, shows each script line that doesn't fit one row, such as one
+with pasted GeoJSON, as its beginning and `…`. The line with the cursor or the selection shows whole
+while the box or its find bar has the focus, and so does the find bar's current match. Only the view
+changes: the script runs and saves as written. It is off until checked, and isn't remembered the
+next time the app starts.
+
 Ctrl+F (⌘+F on macOS) in the Script box opens a find bar over the box's top right, as a code editor
 does, with the selected text, if it is one line of up to 200 characters (the most each field takes:
 a longer paste is cut, and the bar and Messages say how many characters were left out), in its
@@ -1966,14 +2134,16 @@ the box. Escape in the bar, or the close button, closes it and leaves the curren
 the box. Escape in the box closes it too, once no list or help is open over the box, and the cursor
 stays where it is.
 
-## ModelBuilder
+<a id="modelbuilder"></a>
+
+## Model Designer
 
 <figure markdown="span">
-  ![ModelBuilder after a run: Cities buffered by 300 km clip the Rivers into "Rivers near cities", and Countries are dissolved by continent; every node is ticked and the results are on the map](https://assets.rustgis.app/images/modelbuilder.webp)
+  ![Model Designer after a run: Cities buffered by 300 km clip the Rivers into "Rivers near cities", and Countries are dissolved by continent; every node is ticked and the results are on the map](https://assets.rustgis.app/images/modelbuilder.webp)
   <figcaption>A model after its run: each node is ticked, and its outputs are layers on the map.</figcaption>
 </figure>
 
-**Analyze › Model Builder** opens a model in a view of its own, a tab beside the maps and
+**Analyze › Model Designer** opens a model in a view of its own, a tab beside the maps and
 layouts. A model is a graph of three kinds of node: **inputs** (blue) name layers of the map,
 **tools** (amber) are geoprocessing tools, and **outputs** (green) keep a result as a layer of
 their name.
@@ -2030,7 +2200,7 @@ canvas bounds, are refused before they can be changed. Repeated inputs stay inta
 model is saved or renamed. If import must trim, shorten or replace a model name, or make it unique,
 it reports the change with a notice.
 
-Step files keep the existing 2,000-step limit. Converting steps to a ModelBuilder graph has a
+Step files keep the existing 2,000-step limit. Converting steps to a Model Designer graph has a
 1,000-step limit: opening, exporting or checking (`model.validate`) a larger model as a graph
 gives an error and leaves the
 original steps intact. References to a step that is not earlier in the model, or has no layer
@@ -2039,7 +2209,7 @@ steps or be shared as a web tool.
 
 The Workflows pane's Models section lists the project's models, and New Model From History turns
 the geoprocessing you've run into one. Models made as steps (`model.new` with `steps`, where `%1`
-stands for step 1's output) run as they always have until they are saved from ModelBuilder, which
+stands for step 1's output) run as they always have until they are saved from Model Designer, which
 shows them as a graph and saves them as one. The `model.*` commands build, check (`model.validate`),
 save and run models without the canvas:
 
@@ -2122,10 +2292,30 @@ commands described here aren't on the tab or part of the extension, and run whet
   (desktop) writes a row per band (its number, name and wavelength) and a column per point. From
   scripts, `{"layer": "scene", "points": [[-43.95, -19.92], [-43.96, -19.93]]}` gives one profile
   per point (up to 1,000; a point off the raster keeps its place with null values, and is said),
-  `{"lon", "lat"}` one pixel and `{"zone": "polygons"}` the mean in the selected or first polygon
+  `{"lon", "lat"}` one pixel and `{"zone": "polygons"}` (polygon layer name or id) the mean
+  in its selected or first polygon
   (on the desktop, a script's zone is worked out in the background with the script, up to the
   first line that stops it, as said under **Script**; one after it holds the window);
   every answer has the band names and, when the file gives any, `"wavelengths"` in nanometres.
+  On a raster read in place, point profiles read every band at full resolution from the source.
+  The pane shows **Reading full-resolution spectral point…** and **Cancel** until the answer
+  arrives; a failed read adds no sample. Up to six point reads wait in pick order. A source
+  change discards an outstanding answer. In-place spectral zones also read full-resolution
+  pixels, one bounded tile at a time, with progress and Cancel on desktop and asynchronous reads
+  in the browser. The pane shows the pixel count and each band's mean. A pixel counts only when
+  every band has a finite, valid value; holes are excluded and overlapping polygon parts count
+  each pixel once. Separated parts leave the intervening tiles unread unless conservative projection bounds
+  require a larger window, including a whole-raster fallback when a part bounds a pole. Browser planning and
+  reduction yield so Cancel remains available. A changed raster or polygon discards the
+  outstanding answer. A tile too large
+  for the memory budget is refused: clip the source or use a file with smaller tiles. A zone
+  polygon too large to snapshot is also refused; this snapshot limit applies to held-raster
+  queries too. Source-window planning has a separate memory cap for multipart polygons.
+  Simplify or split that polygon first.
+  Synchronous browser scripts, and desktop script lines beyond the prepared prefix, cannot await
+  source pixels: their point and zone reads use the held overview
+  and report `approximated.overview` (so strict mode refuses the loss). Run the command directly
+  in the app, or through the Assistant or MCP, for an asynchronous full-resolution answer.
   After GeoLibre's spectral profile.
 - **Change Detection** (difference, ratio, percent), **Indices** (NDVI, NDWI, SAVI, NBR, NDBI,
   EVI) and the **Pixel Editor** (set the pixels inside a polygon).
@@ -2185,8 +2375,10 @@ commands described here aren't on the tab or part of the extension, and run whet
     more than three bands (for example RGBI, whose fourth band is data). Other unlabelled
     whole-number data uses 0. A three-band RGB image without alpha or no-data gains an alpha
     band for its outside cells.
-  - Datums are shifted as everywhere in RustGIS, through each system's transformation to WGS 84
-    (a Helmert step for SAD69 or Córrego Alegre, a few metres from the IBGE's grid shifts).
+  - Datums are shifted through each system's transformation to WGS 84 (a Helmert step for SAD69
+    or Córrego Alegre, a few metres from the IBGE's grid shifts), not the transformation for the
+    pair that drawing and tools in a projected system use ([Coordinate Systems and
+    Accuracy](coordinates.md#transformations-between-systems)).
   - The result has to fit in memory (120 million values, cells times bands, or more on a computer
     with more memory; 32 million in the web app): a grid past that is refused, naming the limit. A raster read from its overview is
     projected at that resolution, and the result says so.
@@ -2540,6 +2732,9 @@ one value of a texture that isn't flat are refused too: widen them. At its peak 
 working grids of 16 bytes for each cell of the model and its margins, about 8 times a Float32 model
 and more by its margins; the stretch after them holds 8 bytes a cell. On the desktop it runs in the
 background with progress and Cancel.
+
+A Shaded Relief layer can draw the same texture as one more light, with no raster written: see
+**Texture** under [Rasters](data.md#rasters).
 
 ## Zonal statistics and polygon clipping
 

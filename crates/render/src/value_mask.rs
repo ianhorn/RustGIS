@@ -37,7 +37,8 @@ pub(crate) fn shares(rl: &RasterLayer, mask: &ValueMask, view: &View, place: Pla
     // raster has a value.
     let grey = |lo: f64, hi: f64, invert: bool| {
         let style = RasterStyle {
-            renderer: RasterRenderer::Stretch { band: 0, ramp: ramp.clone(), invert },
+            // By its values, whichever way round the raster is drawn (`Raster::white_is_zero`).
+            renderer: RasterRenderer::Stretch { band: 0, ramp: ramp.clone(), invert: invert != data.white_is_zero },
             stretch: Stretch::Custom { min: lo, max: hi, bands: None },
             dra: false,
             resampling: rl.style.resampling,
@@ -47,6 +48,8 @@ pub(crate) fn shares(rl: &RasterLayer, mask: &ValueMask, view: &View, place: Pla
             rotation: rl.style.rotation,
             // Values its own style hides are no data, as the map draws them.
             mask: rl.style.mask.clone(),
+            // A mask by value, not by the colours drawn: no tone curve.
+            curve: Default::default(),
         };
         let mut pm = Pixmap::new(w, h)?;
         raster::draw(&mut pm, data, &style, None, view, 1.0, full_res, place, Lights::default());
@@ -98,7 +101,9 @@ mod tests {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
         for v in [-1e-10, 0.0, 1e-10, 10.0, 17.5, 19.0, 20.0, 30.0, 41.0, 42.5, 50.0] {
             let r = Raster::new("v", 10, 10, vec![vec![v as f32; 100]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
-            let rl = RasterLayer::from_path(r, "v.tif");
+            let mut white = r.clone();
+            white.white_is_zero = true;
+            let (rl, white) = (RasterLayer::from_path(r, "v.tif"), RasterLayer::from_path(white, "v.tif"));
             for (min, max, inside, feather) in [
                 (Some(20.0), Some(40.0), true, 5.0),
                 (Some(20.0), None, false, 5.0),
@@ -112,6 +117,8 @@ mod tests {
             ] {
                 let mask = ValueMask { raster: "v".into(), min, max, inside, feather };
                 let got = shares(&rl, &mask, &view, Place::Flat(&Flat::Mercator, "mercator"), 4, 4, true).unwrap();
+                let place = Place::Flat(&Flat::Mercator, "mercator");
+                assert_eq!(shares(&white, &mask, &view, place, 4, 4, true).unwrap(), got, "0 as white: {v} in {mask:?}");
                 let want = (mask.share(v) * 255.0).round();
                 assert!(got.iter().all(|s| (f64::from(*s) - want).abs() <= 2.0), "{v} in {mask:?}: {got:?}, not {want}");
             }
@@ -141,12 +148,13 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: rustgis_geom::Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
         };
         let (flat, scale) = (map.flat(), map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M);
-        crate::layer_masks(map, &ctx, w, 4, &flat, "test", scale, false, &mut None)
+        crate::layer_masks(map, &ctx, w, 4, &flat, "test", scale, 0.0, false, &mut None, None)
     }
 
     /// A mask that can't be allocated fails the frame rather than drawing its layer whole.

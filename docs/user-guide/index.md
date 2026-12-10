@@ -8,6 +8,7 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
 | [Web Data](web-data.md) | Public web services and catalogs: STAC, Overture Maps, OpenStreetMap, NASA, open-data portals, satellite embeddings |
 | [Supported Data Formats](data-formats.md) | Every format RustGIS reads and writes, how to add it, and its limits |
 | [Maps and Basemaps](maps.md) | Basemaps and web tile layers, projections, the 3D globe, view effects and navigation |
+| [Coordinate Systems and Accuracy](coordinates.md) | How coordinates are kept, transformed and measured, what RustGIS is suited for today, and its known limits |
 | [Cartography](cartography.md) | Symbology, labeling, layer effects and graphics |
 | [Editing](editing.md) | Creating and modifying features, data design, the clipboard and pop-ups |
 | [Analysis](analysis.md) | Selection and SQL queries, geoprocessing, the GeoLibre tools, guided workflows, imagery, data cubes and time series |
@@ -90,7 +91,7 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
   The planet button above the list switches the map between the Earth and other celestial bodies.
 - **Map view**: one tab per map and layout. The buttons at the top right zoom in, zoom out and go
   to the full extent; the north arrow and scale bar sit in the corners (on a rotated or tilted
-  map, click the north arrow to face north and look straight down); tile credits at the bottom right.
+  map, click the north arrow to face north and look straight down); the credits of its tile layers and other layers at the bottom right.
 - **Panes** (right): Tools (geoprocessing), Symbology, Labeling, Layer Properties, History,
   Bookmarks, Editing, Workflows, Script, SQL, the AI Assistant and more. Open them from **View › Windows** or the commands that use
   them. Each pane opened gets a tab at the top, in the order opened: click a tab to show its pane,
@@ -130,14 +131,14 @@ Messages are collected even while the pane is closed. The newest entries appear 
 command's messages sit under its name, what it worked on (a layer or table) and the UTC time of its
 latest message; a message no command said shows its own time and source (such as Network).
 
-A message that reports lost data is laid out like a compiler's: its severity and
-[loss code](loss-codes.md) (`Warning [changed.truncated] data changed`), the message, then
-**What happened** and **What to do** for that code. Both are built into RustGIS, so
-they read offline; **More in the guide** opens the code's entry. **Undo to before this** takes
-the project back to before that command, and the changes after it, while Undo still reaches it. Expand **Technical
+A message that reports lost data is laid out like a compiler's: its severity and [loss
+code](loss-codes.md) (`Warning [changed.truncated] data changed`), the message, then **What
+happened** and **What to do** for that code. Both are built into RustGIS, so they read offline;
+**More in the guide** opens the code's entry. **Undo to before this** takes the project back to
+before that command, and the changes after it, while Undo still reaches it. Expand **Technical
 details** for failed requests: their address, method, observed HTTP status and duration when
-available. Native connection failures and timeouts are identified when the transport knows
-them; an opaque browser failure does not claim a status or a specific DNS, CORS, or connection cause.
+available. Native connection failures and timeouts are identified when the transport knows them; an
+opaque browser failure does not claim a status or a specific DNS, CORS, or connection cause.
 
 Use **All**, **Errors**, **Warnings**, **Info**, **Network failures** or **Data losses** to filter the history
 (**Network failures** also lists the notes below about omitted absences). **Copy diagnostics**
@@ -186,7 +187,7 @@ version and system; the diagnostics go when you paste them and submit.
 | **Style** | For the layer selected in Layers. A feature layer: Visibility Range, Effects, Drawing, Drawing Effects, Extrusion for polygons (with Faces and Light and Shadow once on) and Layer. A raster layer: Visibility Range, Effects, Compare, Raster Effects, Rendering, Enhancement and Layer. Both: Styles |
 | **Labeling** | For the feature layer selected in Layers: Labels (Label, Properties), Label Class (Class, Field), Text Symbol (Size, Color, Bold, Halo), Label Placement and Label Range. Whatever is selected: Map Labeling (Lock, Pause, View Unplaced, Convert) |
 | **Edit** | Manage Edits (Edit, Save, Undo, Redo, Status, Save to PostGIS and Discard PostGIS Edits on the desktop while a [PostGIS layer is loaded for editing](data.md#editing-postgis-tables), Settings, Templates, Topology), Snapping, Features (Create, Delete, Edit Vertices, Modify), Tools, Elevation, Corrections, Graphics, Graphics and Text, Clipboard |
-| **Analyze** | Geoprocessing (History, Tools, Model Builder, Script, SQL, Environments), Tasks (the Tasks pane; Task: Record Task, New Task From History, Import Task, run a task), AI (AI Assistant), Portal (Feature Analysis, Raster Analysis), Workflows, Raster (Raster Functions, Function Editor, Process), Tools (the tool gallery), Selection, Notebook |
+| **Analyze** | Geoprocessing (History, Tools, Model Designer, Script, SQL, Environments), Tasks (the Tasks pane; Task: Record Task, New Task From History, Import Task, run a task), AI (AI Assistant), Portal (Feature Analysis, Raster Analysis), Workflows, Raster (Raster Functions, Function Editor, Process), Tools (the tool gallery), Selection, Notebook |
 | **View** | Display (Graticule, GPU Rendering), View (Globe, Projection, Global; Local on the desktop), Effects, Scene, Windows, Navigation, Link, Workspace, Animation, Time (Time Slider), Profile (Profile; Time Series on the desktop) |
 | **Publish** | While a layout is open, its groups first (Page, Map Frames, Map Surrounds, Shapes, Text, Export); then Report, Presentation, Output (Export Map, Export Features, Print Map, Capture To Clipboard, Report, Presentation, Export To 3D), Package, Share As, Layout, Save As, Thumbnail |
 | **Plugins** | Plugins (Plugin Manager, Install From File, Browse Plugins), Extensions (the [Extensions](#extensions) window), plus a group for each enabled [plugin](../plugins.md) with commands or tools; a plugin with its own tab adds that tab instead |
@@ -257,12 +258,16 @@ it does not follow symbolic links. Avoid `..` after a symlinked directory; choos
 data location instead.
 
 On the backstage's **Start** or **New** page, choose a blank **Map**, the **World Atlas** sample or
-**Open…**. **Save** and **Save As** write the project, named after its file; a project opened
+**Open…**. In the desktop app, **Recent Projects** below them lists the last 10 projects opened or
+saved, newest first, with each one's name and folder: click one to open it (RustGIS asks first
+about unsaved changes), or **Remove** to take it off the list. A project that has gone says so and
+leaves the list. **Save** and **Save As** write the project, named after its file; a project opened
 from a file is named after that file too. See [Project items](data.md#project-items) for the
 other files RustGIS reads and writes.
 
 Changes to the project are commands, and each can be undone (++ctrl+z++) and redone
-(++ctrl+y++). Undo keeps the last 40 changes; starting or opening another project clears it.
+(++ctrl+y++). Undo and Redo keep up to 200 changes combined, within the [memory budget](analysis.md#analysis-workflows).
+Starting or opening another project clears the history.
 A number dragged or a colour picked in a picker is one change, however far it moves. A number
 typed into a control that changes the map or a layout right away is one change too: it is set
 when you press ++enter++ or click elsewhere, and ++esc++ brings back the value from before. A value
@@ -465,8 +470,12 @@ refuses, with nothing written, when:
   bytes, text in characters the file's code page lacks.
 
 The file keeps its code page (its `.cpg` and the language driver in its `.dbf`), each column's
-width, decimals and type where the values still fit, and its `.prj`. A column that can't hold
-an edited value gets one that can, and a notice names it with its old and new form; a field
+width, decimals and type where the values still fit, and its `.prj`. A float (`F`) column holds
+numbers in exponent notation too (`1.50000000000e+03`, as ArcGIS writes them): values not
+edited keep their text where their record can be matched to the file's (its shape unchanged and
+found once), and are otherwise written as the same number in fixed-point text where it fits; a
+value fixed-point text can't hold exactly is written in exponent notation. A column that can't
+hold an edited value gets one that can, and a notice names it with its old and new form; a field
 deleted or renamed in the layer leaves its column out of the file, and a notice names it too. A layer read in another
 coordinate system than its `.prj` names, including one assigned with Define Projection, gets a
 `.prj` for that system, said too. A shape that wasn't edited is
@@ -563,13 +572,15 @@ with `{"layer":"parcels"}`.
 | ++ctrl+k++ | Command search |
 | ++ctrl+n++ / ++ctrl+o++ / ++ctrl+s++ | New / Open / Save project |
 | ++ctrl+shift+s++ | Save project as |
-| ++ctrl+z++ | Undo |
+| ++ctrl+z++ | Undo; while drawing a line, polygon or measurement, remove its last vertex |
 | ++ctrl+y++ / ++ctrl+shift+z++ | Redo |
 | ++ctrl+t++ | Attribute table |
+| ++ctrl+e++ | Export Features (the active layer) |
 | ++ctrl+f1++ | Collapse or expand the ribbon |
 | ++ctrl+equal++ / ++ctrl+minus++ | Zoom in / out |
 | ++home++ | Full extent |
 | ++esc++ | Back to Explore; cancel a sketch |
+| ++backspace++ | While drawing a line, polygon or measurement on the map, remove its last vertex (in the layer list it still removes the selected layers) |
 | ++delete++ | Delete selected features; with Edit Vertices, the chosen vertex; in a layout, the selected element; in the layer list, remove the selected layers (++backspace++ too) |
 | ++ctrl+d++ | Duplicate the selected layout element |
 | Arrow keys / ++shift++ + arrow keys | Nudge the selected layout element / nudge it further |
@@ -588,13 +599,13 @@ back its typing, not the project's last change.
 scrolled in. Click a layer in the Layers pane and ++delete++ removes it (Undo brings it back),
 whatever is selected on the map; click or scroll the map and it deletes the selected features
 again. When ++delete++ has nothing to act on, a notice says why. In the
-[attribute table](analysis.md#the-attribute-table) the arrow keys move between cells; on the map
-they pan it, and in a layout they nudge the selected element.
+[attribute table](analysis.md#the-attribute-table) the arrow keys move between cells (and
+++shift++ with an arrow does nothing there); on the map they pan it, and in a layout they nudge the selected element.
 
 Copy and Paste follow it too. In the Layers pane they copy and paste the selected layers, as **Copy
 Layer** and **Paste Layer** in a layer's menu do: the copies go above the active layer, or at the
 top of its group. Copying layers puts their names on the clipboard as text, and Paste adds the
 layers while the clipboard still holds those names; features or text copied after that are what
 Paste takes next, in the Layers pane as on the map. Cut does nothing in the Layers pane: copy a
-layer, then remove it with ++delete++. ++ctrl+a++ is left alone in a layout and in ModelBuilder,
+layer, then remove it with ++delete++. ++ctrl+a++ is left alone in a layout and in Model Designer,
 where there are no features to select.

@@ -1405,7 +1405,7 @@ fn a_project_saved_by_an_older_release_opens_as_it_did() {
 
     let mut s = Session::new(Project::default());
     s.run("project.open", &json!({"path": project.display().to_string()})).unwrap();
-    s.wait_in_place_reads();
+    s.wait_in_place_reads().unwrap();
     let kept = s.map().layer_by_name("Kept").unwrap().id;
     let streamed = s.map().layer_by_name("Streamed").unwrap().id;
     // Kept: as saved, in longitude/latitude, its system remembered for exports.
@@ -1692,6 +1692,75 @@ fn a_join_tables_places_dont_decide_the_system() {
     let ds = &s.map().layer_by_name("Owned_2").unwrap().dataset;
     assert_eq!(ds.coord_crs(), UTM);
     assert_eq!(ds.value(0, ds.field_index("owner").unwrap()).to_string(), "far owner");
+}
+
+/// A longitude/latitude join reads the source's keys even when its geometry cannot be placed
+/// there. The same source used as the target still needs conversion and its loss notice.
+#[test]
+fn a_lonlat_join_only_converts_geometry_it_uses() {
+    let mut s = session(Crs::LonLat);
+    let mut owners =
+        Dataset::new("Owners", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer), Field::new("owner", FieldType::Text)]);
+    owners.held_in = UTM;
+    let place = Crs::LonLat.to(UTM).unwrap().point(Coord::new(11.5, 48.7)).unwrap();
+    let line_at = |p: Coord| Some(Geometry::Line(vec![vec![p, Coord::new(p.x + 10.0, p.y)]]));
+    owners.push(line_at(place), vec![Cell::Int(1), Cell::Text("near owner".into())]);
+    owners.push(line_at(Coord::new(1e12, 1e12)), vec![Cell::Int(0), Cell::Text("far owner".into())]);
+    let table = s.project.add_table(owners.clone());
+    let layer = s.map_mut().add_dataset(owners);
+    s.map_mut().layer_mut(layer).unwrap().definition_query = Some("n >= 0".into());
+    let join =
+        json!({"tool":"joinField", "params":{"input":"Parcels", "targetField":"n", "join":"OWNERS", "fields":"owner", "output":"Owned"}});
+    let mark = s.notice_mark();
+    s.run("gp.run", &join).unwrap();
+    let ds = &s.map().layer_by_name("Owned").unwrap().dataset;
+    assert_eq!(ds.value(0, ds.field_index("owner").unwrap()), &Cell::Text("far owner".into()));
+    assert_eq!(ds.coord_crs(), Crs::LonLat);
+    assert_eq!(bits(&held_coords(&s, "Owned")), bits(&held_coords(&s, "Parcels")));
+    let unplaced = "1 feature(s) of 'Owners' (1) have a place that can't be given in longitude/latitude";
+    let notices = s.notices_since(mark);
+    assert!(!notices.iter().any(|n| n.text.contains(unplaced)), "{notices:?}");
+
+    // The same source needs geometry when its definition query measures the features.
+    s.map_mut().layer_mut(layer).unwrap().definition_query = Some("line_length('m') > 0".into());
+    let mark = s.notice_mark();
+    let mut join = join;
+    join["params"]["output"] = json!("Queried owners");
+    s.run("gp.run", &join).unwrap();
+    let ds = &s.map().layer_by_name("Queried owners").unwrap().dataset;
+    assert_eq!(ds.value(0, ds.field_index("owner").unwrap()), &Cell::Null);
+    assert_eq!(ds.value(1, ds.field_index("owner").unwrap()), &Cell::Text("near owner".into()));
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.iter().filter(|n| n.text.contains(unplaced)).count(), 1, "{notices:?}");
+
+    // As the target too, it is converted: a table given by its number, or a layer by its name (one
+    // in a geographic system, which the join doesn't work in).
+    let mut degrees = s.project.tables.iter().find(|t| t.id == table).unwrap().dataset.clone();
+    degrees.name = "Owners in degrees".into();
+    degrees.held_in = Crs::Epsg(4258);
+    degrees.features.set_geometry(0, Some(Geometry::Line(vec![vec![Coord::new(11.5, 48.7), Coord::new(11.6, 48.7)]])));
+    s.map_mut().add_dataset(degrees);
+    for (target, source, name, output) in [
+        (json!(table), json!(table), "Owners", "Self join"),
+        (json!("Owners in degrees"), json!("OWNERS IN DEGREES"), "Owners in degrees", "Self join by name"),
+    ] {
+        let mark = s.notice_mark();
+        s.run(
+            "gp.run",
+            &json!({"tool":"joinField", "params":{"target":target, "targetField":"n", "joinTable":source, "fields":"owner", "output":output}}),
+        )
+        .unwrap();
+        let ds = &s.map().layer_by_name(output).unwrap().dataset;
+        assert_eq!(ds.coord_crs(), Crs::LonLat);
+        assert_eq!(ds.features.len(), 2);
+        let Some(Geometry::Line(parts)) = ds.features.geometry(0) else { panic!("first line was lost") };
+        let first = parts.first().and_then(|part| part.first()).unwrap();
+        assert!((first.x - 11.5).abs() < CLOSE && (first.y - 48.7).abs() < CLOSE, "{first:?}");
+        assert!(ds.features.geometry(1).is_none());
+        let notices = s.notices_since(mark);
+        let unplaced = unplaced.replace("'Owners'", &format!("'{name}'"));
+        assert_eq!(notices.iter().filter(|n| n.text.contains(&unplaced)).count(), 1, "{output}: {notices:?}");
+    }
 }
 
 /// A project giving Web Mercator and longitude/latitude as their EPSG codes (`{"Epsg": 3857}`,
@@ -2611,8 +2680,14 @@ fn an_extent_layers_unplaced_vertices_are_said() {
     let mark = s.notice_mark();
     s.run("raster.rasterize", &json!({"layer": "Plot", "cellSize": 0.001, "crs": "EPSG:4326", "extent": "Clean", "name": "A"})).unwrap();
     assert!(said(&s, mark).iter().all(|n| !n.contains("left out of the grid's extent")), "{:?}", said(&s, mark));
+    let dropped = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedGeometry)).count()
+    };
+    assert_eq!(dropped(&s, mark), 0);
     let mark = s.notice_mark();
     s.run("raster.rasterize", &json!({"layer": "Plot", "cellSize": 0.001, "crs": "EPSG:4326", "extent": "Odd", "name": "B"})).unwrap();
+    // Coded, so `--strict`, Python and MCP see it.
+    assert_eq!(dropped(&s, mark), 1, "{:?}", said(&s, mark));
     assert!(
         said(&s, mark)
             .iter()
@@ -2647,6 +2722,11 @@ fn rasterize_says_the_vertices_left_out_of_its_extent() {
     s.run("raster.rasterize", &json!({"layer": "Plots", "crs": "EPSG:4326", "cellSize": 0.001, "name": "A"})).unwrap();
     let a = said(&s, mark);
     assert!(a.iter().any(|t| t.contains(&format!("Plots: 1 {left_out}"))), "{a:?}");
+    // Coded, so `--strict`, Python and MCP see it.
+    let dropped = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedGeometry)).count()
+    };
+    assert_eq!(dropped(&s, mark), 1, "{a:?}");
     let mark = s.notice_mark();
     s.run(
         "raster.rasterize",
@@ -2655,6 +2735,36 @@ fn rasterize_says_the_vertices_left_out_of_its_extent() {
     .unwrap();
     let b = said(&s, mark);
     assert!(!b.iter().any(|t| t.contains(left_out)), "{b:?}");
+    assert_eq!(dropped(&s, mark), 0, "{b:?}");
+}
+
+/// A feature with a part Rasterize can't place on its grid lost that part when its other parts
+/// were burned (a dropped geometry), and the whole feature when none was (a dropped feature):
+/// a square and a polygon with a vertex far beyond any place UTM holds, as one feature, and the
+/// far polygon alone, burned onto a grid in degrees.
+#[test]
+fn rasterize_tells_a_part_left_out_from_a_feature_left_out() {
+    use rustgis_data::loss::LossCode;
+    let (x0, y0) = (784_000.0, 5_401_300.0);
+    let square: Vec<Coord> =
+        [(0.0, 0.0), (1000.0, 0.0), (1000.0, 1000.0), (0.0, 1000.0), (0.0, 0.0)].iter().map(|(x, y)| Coord::new(x0 + x, y0 + y)).collect();
+    let far = vec![Coord::new(x0, y0), Coord::new(1e12, 1e12), Coord::new(x0, y0 + 500.0), Coord::new(x0, y0)];
+    let mut s = Session::new(Project::default());
+    let both = Geometry::Polygon(vec![vec![square.clone()], vec![far.clone()]]);
+    add_in(&mut s, "Parts", GeometryType::Polygon, vec![both, Geometry::Polygon(vec![vec![far]])], UTM);
+    add_in(&mut s, "Clean", GeometryType::Polygon, vec![Geometry::Polygon(vec![vec![square]])], UTM);
+    let coded = |s: &mut Session, layer: &str| {
+        let mark = s.notice_mark();
+        let p = json!({"layer": layer, "crs": "EPSG:4326", "cellSize": 0.001, "extent": [12.8, 48.6, 12.9, 48.8], "name": format!("{layer} burned")});
+        s.run("raster.rasterize", &p).unwrap();
+        let notices = s.notices_since(mark);
+        let of = |code| notices.iter().filter(|n| n.loss() == Some(code)).map(|n| n.text.clone()).collect::<Vec<_>>();
+        (of(LossCode::DroppedFeature), of(LossCode::DroppedGeometry))
+    };
+    let (features, parts) = coded(&mut s, "Parts");
+    assert_eq!(features, ["Parts: features skipped: 1 with a part that can't be placed on the grid and no other part burned"]);
+    assert_eq!(parts, ["Parts: 1 feature(s) with a part that can't be placed on the grid, left out; their other parts were burned"]);
+    assert_eq!(coded(&mut s, "Clean"), (Vec::new(), Vec::new()));
 }
 
 /// Clean input says nothing of places left out: points and a polygon held in UTM, all of which the

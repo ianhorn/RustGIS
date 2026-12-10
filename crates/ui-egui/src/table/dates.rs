@@ -118,11 +118,12 @@ fn scan(
             DateFormat::new(pattern, year).ok().map(|reader| (reader, Choice { index, examples: Vec::new() }))
         })
         .collect();
-    for (row, f) in ds.features.iter().enumerate() {
+    for (row, f) in ds.features.rows().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        if let Some(value) = f.attrs.get(field).filter(|v| !v.asks_null()) {
+        let value = f.value(field);
+        if !value.asks_null() {
             let text = value.to_string();
             candidates.retain_mut(|(reader, choice)| {
                 let (v, _) = reader.parse(&text, ty);
@@ -387,7 +388,7 @@ mod tests {
             || h.step(),
         );
         assert!(fired);
-        assert_eq!(seen.load(Ordering::SeqCst), 2, "dates::show must drop dialog.dataset before running edit.convertField");
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "dates::show must drop dialog.dataset before running edit.convertField");
         h.run_steps(2);
         assert_eq!(h.state().session.project.table(tid).unwrap().dataset.value(0, 0).to_string(), "2026-05-03");
     }

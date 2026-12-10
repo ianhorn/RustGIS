@@ -4,6 +4,7 @@ pub mod arcgis;
 pub(crate) mod block_model;
 pub mod catalogs;
 pub mod clipboard;
+pub(crate) mod clipboard_source;
 pub mod connections;
 pub mod copernicus;
 pub mod cube;
@@ -22,7 +23,9 @@ pub mod extensions;
 pub mod field;
 pub(crate) mod field_changes;
 pub mod geocode;
+pub mod geolens;
 pub mod geolibre;
+pub mod given_paths;
 pub mod gp;
 pub mod gpkg;
 pub mod graphics;
@@ -32,6 +35,7 @@ pub mod history;
 pub mod imagery;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod in_blocks;
+mod info_chart;
 pub mod items;
 pub mod labels;
 pub mod layer;
@@ -49,6 +53,7 @@ pub mod publish;
 pub mod qgis;
 pub mod raster;
 pub mod reads;
+pub mod relief_presets;
 pub mod repair;
 pub mod report;
 pub mod s3;
@@ -64,6 +69,7 @@ pub mod sql;
 pub mod stac;
 pub mod stac_area;
 pub mod stac_bands;
+pub mod surface;
 pub mod table_stats;
 pub(crate) mod terrain_blocks;
 pub mod tile_export;
@@ -75,6 +81,9 @@ pub mod whole;
 pub mod workflows;
 pub mod workspace;
 pub mod zarr;
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -100,6 +109,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(group::commands());
     v.extend(layer_copy::commands());
     v.extend(raster::commands());
+    v.extend(relief_presets::commands());
     v.extend(repair::commands());
     v.extend(zarr::commands());
     v.extend(cube::commands());
@@ -131,6 +141,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(plugins::commands());
     v.extend(extensions::commands());
     v.extend(sharing::commands());
+    v.extend(geolens::commands());
     v.extend(stac::commands());
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
@@ -146,12 +157,27 @@ pub fn all() -> Vec<CommandSpec> {
     v
 }
 
+/// Looks up a built-in command by id without a session.
+pub fn spec(id: &str) -> Option<&'static CommandSpec> {
+    static SPECS: OnceLock<HashMap<&'static str, CommandSpec>> = OnceLock::new();
+    SPECS
+        .get_or_init(|| {
+            let commands = all();
+            let mut by_id = HashMap::with_capacity(commands.len());
+            for command in commands {
+                by_id.entry(command.id).or_insert(command);
+            }
+            by_id
+        })
+        .get(id)
+}
+
 /// Parse a user-supplied CRS and report an explicit WKT compatibility choice, or a shift its WKT
 /// gives that isn't applied.
 pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::raster::Crs, String> {
     let crs = rustgis_data::raster::Crs::parse(text)?;
     if let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs) {
-        s.warn(format!("crs: {note}"));
+        s.say_warning(note.prefixed("crs"));
     }
     Ok(crs)
 }
@@ -188,7 +214,7 @@ pub(crate) fn say_crs_note(s: &mut Session, text: &str) {
     if let Ok(crs) = rustgis_data::raster::Crs::parse(text)
         && let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs)
     {
-        s.warn(format!("crs: {note}"));
+        s.say_warning(note.prefixed("crs"));
     }
 }
 
@@ -398,6 +424,22 @@ pub fn bool_value(v: &Value) -> Option<bool> {
     }
 }
 
+/// The true/false keys a download request carries to how it is read: a service's features, a
+/// coverage, and an anonymous read. Each is read with [`read_flag`], and a queued request keeps
+/// them as JSON booleans, so text such as `"true"` means what `true` does all the way through.
+pub const READ_FLAGS: [&str; 3] = ["service", "coverage", "anonymous"];
+
+/// One of [`READ_FLAGS`] in `p`, as [`bool_value`] reads it: `"true"` as text counts as `true` does.
+pub fn read_flag(p: &Value, key: &str) -> bool {
+    p.get(key).and_then(bool_value) == Some(true)
+}
+
+/// Whether parameters ask for an anonymous read ([`read_flag`]). Everything that reads the key
+/// decides with this, so no path attaches a stored login to a read asked anonymously.
+pub fn asks_anonymous(p: &Value) -> bool {
+    read_flag(p, "anonymous")
+}
+
 /// A true/false parameter, as [`bool_value`] reads it. Other text (such as `"auto"`) is read as
 /// false, as before; another number, a list or an object is `None` (left as it was), as before;
 /// either way the command's notice names it (#1600). A missing or null parameter is `None`.
@@ -597,18 +639,9 @@ impl<'a> InputContext<'a> {
     /// Resolves numeric, name-before-id and default layer choices for both planner and executor.
     pub fn layer_id(&self, p: &Value) -> Result<u32, String> {
         let map = self.map();
-        match p.get("layer") {
-            Some(Value::Number(n)) => n
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|id| map.layer(*id).is_some())
-                .ok_or_else(|| format!("no layer with id {n}")),
-            Some(Value::String(s)) => map
-                .layer_by_name(s)
-                .map(|l| l.id)
-                .or_else(|| s.parse::<u32>().ok().filter(|id| map.layer(*id).is_some()))
-                .ok_or_else(|| format!("no layer named '{s}'")),
-            _ => {
+        match given_layer(map, p, "layer") {
+            Some(layer) => layer.map(|l| l.id),
+            None => {
                 self.active_layer.filter(|id| map.layer(*id).is_some()).ok_or_else(|| "select a layer in the Layers pane first".to_string())
             }
         }
@@ -619,6 +652,42 @@ impl<'a> InputContext<'a> {
         self.map().layers.iter().map(|l| l.id).filter(|id| picked.contains(id) || self.active_layer == Some(*id)).collect()
     }
 }
+/// The layer of `map` that `p[key]` gives by its id, its name, or its id as text, as
+/// [`InputContext::layer_id`] reads `layer` (#3509); `None` when `key` gives neither.
+pub(crate) fn given_layer<'a>(map: &'a rustgis_map::Map, p: &Value, key: &str) -> Option<Result<&'a rustgis_map::Layer, String>> {
+    Some(match p.get(key)? {
+        Value::Number(n) => {
+            n.as_u64().and_then(|n| u32::try_from(n).ok()).and_then(|id| map.layer(id)).ok_or_else(|| format!("no layer with id {n}"))
+        }
+        Value::String(s) => map
+            .layer_by_name(s)
+            .or_else(|| s.parse::<u32>().ok().and_then(|id| map.layer(id)))
+            .ok_or_else(|| format!("no layer named '{s}'")),
+        _ => return None,
+    })
+}
+/// The name of the layer `p[key]` gives, for a command that looks a layer up by name: an id, or
+/// an id as text, reads as that layer's name (#3509); other text is passed on as given.
+pub(crate) fn given_layer_name<'a>(map: &'a rustgis_map::Map, p: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match p.get(key) {
+        Some(Value::String(s)) if map.layer_by_name(s).is_none() => {
+            s.parse::<u32>().ok().and_then(|id| map.layer(id)).map_or(Ok(Some(s.as_str())), |l| own_name(map, l).map(Some))
+        }
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(v) if !v.is_null() && !v.is_number() => Err(format!("{key} is a layer's name or id")),
+        _ => given_layer(map, p, key).transpose()?.map(|l| own_name(map, l)).transpose(),
+    }
+}
+/// `layer`'s name, for a command that finds its layer again by name: refused when an earlier
+/// layer of `map` has the same name, as the name would find that one instead (#3509).
+pub(crate) fn own_name<'a>(map: &rustgis_map::Map, layer: &'a rustgis_map::Layer) -> Result<&'a str, String> {
+    match map.layer_by_name(&layer.name) {
+        Some(found) if found.id != layer.id => {
+            Err(format!("two layers are named '{}': rename one, or give a layer whose name is its own", layer.name))
+        }
+        _ => Ok(&layer.name),
+    }
+}
 /// Only scalar choices a pure owner transition can model without running a handler.
 #[derive(Clone, Copy)]
 pub(crate) struct Selection {
@@ -626,6 +695,24 @@ pub(crate) struct Selection {
     pub layer: Option<u32>,
     /// A prior rename preserves defaults, but subsequent named/stored map selectors need a new review.
     pub names_changed: bool,
+}
+
+/// Why a resolver couldn't list the files an operation reads or writes ([`Inputs::file_places`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Unlisted {
+    /// Nothing more is known.
+    #[default]
+    Unknown,
+    /// Add Data may read a QGIS style beside `path`; with `"qgisStyle": false` it reads `files`.
+    Style { path: std::path::PathBuf, files: Option<Vec<std::path::PathBuf>> },
+    /// A save would replace this existing file, which isn't the open project's.
+    Replaces(std::path::PathBuf),
+    /// This file couldn't be checked against the open project's (an error other than not found).
+    Unchecked(std::path::PathBuf),
+    /// The call itself is refused, for this reason.
+    Refused(String),
+    /// A raster's companion files weren't listed: its folder has more entries than RustGIS looks through.
+    LargeFolder(std::path::PathBuf),
 }
 
 /// Pure references selected by an executor, before it loads data or changes the session.
@@ -639,6 +726,12 @@ pub(crate) struct Inputs {
     pub unresolved: bool,
     /// Public destination data, separately sanitized for review; never private selector state.
     pub review_places: Vec<String>,
+    /// Complete local file inputs and outputs for Full access. Unknown or partial bindings are `None`.
+    pub file_places: Option<Vec<std::path::PathBuf>>,
+    /// The file the call names, when it names one: Full access checks it whether or not it's there.
+    pub file_given: Option<std::path::PathBuf>,
+    /// Why `file_places` is `None`, when the resolver knows: the policy's refusal says so.
+    pub unlisted: Unlisted,
     /// This owner actually selected the ordinary active/default layer.
     pub uses_default: bool,
 }
@@ -653,6 +746,9 @@ impl Inputs {
             state: serde_json::Value::Null,
             unresolved: false,
             review_places: Vec::new(),
+            file_places: None,
+            file_given: None,
+            unlisted: Unlisted::Unknown,
             uses_default: false,
         }
     }
@@ -684,6 +780,15 @@ impl Inputs {
         Ok(inputs)
     }
 
+    /// Binds the layer `p[key]` gives, as [`given_layer`] reads it: a name may also be a layer
+    /// a batch has yet to add, as [`Inputs::named`] binds it; an id names a layer already there.
+    pub fn given(map: &rustgis_map::Map, p: &serde_json::Value, key: &str) -> Result<Option<Self>, String> {
+        match (given_layer(map, p, key), p.get(key)) {
+            (Some(Err(_)), Some(serde_json::Value::String(name))) => Self::named(map, [name.as_str()]).map(Some),
+            (found, _) => found.transpose().map(|l| l.map(|l| Self::layers([(map, l)]))),
+        }
+    }
+
     /// The ordinary primary selector uses Session's exact numeric/name/default semantics.
     pub fn primary(s: &impl InputSource, p: &serde_json::Value) -> Result<Self, String> {
         let context = s.input_context();
@@ -697,6 +802,9 @@ impl Inputs {
             state: serde_json::Value::Null,
             unresolved: false,
             review_places: Vec::new(),
+            file_places: None,
+            file_given: None,
+            unlisted: Unlisted::Unknown,
             uses_default: !matches!(p.get("layer"), Some(serde_json::Value::String(_) | serde_json::Value::Number(_))),
         })
     }
@@ -717,6 +825,14 @@ impl Inputs {
         self.future_layers.extend(other.future_layers);
         self.unresolved |= other.unresolved;
         self.review_places.extend(other.review_places);
+        self.file_places = self.file_places.take().zip(other.file_places).map(|(mut ours, theirs)| {
+            ours.extend(theirs);
+            ours
+        });
+        self.file_given = self.file_given.take().or(other.file_given);
+        if self.unlisted == Unlisted::Unknown {
+            self.unlisted = other.unlisted;
+        }
         self.uses_default |= other.uses_default;
         if !other.state.is_null() {
             self.state = if self.state.is_null() { other.state } else { serde_json::json!([self.state, other.state]) };

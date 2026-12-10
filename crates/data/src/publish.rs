@@ -28,8 +28,9 @@
 use crate::dbf::{Column, RawTable};
 use crate::io::{DbfStyle, ShapefileParts};
 use crate::raster::Crs;
+use crate::sidecar::Sidecars;
 use crate::sync::{FileSync, Synced};
-use crate::{DataError, Dataset, Feature, FieldType, Geometry, Result, Value};
+use crate::{DataError, Dataset, FieldType, Geometry, Result, Value};
 use std::path::{Path, PathBuf};
 
 mod json;
@@ -55,7 +56,7 @@ pub struct Published {
     /// ([`crate::sync::Synced::native`]).
     pub native: Option<u64>,
     pub features: usize,
-    pub notes: Vec<String>,
+    pub notes: crate::loss::Notes,
 }
 
 /// A refusal: nothing was written.
@@ -104,35 +105,11 @@ fn source_lock(path: &Path) -> Result<SourceLock> {
     if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(refused(path, format!("{} isn't a regular lock file", lock_path.display())));
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
-    }
-    let opened = match options.open(&lock_path) {
-        Ok(file) => {
-            // The empty sidecar contains no source data. Accounts sharing the directory need
-            // read/write access regardless of source groups, ACLs or a private umask: NFS
-            // exclusive locks require a writable handle. Set modes through the open handle.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o666))?;
-            }
-            Ok(file)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            options.create_new(false);
-            options.open(&lock_path)
-        }
-        Err(e) => Err(e),
-    };
-    let file = opened.map_err(|e| refused(path, format!("couldn't open {}: {e}", lock_path.display())))?;
-    if !file.metadata()?.is_file() {
-        return Err(refused(path, "its lock isn't a regular file"));
-    }
+    // The empty sidecar contains no source data. Accounts sharing the directory need read/write
+    // access regardless of source groups, ACLs or a private umask: NFS exclusive locks require a
+    // writable handle, so a new one is made 0o666.
+    let file = crate::io::open_lock_file(&lock_path, true, 0o666)
+        .map_err(|e| refused(path, format!("couldn't open {}: {e}", lock_path.display())))?;
     file.try_lock().map_err(|e| match e {
         std::fs::TryLockError::WouldBlock => refused(path, "another RustGIS publisher holds this source; try again after it finishes"),
         std::fs::TryLockError::Error(e) => refused(path, format!("couldn't lock {}: {e}", lock_path.display())),
@@ -140,47 +117,57 @@ fn source_lock(path: &Path) -> Result<SourceLock> {
     Ok(SourceLock(file))
 }
 
-/// The Shapefile at `path`'s parts as they are, read into memory, with its `.cpg`'s path.
+/// A Shapefile's parts as they are, read into memory, with its `.cpg`'s path. Where each part
+/// is written back is where it was found ([`Sidecars::path`]).
 struct Original {
     shp: Vec<u8>,
     shx: Option<Vec<u8>>,
     dbf: Vec<u8>,
-    /// Where its table is, in whichever case the reader found it, so it is written back there.
-    dbf_path: PathBuf,
     prj: Option<Vec<u8>>,
     cpg: Option<(PathBuf, Vec<u8>)>,
 }
 
 /// Reads an original file at `p`, `None` when absent. The caller supplies format-specific size advice.
+/// Anything there but a regular file (a folder, a named pipe) is an error, never opened for
+/// reading ([`crate::dbf::open_regular_file`]).
 fn read_part(p: &Path, size_error: fn(&str, u64) -> String) -> Result<Option<Vec<u8>>> {
-    match std::fs::metadata(p) {
-        Ok(m) if m.len() > crate::io::max_bytes() => Err(DataError::Format(size_error(&p.to_string_lossy(), crate::io::max_bytes()))),
-        Ok(_) => Ok(Some(std::fs::read(p)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    use std::io::Read;
+    let file = match crate::dbf::open_regular_file(p) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Err(refused(p, "not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let max = crate::io::max_bytes();
+    let too_large = || DataError::Format(size_error(&p.to_string_lossy(), max));
+    let len = file.metadata()?.len();
+    if len > max {
+        return Err(too_large());
     }
+    let mut bytes = Vec::new();
+    let capacity = usize::try_from(len).map_err(|_| too_large())?;
+    bytes.try_reserve_exact(capacity).map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(too_large());
+    }
+    Ok(Some(bytes))
 }
 
 impl Original {
-    /// Reads the parts of the Shapefile at `path`: its `.shp` and `.dbf` must be there; its
-    /// `.shx`, `.prj` and `.cpg` (in whichever case it is spelled) may be.
-    fn read(path: &Path) -> Result<Original> {
+    /// Reads the parts of the Shapefile `files` found: its `.shp` and `.dbf` must be there; its
+    /// `.shx`, `.prj` and `.cpg` may be.
+    fn read(files: &Sidecars) -> Result<Original> {
+        let path = files.file();
         let read = |part: &Path| read_part(part, crate::io::shapefile_size_error);
         let missing = |ext: &str| refused(path, format!("its .{ext} isn't there"));
         let shp = read(path)?.ok_or_else(|| missing("shp"))?;
-        let dbf_path = crate::io::dbf_sidecar(path);
-        let dbf = read(&dbf_path)?.ok_or_else(|| missing("dbf"))?;
-        let shx = read(&path.with_extension("shx"))?;
-        let prj = read(&path.with_extension("prj"))?;
-        let mut cpg = None;
-        for ext in crate::dbf::CPG_SPELLINGS {
-            let p = path.with_extension(ext);
-            if let Some(bytes) = read(&p)? {
-                cpg = Some((p, bytes));
-                break;
-            }
-        }
-        Ok(Original { shp, shx, dbf, dbf_path, prj, cpg })
+        let dbf = read(&files.path("dbf"))?.ok_or_else(|| missing("dbf"))?;
+        let shx = read(&files.path("shx"))?;
+        let prj = read(&files.path("prj"))?;
+        let cpg_path = files.path("cpg");
+        let cpg = read(&cpg_path)?.map(|bytes| (cpg_path, bytes));
+        Ok(Original { shp, shx, dbf, prj, cpg })
     }
 
     /// Its parts as the reader takes them.
@@ -214,23 +201,45 @@ impl Original {
 /// checking Cancel between features; serializing one geometry runs to its end.
 pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
     let _lock = source_lock(path)?;
-    let unchanged = |when: &str| -> Result<()> {
-        refuse_link(path, path)?;
-        for ext in ["shx", "dbf", "prj"].into_iter().chain(crate::dbf::CPG_SPELLINGS) {
-            refuse_link(path, &path.with_extension(ext))?;
+    // Its parts, found once: each is read from and written back to the name it has.
+    let files = Sidecars::shapefile(path);
+    if let Some(other) = files.other_shp() {
+        return Err(refused(
+            path,
+            format!(
+                "{} is there too, a Shapefile of the same name in another case whose parts can't be told from this one's",
+                other.display()
+            ),
+        ));
+    }
+    let now = FileSync::parts_of(&files);
+    // The files as `found`, each as the record has it, none a link, and none there but a regular
+    // file (a named pipe at `roads.cpg` beside the `roads.CPG` read): another program may read it.
+    let unchanged = |found: &Sidecars, when: &str| -> Result<()> {
+        // The file, every spelling there of each part, and the name a part not there yet takes.
+        refuse_link(path, found.file())?;
+        for ext in crate::sidecar::SHAPEFILE_COMPANIONS {
+            for part in found.spellings(ext).into_iter().map(Path::to_path_buf).chain([found.path(ext)]) {
+                refuse_link(path, &part)?;
+                if std::fs::metadata(&part).is_ok_and(|m| !m.is_file()) {
+                    return Err(refused(path, format!("{} is there but isn't a regular file", part.display())));
+                }
+            }
         }
-        refuse_link(path, &crate::io::dbf_sidecar(path))?;
-        let changed = synced.files.changed(path)?;
+        let changed = synced.files.changed_among(&FileSync::parts_of(found))?;
         if changed.is_empty() {
             return Ok(());
         }
         Err(refused(path, format!("{} changed {when}, and writing the layer would overwrite that", changed.join(", "))))
     };
-    unchanged("since the layer was read")?;
-    let original = Original::read(path)?;
+    unchanged(&files, "since the layer was read")?;
+    // A `.prj` a record from an older RustGIS couldn't speak for.
+    let unverified_prj: Vec<String> =
+        synced.files.unverified_among(&now).into_iter().filter(|n| n.to_ascii_lowercase().ends_with(".prj")).collect();
+    let original = Original::read(&files)?;
     let crs = ds.crs.filter(|c| *c != Crs::LonLat);
     let written_crs = crs.unwrap_or(Crs::LonLat);
-    let mut notes = Vec::new();
+    let mut notes = crate::loss::Notes::default();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     let Some(table) = crate::dbf::raw_table(&original.dbf) else {
@@ -246,7 +255,10 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     let mut encoding_notes = crate::loss::Notes::new();
     let ldid = original.dbf.get(29).copied().unwrap_or(0);
     let style = DbfStyle {
-        encoding: crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), ldid, &mut encoding_notes),
+        encoding: match ds.dbf_encoding.as_deref() {
+            Some(label) => crate::dbf::DbfEncoding::parse(label)?,
+            None => crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), ldid, &mut encoding_notes),
+        },
         ldid,
         columns: table.columns.clone(),
     };
@@ -258,21 +270,32 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
 
     // 1. It reads as the layer was read: in the layer's system, and in the file's own
     // coordinates (the system taken for longitude/latitude, which converts nothing).
-    let (as_read, _) = crate::io::read_shapefile_parts(original.parts(), &name, ds.crs)?;
-    if synced.digest_of(&as_read)? != synced.digest() {
-        // Define Projection changes the layer's CRS, which is part of its digest. The
-        // unedited file must still reproduce the saved baseline in its own CRS. Keep the
-        // current-CRS read above for imports with an override and native-coordinate reuse.
-        let (baseline, _) = crate::io::read_shapefile_parts(original.parts(), &name, None)?;
+    let (as_read, _) = crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, ds.crs, ds.dbf_encoding.as_deref())?;
+    let reads_as_recorded = synced.digest_of(&as_read)? == synced.digest();
+    if !reads_as_recorded || !unverified_prj.is_empty() {
+        // The reader preserves native coordinates even with an override. Interpret the same
+        // shared rows in the file's declared CRS to check an older record or a changed override.
+        let text = original.prj.as_deref().and_then(|bytes| std::str::from_utf8(bytes).ok());
+        let declared = crate::io::shapefile_crs(text, &mut crate::ReadReport::default())?.map(|(crs, _)| crs);
+        let mut baseline = as_read.clone();
+        baseline.crs = declared;
+        baseline.held_in = declared.unwrap_or(Crs::LonLat);
         if synced.digest_of(&baseline)? != synced.digest() {
-            return Err(refused(
-                path,
-                "it reads otherwise now than at the saved sync point, even in the file's own coordinate system; the import CRS may differ or RustGIS may read it more fully now: restore the original import CRS or add the file again with the intended CRS",
-            ));
+            let why = if unverified_prj.is_empty() {
+                "it reads otherwise now than at the saved sync point, even in the file's own coordinate system; the import CRS may differ or RustGIS may read it more fully now: restore the original import CRS or add the file again with the intended CRS".to_string()
+            } else {
+                format!(
+                    "{} is there, but the layer's record, from an older RustGIS, doesn't say what it held, and the file read in the system it says isn't the layer as it was read; add the file again",
+                    unverified_prj.join(", ")
+                )
+            };
+            return Err(refused(path, why));
         }
     }
     let raw = match crs {
-        Some(_) => Some(crate::io::read_shapefile_parts(original.parts(), &name, Some(Crs::LonLat))?.0),
+        Some(_) => {
+            Some(crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, Some(Crs::LonLat), ds.dbf_encoding.as_deref())?.0)
+        }
         None => None,
     };
     let as_held = raw.as_ref().map(|raw| (&as_read, raw));
@@ -306,14 +329,26 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     }
     retain_source_numbers(&mut parts, &table, raw.as_ref().unwrap_or(&as_read), &file_layer)?;
     drop(file_layer);
+    // The `.cpg` as the file had it, unless the layer was read with an encoding given for it: the
+    // `.dbf` is written in that one, so the `.cpg` names it (one is added if the file had none),
+    // and the file reads back as it was written without the encoding given again.
+    let cpg_text = |bytes: &[u8]| std::str::from_utf8(bytes).ok().map(|t| t.trim().trim_start_matches('\u{feff}').trim().to_string());
+    let cpg: Option<(PathBuf, Vec<u8>)> = match ds.dbf_encoding.as_deref().map(str::trim) {
+        Some(label) if original.cpg.as_ref().and_then(|(_, b)| cpg_text(b)).as_deref() != Some(label) => {
+            let at = original.cpg.as_ref().map_or_else(|| files.path("cpg"), |(p, _)| p.clone());
+            notes.push(format!("{}: its .cpg now says {label}, the encoding its text is written in", path.display()));
+            Some((at, label.as_bytes().to_vec()))
+        }
+        _ => original.cpg.clone(),
+    };
     let back = ShapefileParts {
         shp: part(&parts, "shp"),
         shx: Some(part(&parts, "shx")),
         dbf: part(&parts, "dbf"),
         prj: None,
-        cpg: original.cpg.as_ref().map(|(_, b)| b.clone()),
+        cpg: cpg.as_ref().map(|(_, b)| b.clone()),
     };
-    let (read_back, _) = crate::io::read_shapefile_parts(back, &name, crs)?;
+    let (read_back, _) = crate::io::read_shapefile_parts_with_encoding(back, &name, crs, ds.dbf_encoding.as_deref())?;
     // Compared as they are when the layer holds its coordinates in the system the file is read
     // back in (its own): written unconverted, they read back exactly. Otherwise both in
     // longitude/latitude, so compared alike whatever systems the two hold them in.
@@ -399,35 +434,90 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
         notes.push(format!("{}: its .prj now says {}, the system the layer is in", path.display(), written_crs.label()));
         parts.push(("prj", prj.into_bytes()));
     }
-    let mut targets: Vec<(PathBuf, Vec<u8>)> = parts
-        .into_iter()
-        .map(|(e, bytes)| (if e == "dbf" { original.dbf_path.clone() } else { crate::io::shapefile_part(path, e) }, bytes))
-        .collect();
-    if let Some((cpg, bytes)) = &original.cpg {
-        targets.push((cpg.clone(), bytes.clone()));
+    let mut targets: Vec<(PathBuf, Vec<u8>)> = parts.into_iter().map(|(e, bytes)| (files.path(e), bytes)).collect();
+    if let Some((at, bytes)) = &cpg {
+        targets.push((at.clone(), bytes.clone()));
     }
     let (rows, native) = crate::sync::digests(&read_back)?;
     // The record of the files as they will be, made before any is placed: once they are, the
     // publish has happened, whatever comes after.
-    let files = FileSync::of_written(path, &targets)?;
+    let record = FileSync::of_written_among(&now, &targets)?;
 
     // Written beside the old parts, checked, and placed.
     let staged = crate::io::stage_shapefile(&targets)?;
-    let checked = (|| -> Result<()> {
+    let checked = (|| -> Result<Sidecars> {
         for ((tmp, _), (_, bytes)) in staged.iter().zip(&targets) {
             if std::fs::read(tmp)? != *bytes {
                 return Err(refused(path, format!("{} didn't read back as written", tmp.display())));
             }
         }
-        unchanged("while the layer was written")
+        // Found again: a part or link put there under another spelling meanwhile is seen, and so
+        // is one the reader would now take instead of the one written.
+        let again = Sidecars::shapefile(path);
+        if let Some(other) = again.other_shp() {
+            return Err(refused(
+                path,
+                format!(
+                    "{} appeared while the layer was written, a Shapefile of the same name in another case whose parts can't be told from this one's",
+                    other.display()
+                ),
+            ));
+        }
+        unchanged(&again, "while the layer was written")?;
+        for ext in std::iter::once("shp").chain(crate::sidecar::SHAPEFILE_COMPANIONS) {
+            let (was, now) = (files.path(ext), again.path(ext));
+            if was != now {
+                return Err(refused(
+                    path,
+                    format!("{} is there now and would be read instead of {}, which this would write", now.display(), was.display()),
+                ));
+            }
+        }
+        // A `.prj` the record couldn't speak for, then or now (one put there meanwhile, beside a
+        // file that had none), isn't counted as changed: its bytes are compared with those read,
+        // so one edited or added while the layer was written isn't written over or kept beside it.
+        let unverified_now = synced.files.unverified_among(&FileSync::parts_of(&again));
+        let prj_unverified = unverified_prj.iter().chain(&unverified_now).any(|n| n.to_ascii_lowercase().ends_with(".prj"));
+        let now_prj = if prj_unverified { read_part(&again.path("prj"), crate::io::shapefile_size_error)? } else { original.prj.clone() };
+        if now_prj != original.prj {
+            let prj = again.path("prj");
+            // The layer in another system writes a `.prj` of its own over whatever is there.
+            let written = targets.iter().any(|(t, _)| t.extension().is_some_and(|e| e.eq_ignore_ascii_case("prj")));
+            return Err(refused(
+                path,
+                match (&original.prj, &now_prj) {
+                    (None, _) if written => {
+                        format!("{} appeared while the layer was written, and writing the layer would overwrite it", prj.display())
+                    }
+                    (None, _) => format!(
+                        "{} appeared while the layer was written, and would be kept beside a file it doesn't describe",
+                        prj.display()
+                    ),
+                    (Some(_), None) => {
+                        format!("{} was removed while the layer was written, and writing the layer would undo that", prj.display())
+                    }
+                    (Some(_), Some(_)) => {
+                        format!("{} changed while the layer was written, and writing the layer would overwrite that", prj.display())
+                    }
+                },
+            ));
+        }
+        Ok(again)
     })();
-    if let Err(e) = checked {
-        crate::io::unstage(&staged);
-        return Err(e);
-    }
-    let kept = crate::io::place_shapefile(path, &staged)?;
+    let again = match checked {
+        Ok(again) => again,
+        Err(e) => {
+            crate::io::unstage(&staged);
+            return Err(e);
+        }
+    };
+    // Its spatial indexes would no longer match; its other spellings of a part stay, as said.
+    let stale: Vec<PathBuf> = crate::sidecar::SHAPEFILE_INDEXES.iter().flat_map(|e| again.spellings(e)).map(Path::to_path_buf).collect();
+    let (kept, stale_left) = crate::io::place_shapefile(files.file(), &staged, &stale)?;
+    notes.extend(again.duplicates_note().map(|text| crate::loss::Note::loss(crate::loss::LossCode::ChangedStaleSidecar, text)));
     notes.extend(crate::io::kept_backups_note(path, &kept));
-    Ok(Published { files, read: read_back, rows, native, features: ds.features.len(), notes })
+    notes.extend(crate::io::kept_indexes_note(path, &stale_left));
+    Ok(Published { files: record, read: read_back, rows, native, features: ds.features.len(), notes })
 }
 
 /// `ds` in the file's coordinate system `crs` (`None`: longitude/latitude), from the system it
@@ -441,9 +531,9 @@ fn in_file<'a>(ds: &'a Dataset, crs: Option<Crs>, as_held: Option<(&Dataset, &Da
     // no place in longitude/latitude is kept, #2032 C2f-4b) can't be told apart from a feature
     // without one, whatever system the layer holds its coordinates in.
     if let Some((read, raw)) = as_held {
-        for (i, (f, r)) in read.features.iter().zip(raw.features.iter()).enumerate() {
+        for (i, (f, r)) in read.features.rows().zip(raw.features.rows()).enumerate() {
             crate::progress::check()?;
-            if f.geometry.is_none() && r.geometry.is_some() {
+            if f.geometry().is_none() && r.geometry().is_some() {
                 return Err(DataError::Format(format!(
                     "source shape {} was read without its geometry (a coordinate that isn't a number), so its native geometry can't be matched safely; add the file again; nothing was written",
                     i + 1
@@ -465,22 +555,24 @@ fn in_file<'a>(ds: &'a Dataset, crs: Option<Crs>, as_held: Option<(&Dataset, &Da
         Some((read, _)) => Some(read.in_lonlat().map_err(DataError::of_conversion)?),
         None => None,
     };
-    let (read, raw): (Vec<&Feature>, Vec<&Feature>) = match (&read_in_lonlat, as_held) {
-        (Some(read), Some((_, raw))) => (read.features.iter().collect(), raw.features.iter().collect()),
+    let (read, raw): (Vec<crate::RowRef<'_>>, Vec<crate::RowRef<'_>>) = match (&read_in_lonlat, as_held) {
+        (Some(read), Some((_, raw))) => (read.features.rows().collect(), raw.features.rows().collect()),
         _ => (Vec::new(), Vec::new()),
     };
     // File reads number rows anew; persistent layer ids can have gaps after a deletion.
     // Exact geometry keys retain correspondence without trusting those regenerated ids.
-    let key = |f: &Feature| serde_json::to_vec(&f.geometry).map_err(|e| DataError::Format(e.to_string()));
+    let key = |f: crate::RowRef<'_>| serde_json::to_vec(&f.geometry()).map_err(|e| DataError::Format(e.to_string()));
     let mut at: std::collections::HashMap<Vec<u8>, (usize, bool)> = std::collections::HashMap::new();
     for (i, f) in read.iter().enumerate() {
         crate::progress::check()?;
-        at.entry(key(f)?)
-            .and_modify(|(first, ambiguous)| *ambiguous |= raw.get(*first).zip(raw.get(i)).is_some_and(|(a, b)| a.geometry != b.geometry))
+        at.entry(key(*f)?)
+            .and_modify(|(first, ambiguous)| {
+                *ambiguous |= raw.get(*first).zip(raw.get(i)).is_some_and(|(a, b)| a.geometry() != b.geometry())
+            })
             .or_insert((i, false));
     }
     let mut rows = Vec::with_capacity(ds.features.len());
-    for f in ds.features.iter() {
+    for f in ds.features.rows() {
         // A shape taken as the file holds it is quick, but a layer of many is not.
         crate::progress::check()?;
         let matched = at.get(&key(f)?);
@@ -488,9 +580,9 @@ fn in_file<'a>(ds: &'a Dataset, crs: Option<Crs>, as_held: Option<(&Dataset, &Da
             return Err(DataError::Format("several source shapes read as the same geometry but have different native coordinates; their correspondence is ambiguous, so nothing was written".into()));
         }
         let held = matched.and_then(|&(i, _)| raw.get(i));
-        let mut row = f.clone();
+        let mut row = f.to_feature();
         match held {
-            Some(h) => row.geometry = h.geometry.clone(),
+            Some(h) => row.geometry = h.geometry().cloned(),
             // Looks at Cancel without counting: the write that follows counts the features.
             None => crate::io::project_each(std::slice::from_mut(&mut row), &t, false)?,
         }
@@ -504,7 +596,7 @@ fn in_file<'a>(ds: &'a Dataset, crs: Option<Crs>, as_held: Option<(&Dataset, &Da
 
 /// A bounded geometry key without retaining a second serialized copy of source coordinates.
 /// Hash collisions and duplicate geometry keys are treated as ambiguous, never as a match.
-fn number_geometry_key(geometry: &Option<Geometry>) -> Result<u64> {
+fn number_geometry_key(geometry: Option<&Geometry>) -> Result<u64> {
     use std::hash::Hasher;
     struct Key(std::collections::hash_map::DefaultHasher);
     impl std::io::Write for Key {
@@ -517,7 +609,7 @@ fn number_geometry_key(geometry: &Option<Geometry>) -> Result<u64> {
         }
     }
     let mut key = Key(std::collections::hash_map::DefaultHasher::new());
-    serde_json::to_writer(&mut key, geometry).map_err(|e| DataError::Format(e.to_string()))?;
+    serde_json::to_writer(&mut key, &geometry).map_err(|e| DataError::Format(e.to_string()))?;
     Ok(key.0.finish())
 }
 
@@ -540,26 +632,26 @@ fn retain_source_numbers(parts: &mut [(&str, Vec<u8>)], original: &RawTable<'_>,
     };
     let le16 = |at| bytes.get(at..at + 2).and_then(|v| <[u8; 2]>::try_from(v).ok()).map(u16::from_le_bytes).map(usize::from);
     let (Some(header), Some(stride)) = (le16(8), le16(10)) else { return Ok(()) };
+    // Each numeric column's place in the original table, found once rather than for every row.
+    let source_of: Vec<Option<usize>> =
+        columns.iter().map(|c| if matches!(c.ty, b'N' | b'F') { original.columns.iter().position(|old| old == c) } else { None }).collect();
     let mut by_shape = std::collections::HashMap::<u64, Option<usize>>::new();
-    for (i, row) in source.features.iter().enumerate() {
+    for (i, row) in source.features.rows().enumerate() {
         crate::progress::check()?;
-        by_shape.entry(number_geometry_key(&row.geometry)?).and_modify(|entry| *entry = None).or_insert(Some(i));
+        by_shape.entry(number_geometry_key(row.geometry())?).and_modify(|entry| *entry = None).or_insert(Some(i));
     }
-    for (row_index, row) in written.features.iter().enumerate() {
+    for (row_index, row) in written.features.rows().enumerate() {
         crate::progress::check()?;
-        let Some(Some(index)) = by_shape.get(&number_geometry_key(&row.geometry)?) else { continue };
-        let Some(before) = source.features.get(*index).filter(|before| before.geometry == row.geometry) else { continue };
+        let Some(Some(index)) = by_shape.get(&number_geometry_key(row.geometry())?) else { continue };
+        let Some(before) = source.features.row(*index).filter(|before| before.geometry() == row.geometry()) else { continue };
         let Some(record) = original.records.get(*index) else { continue };
         let mut offset = 1usize;
         for (column_index, column) in columns.iter().enumerate() {
             let start = header.checked_add(row_index.saturating_mul(stride)).and_then(|v| v.checked_add(offset));
             offset = offset.saturating_add(usize::from(column.len));
-            if !matches!(column.ty, b'N' | b'F') {
-                continue;
-            }
-            let Some(source_column) = original.columns.iter().position(|old| old == column) else { continue };
-            let Some(old) = before.attrs.get(source_column) else { continue };
-            let Some(current) = row.attrs.get(column_index) else { continue };
+            let Some(Some(source_column)) = source_of.get(column_index).copied() else { continue };
+            let Some(old) = before.get(source_column) else { continue };
+            let Some(current) = row.get(column_index) else { continue };
             if old != current || !matches!(old, Value::Int(_) | Value::Float(_)) {
                 continue;
             }
@@ -678,18 +770,55 @@ fn same_shapes(a: &[u8], b: &[u8], tolerance: f64) -> Option<String> {
 #[derive(PartialEq)]
 enum Cell<'a> {
     Bytes(&'a [u8]),
-    /// Negative, the whole digits without leading zeros, the decimals without trailing zeros.
-    Number(bool, &'a [u8], &'a [u8]),
+    Number(Decimal<'a>),
     Empty,
 }
 
-/// A number's text as its sign, whole digits and decimals with the zeros that don't count left
-/// off (`-003.50` is `-3.5`; `-0` is `0`), or `None` when it isn't plain decimal digits.
-fn decimal(text: &[u8]) -> Option<(bool, &[u8], &[u8])> {
-    let (negative, digits) = match text.split_first() {
+/// A number as the decimal its text says ([`decimal`]): its sign, its significant digits (`head`
+/// then `tail`, from the first that isn't 0 to the last that isn't) and how many digits come
+/// before the point, counted from the first of them (negative when zeros come first).
+#[derive(Clone, Copy)]
+struct Decimal<'a> {
+    negative: bool,
+    head: &'a [u8],
+    tail: &'a [u8],
+    point: i64,
+}
+
+impl PartialEq for Decimal<'_> {
+    /// The same number however its text puts it: `1500`, `1.5E+03` and `0001500.000`.
+    fn eq(&self, other: &Self) -> bool {
+        self.negative == other.negative
+            && self.point == other.point
+            && self.head.iter().chain(self.tail).eq(other.head.iter().chain(other.tail))
+    }
+}
+
+/// A text's sign and the rest: `-` is negative, `+` or none isn't.
+fn signed(text: &[u8]) -> (bool, &[u8]) {
+    match text.split_first() {
         Some((b'-', rest)) => (true, rest),
         Some((b'+', rest)) => (false, rest),
         _ => (false, text),
+    }
+}
+
+/// A number's text as the decimal it says ([`Decimal`]): `-003.50` is `-`, `35`, 1, and so is
+/// `-3.5E+00`; `1.00000000000e+06`, as ArcGIS writes a float column, is `1`, 7, as `1000000` is;
+/// `-0` is zero, not negative. `None` when it isn't decimal digits with at most one point and
+/// an exponent of up to four digits (more than any finite `f64` takes).
+fn decimal(text: &[u8]) -> Option<Decimal<'_>> {
+    let (negative, digits) = signed(text);
+    let (digits, exponent) = match digits.iter().position(|b| b.eq_ignore_ascii_case(&b'e')) {
+        Some(at) => {
+            let (minus, exponent) = signed(digits.get(at + 1..)?);
+            if exponent.is_empty() || exponent.len() > 4 || !exponent.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let exponent: i64 = std::str::from_utf8(exponent).ok()?.parse().ok()?;
+            (digits.get(..at)?, if minus { -exponent } else { exponent })
+        }
+        None => (digits, 0),
     };
     let (whole, decimals) = match digits.iter().position(|b| *b == b'.') {
         Some(at) => (digits.get(..at)?, digits.get(at + 1..)?),
@@ -700,7 +829,21 @@ fn decimal(text: &[u8]) -> Option<(bool, &[u8], &[u8])> {
     }
     let whole = whole.get(whole.iter().position(|b| *b != b'0').unwrap_or(whole.len())..)?;
     let decimals = decimals.get(..decimals.iter().rposition(|b| *b != b'0').map_or(0, |i| i + 1))?;
-    Some((negative && !(whole.is_empty() && decimals.is_empty()), whole, decimals))
+    let point = i64::try_from(whole.len()).ok()?.checked_add(exponent)?;
+    let (head, tail, point) = if whole.is_empty() {
+        // `0.0035`: the zeros after the point come before the first digit that counts.
+        let zeros = decimals.iter().position(|b| *b != b'0').unwrap_or(decimals.len());
+        (&b""[..], decimals.get(zeros..)?, point.checked_sub(i64::try_from(zeros).ok()?)?)
+    } else if decimals.is_empty() {
+        // `1500`: its trailing zeros are said by where the point is.
+        (whole.get(..whole.iter().rposition(|b| *b != b'0').map_or(0, |i| i + 1))?, &b""[..], point)
+    } else {
+        (whole, decimals, point)
+    };
+    if head.is_empty() && tail.is_empty() {
+        return Some(Decimal { negative: false, head, tail, point: 0 });
+    }
+    Some(Decimal { negative, head, tail, point })
 }
 
 /// What value `bytes` of a column of type `ty` holds ([`Cell`]).
@@ -722,7 +865,7 @@ fn cell(ty: u8, bytes: &[u8]) -> Cell<'_> {
                 return Cell::Empty;
             }
             match decimal(trimmed) {
-                Some((negative, whole, decimals)) => Cell::Number(negative, whole, decimals),
+                Some(number) => Cell::Number(number),
                 None => Cell::Bytes(trimmed),
             }
         }
@@ -838,9 +981,9 @@ fn geometry_parts(g: Option<&Geometry>) -> Vec<Vec<(f64, f64)>> {
 /// and the largest coordinate difference in degrees. Exact round-trips need no notice.
 fn projection_note(ds: &Dataset, back: &Dataset) -> Result<Option<String>> {
     let (mut count, mut first, mut largest) = (0usize, 0usize, 0.0_f64);
-    for (k, (f, g)) in ds.features.iter().zip(back.features.iter()).enumerate() {
+    for (k, (f, g)) in ds.features.rows().zip(back.features.rows()).enumerate() {
         crate::progress::check()?;
-        let (p, q) = (geometry_parts(f.geometry.as_ref()), geometry_parts(g.geometry.as_ref()));
+        let (p, q) = (geometry_parts(f.geometry()), geometry_parts(g.geometry()));
         if same_coords(&p, &q, 0.0) {
             continue;
         }
@@ -871,20 +1014,20 @@ fn same_rows(ds: &Dataset, back: &Dataset, tolerance: f64) -> Option<String> {
         return Some(format!("its {} features would read back as {}", ds.features.len(), back.features.len()));
     }
     let (mut values, mut first_value, mut shapes, mut first_shape) = (0usize, None, 0usize, None);
-    for (k, (f, g)) in ds.features.iter().zip(back.features.iter()).enumerate() {
-        for (field, (a, b)) in ds.fields.iter().zip(f.attrs.iter().zip(&g.attrs)) {
+    for (k, (f, g)) in ds.features.rows().zip(back.features.rows()).enumerate() {
+        for (field, (a, b)) in ds.fields.iter().zip(f.values().zip(g.values())) {
             if !same_value(field.ty, a, b) {
                 values += 1;
                 first_value.get_or_insert((k, field.name.clone(), a.clone(), b.clone()));
             }
         }
         // Points are compared as parts of one point each, so a point and a multipoint of one agree.
-        let (p, q) = (geometry_parts(f.geometry.as_ref()), geometry_parts(g.geometry.as_ref()));
+        let (p, q) = (geometry_parts(f.geometry()), geometry_parts(g.geometry()));
         let grouping = |g: Option<&Geometry>| match g {
             Some(Geometry::Polygon(polys)) => Some(polys.iter().map(Vec::len).collect::<Vec<_>>()),
             _ => None,
         };
-        if grouping(f.geometry.as_ref()) != grouping(g.geometry.as_ref()) || !same_coords(&p, &q, tolerance) {
+        if grouping(f.geometry()) != grouping(g.geometry()) || !same_coords(&p, &q, tolerance) {
             shapes += 1;
             first_shape.get_or_insert(k);
         }
@@ -910,6 +1053,18 @@ fn same_rows(ds: &Dataset, back: &Dataset, tolerance: f64) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{Coord, Field, GeometryType};
+
+    /// A part just above a growth boundary needs one part's storage, rather than double capacity.
+    #[test]
+    fn original_part_buffer_follows_the_file_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.dbf");
+        let len = 1024 * 1024 + 1;
+        std::fs::File::create(&path).unwrap().set_len(len as u64).unwrap();
+        let bytes = read_part(&path, crate::io::shapefile_size_error).unwrap().unwrap();
+        assert_eq!(bytes.len(), len);
+        assert!(bytes.capacity() <= len + 4096, "{} bytes reserved for a {len}-byte part", bytes.capacity());
+    }
 
     /// A layer held in the file's own system (#2032 C2) is written as it is held; one held in
     /// another is converted from it, without matching the file as read in longitude/latitude.
@@ -959,6 +1114,71 @@ mod tests {
         let (read, files) = FileSync::around(path, || crate::io::read_path(path).unwrap()).unwrap();
         let rows = crate::sync::rows_digest(&read.0).unwrap();
         (read.0, Synced { files: files.unwrap(), rows, native: None })
+    }
+
+    /// Publishing must refuse a skipped FIFO spelling without waiting for a pipe writer.
+    #[cfg(unix)]
+    #[test]
+    fn publish_cpg_fifo_does_not_block() {
+        use std::process::Command;
+        if std::env::var_os("RUSTGIS_PUBLISH_CPG_CHILD").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("parcels.shp");
+            written(&parcels(), &path);
+            std::fs::remove_file(path.with_extension("cpg")).unwrap();
+            assert!(Command::new("mkfifo").arg(path.with_extension("cpg")).status().unwrap().success());
+            // The two spellings are distinct only on a case-sensitive filesystem.
+            if path.with_extension("CPG").exists() {
+                return;
+            }
+            std::fs::write(path.with_extension("CPG"), b"UTF-8").unwrap();
+            let (mut ds, sync) = read(&path);
+            assert!(sync.files.changed(&path).unwrap().is_empty());
+            ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+            let before = std::fs::read(path.with_extension("dbf")).unwrap();
+            let error = shapefile(&ds, &path, &sync).err().unwrap().to_string();
+            assert!(error.contains("regular file"), "{error}");
+            assert_eq!(std::fs::read(path.with_extension("dbf")).unwrap(), before);
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "publish::tests::publish_cpg_fifo_does_not_block", "--nocapture"])
+            .env("RUSTGIS_PUBLISH_CPG_CHILD", "1")
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if std::time::Instant::now() >= until {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("Publish blocked on a CPG FIFO");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: bound the child when a FIFO blocks Publish; no completion signal on failure.
+        }
+    }
+
+    /// A layer read with an encoding given for it is written in that encoding, and the `.cpg`
+    /// that said another now names it, so the file reads back right without the encoding given
+    /// again; the change is said.
+    #[test]
+    fn a_layer_read_with_a_given_encoding_is_saved_with_a_cpg_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parcels.shp");
+        written(&parcels(), &path);
+        std::fs::write(path.with_extension("cpg"), b"UTF-8").unwrap();
+        let (mut ds, sync) = read(&path);
+        // Its ASCII text reads the same in Shift_JIS, as the file the encoding was given for.
+        ds.dbf_encoding = Some("932".into());
+        ds.features.set_value(0, 0, Value::Text("東京".into()));
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert_eq!(std::fs::read(path.with_extension("cpg")).unwrap(), b"932");
+        assert!(published.notes.iter().any(|n| n.contains("its .cpg now says 932")), "{:?}", published.notes);
+        let (again, _) = crate::io::read_path(&path).unwrap();
+        assert_eq!(again.value(0, 0), &Value::Text("東京".into()));
     }
 
     /// An edit is written back: the file reads as the layer, keeps its columns and `.prj`, and
@@ -1024,6 +1244,132 @@ mod tests {
         assert_eq!(raw.records[0][1], literals[0]);
     }
 
+    /// Numbers a `.dbf` holds in exponent notation, as ArcGIS writes its float columns
+    /// (`F(19,11)`, `  1.00000000000e+06`), are the numbers they say (#4163): an edit elsewhere
+    /// publishes, each column keeps its type, width and decimals, untouched cells keep their bytes,
+    /// and an edited number too long for the column in fixed-point text is written in exponent
+    /// notation. A number that isn't finite is still refused, not written empty.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn numbers_in_exponent_notation_publish_as_the_numbers_they_are() {
+        use shapefile::dbase::{FieldValue, Record, TableWriterBuilder};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zones.shp");
+        // `area` is `F(19,11)`; `size` an `N(19,11)` in the same notation, whose numbers also fit
+        // it in fixed-point text. `2.5e+08` doesn't: it takes 21 characters with 11 decimals.
+        let cells = [["1.00000000000e+06", "1.5E+03"], ["2.50000000000e+08", "-2.0e-05"], ["-2.00000000000e-05", "1.59901749900e+05"]];
+        let values = [[1.0e6, 1.5e3], [2.5e8, -2.0e-5], [-2.0e-5, 159_901.749_9]];
+        {
+            let table = TableWriterBuilder::new()
+                .add_character_field("name".try_into().unwrap(), 10)
+                .add_numeric_field("area".try_into().unwrap(), 19, 11)
+                .add_numeric_field("size".try_into().unwrap(), 19, 11);
+            let mut w = shapefile::Writer::from_path(&path, table).unwrap();
+            for x in 0..3u8 {
+                let mut r = Record::default();
+                r.insert("name".into(), FieldValue::Character(Some(format!("z{x}"))));
+                r.insert("area".into(), FieldValue::Numeric(Some(0.0)));
+                r.insert("size".into(), FieldValue::Numeric(Some(0.0)));
+                w.write_shape_and_record(&shapefile::Point::new(f64::from(x), 1.0), &r).unwrap();
+            }
+        }
+        let dbf_path = path.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
+        dbf[32 + 32 + 11] = b'F';
+        let header = usize::from(u16::from_le_bytes([dbf[8], dbf[9]]));
+        let stride = usize::from(u16::from_le_bytes([dbf[10], dbf[11]]));
+        let padded = |s: &str| format!("{s:>19}").into_bytes();
+        let at = |row: usize, column: usize| header + row * stride + 1 + 10 + column * 19;
+        for (row, pair) in cells.iter().enumerate() {
+            for (column, text) in pair.iter().enumerate() {
+                dbf[at(row, column)..at(row, column) + 19].copy_from_slice(&padded(text));
+            }
+        }
+        std::fs::write(&dbf_path, &dbf).unwrap();
+        let columns = crate::dbf::raw_table(&dbf).unwrap().columns;
+
+        let (mut ds, sync) = read(&path);
+        for (row, pair) in values.iter().enumerate() {
+            for (column, value) in pair.iter().enumerate() {
+                assert_eq!(ds.value(row, column + 1).as_f64(), Some(*value), "record {}, {}", row + 1, cells[row][column]);
+            }
+        }
+        // Streamed, as a large file is read, they are the same numbers.
+        let streamed = crate::source::materialize(&crate::source::shp::ShpSource::open_path(&path, "zones").unwrap()).unwrap().0;
+        assert!((0..3).all(|row| (1..3).all(|column| streamed.value(row, column) == ds.value(row, column))));
+        let mut rows: Vec<_> = ds.features.iter().cloned().collect();
+        rows[0].attrs[0] = Value::Text("Z0".into());
+        rows[2].attrs[1] = Value::Float(3.5e8);
+        ds.features = rows.into();
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+        let after = std::fs::read(&dbf_path).unwrap();
+        let raw = crate::dbf::raw_table(&after).unwrap();
+        assert_eq!(raw.columns, columns);
+        for (row, pair) in cells.iter().enumerate() {
+            for (column, text) in pair.iter().enumerate().filter(|&(column, _)| (row, column) != (2, 0)) {
+                assert_eq!(raw.records[row][column + 1], padded(text));
+            }
+        }
+        assert_eq!(raw.records[2][1], padded("3.50000000000e+08"));
+        let (back, _) = crate::io::read_path(&path).unwrap();
+        assert_eq!(back.value(2, 1).as_f64(), Some(3.5e8));
+        assert_eq!(back.value(1, 1).as_f64(), Some(2.5e8));
+
+        // Exported to a new file, its numbers come through, in new columns' fixed-point text.
+        let exported = dir.path().join("exported.shp");
+        crate::io::write_path(&back, &exported).unwrap();
+        let (again, _) = crate::io::read_path(&exported).unwrap();
+        for row in 0..3 {
+            for column in 1..3 {
+                assert_eq!(again.value(row, column).as_f64(), back.value(row, column).as_f64(), "record {}, column {column}", row + 1);
+            }
+        }
+
+        // A whole number past 2^53 would be held only rounded in either notation: it's refused.
+        let (mut ds, sync) = read(&path);
+        let mut rows: Vec<_> = ds.features.iter().cloned().collect();
+        rows[1].attrs[1] = Value::Int(1_000_000_000_000_000_001);
+        ds.features = rows.into();
+        assert!(shapefile(&ds, &path, &sync).is_err(), "1000000000000000001 was published as 1.00000000000e+18");
+        assert_eq!(std::fs::read(&dbf_path).unwrap(), after);
+
+        // A number that isn't finite reads as empty, which publishing would write: it's refused.
+        let mut dbf = after;
+        dbf[at(0, 1)..at(0, 1) + 19].copy_from_slice(&padded("1.0e+999"));
+        std::fs::write(&dbf_path, &dbf).unwrap();
+        let (ds, sync) = read(&path);
+        assert_eq!(ds.value(0, 2), &Value::Null);
+        let Err(refused) = shapefile(&ds, &path, &sync).map(|_| ()) else { panic!("a number read as empty was published") };
+        let refused = refused.to_string();
+        assert!(refused.contains("1 values would change") && refused.contains("1.0e+999"), "{refused}");
+    }
+
+    /// A number's text is the decimal it says whatever its notation; text that isn't a number,
+    /// or an exponent longer than a finite number has, is left as its bytes.
+    #[test]
+    fn a_number_is_the_same_in_fixed_point_and_exponent_notation() {
+        let same = |a: &str, b: &str| cell(b'F', a.as_bytes()) == cell(b'F', b.as_bytes());
+        for (a, b) in [
+            ("1000000.00000000000", "  1.00000000000e+06"),
+            ("1500", "1.5E+03"),
+            ("-0.00002000000", "-2.0e-05"),
+            ("0.0035", "35e-4"),
+            ("-003.50", "-3.5E+00"),
+            ("159901.7499", "1.59901749900e+05"),
+            ("0", "-0.0e+05"),
+            ("12", "0.12e2"),
+        ] {
+            assert!(same(a, b), "{a} and {b}");
+        }
+        for (a, b) in [("1500", "1.5e+02"), ("-2.0e-05", "2.0e-05"), ("15", "1.5"), ("10", "1")] {
+            assert!(!same(a, b), "{a} and {b}");
+        }
+        for text in ["1e", "1e+", "e5", "1.5e+0x", "1e+12345", "1.5e3.0"] {
+            assert!(matches!(cell(b'F', text.as_bytes()), Cell::Bytes(_)), "{text}");
+        }
+    }
+
     /// A table named in upper case (`parcels.DBF`) is written back under that name, and an edit
     /// made to it afterwards outside RustGIS is seen.
     #[test]
@@ -1051,6 +1397,866 @@ mod tests {
         bytes[last] ^= 1;
         std::fs::write(&upper, bytes).unwrap();
         assert_eq!(published.files.changed(&path).unwrap(), ["parcels.DBF"]);
+    }
+
+    /// A Shapefile spelled all in upper case (`ROADS.SHP`, `.SHX`, `.DBF`, `.PRJ`) gets each
+    /// part written back under its own name: no lower-case `.shx` or `.prj` beside the old
+    /// ones, an index that matches the records, and no note of a new system when the system is
+    /// the same. One spelled in lower case keeps its names too. Meaningful where the file system
+    /// tells cases apart; elsewhere it checks the names the parts keep.
+    #[test]
+    fn an_upper_case_shapefile_is_published_under_its_own_names() {
+        for (stem, ext) in [("ROADS", "SHP"), ("roads", "shp")] {
+            for code in [None, Some("EPSG:32616")] {
+                let dir = tempfile::tempdir().unwrap();
+                let lower = dir.path().join(format!("{stem}.shp"));
+                let mut ds = parcels();
+                ds.crs = code.map(|c| Crs::parse(c).unwrap());
+                crate::io::write_path_in(&ds, &lower, ds.crs.unwrap_or(Crs::LonLat)).unwrap();
+                let path = dir.path().join(format!("{stem}.{ext}"));
+                for name in file_names(dir.path()) {
+                    let (base, part) = name.rsplit_once('.').unwrap();
+                    let spelled = if ext == "SHP" { part.to_ascii_uppercase() } else { part.to_ascii_lowercase() };
+                    std::fs::rename(dir.path().join(&name), dir.path().join(format!("{base}.{spelled}"))).unwrap();
+                }
+                let before = file_names(dir.path());
+                assert!(
+                    ["SHX", "DBF", "PRJ"]
+                        .iter()
+                        .all(|e| before.contains(&format!("{stem}.{}", if ext == "SHP" { e.to_string() } else { e.to_ascii_lowercase() }))),
+                    "{before:?}"
+                );
+                let (mut ds, sync) = read(&path);
+                // One record fewer: the index must be written again to match.
+                let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+                ds.features = rows.into();
+                let published = shapefile(&ds, &path, &sync).unwrap();
+                assert!(published.notes.iter().all(|n| !n.contains("now says")), "{stem} {code:?}: {:?}", published.notes);
+                assert_eq!(file_names(dir.path()), before, "{stem} {code:?}");
+                let shx = dir.path().join(format!("{stem}.{}", if ext == "SHP" { "SHX" } else { "shx" }));
+                assert_eq!(std::fs::read(&shx).unwrap().len(), 100 + 8, "{stem} {code:?}");
+                let (back, _) = crate::io::read_path(&path).unwrap();
+                assert_eq!(back.features.len(), 1, "{stem} {code:?}");
+                assert_eq!(back.crs, ds.crs, "{stem} {code:?}");
+                assert!(published.files.changed(&path).unwrap().is_empty(), "{stem} {code:?}");
+            }
+        }
+    }
+
+    /// The names of the files in `dir`, but for hidden ones (the publisher's lock).
+    fn file_names(dir: &Path) -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| !n.starts_with('.')).collect()
+    }
+
+    /// Writes `parcels()` as `ROADS.SHP` in `dir` with its other parts' extensions spelled by
+    /// `spell`, and returns the `.shp`'s path.
+    fn roads(dir: &Path, crs: Option<Crs>, spell: fn(&str) -> String) -> PathBuf {
+        let lower = dir.join("ROADS.shp");
+        let mut ds = parcels();
+        ds.crs = crs;
+        crate::io::write_path_in(&ds, &lower, crs.unwrap_or(Crs::LonLat)).unwrap();
+        for name in file_names(dir) {
+            let (base, ext) = name.rsplit_once('.').unwrap();
+            let ext = if ext.eq_ignore_ascii_case("shp") { "SHP".to_string() } else { spell(ext) };
+            std::fs::rename(dir.join(&name), dir.join(format!("{base}.{ext}"))).unwrap();
+        }
+        dir.join("ROADS.SHP")
+    }
+
+    /// A record made where the file system ignores case can name `ROADS.shx` for `ROADS.SHX`:
+    /// there the same file by its size and hash, so the layer still publishes, under the names
+    /// the files have. Where case is told apart, those names are other files, so it is refused.
+    #[test]
+    fn a_record_naming_its_parts_in_another_case_still_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), Some(Crs::parse("EPSG:32616").unwrap()), |e| e.to_ascii_uppercase());
+        let before = file_names(dir.path());
+        let (mut ds, mut sync) = read(&path);
+        for (name, _) in &mut sync.files.files {
+            if let Some((base, ext)) = name.rsplit_once('.')
+                && ext != "SHP"
+            {
+                *name = format!("{base}.{}", ext.to_ascii_lowercase());
+            }
+        }
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        if !crate::sidecar::tests::ignores_case(dir.path()) {
+            assert!(!sync.files.changed(&path).unwrap().is_empty());
+            assert!(shapefile(&ds, &path, &sync).is_err());
+            assert_eq!(file_names(dir.path()), before);
+            return;
+        }
+        assert!(sync.files.changed(&path).unwrap().is_empty());
+        assert!(sync.files.resized(&path).is_empty());
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+        assert_eq!(file_names(dir.path()), before);
+    }
+
+    /// Where case is told apart, a part that appears under a new spelling beside the one
+    /// recorded (`ROADS.dbf` beside `ROADS.DBF`, even with the same bytes) is a new file the
+    /// reader would take: refused when there before the publish, and when it appears while the
+    /// layer is written.
+    #[test]
+    fn a_new_spelling_of_a_part_is_refused_where_case_is_told_apart() {
+        struct Plant(PathBuf, std::sync::atomic::AtomicBool);
+        impl crate::progress::Probe for Plant {
+            fn cancelled(&self) -> bool {
+                use std::sync::atomic::Ordering;
+                let staged = std::fs::read_dir(&self.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+                if staged && !self.1.swap(true, Ordering::SeqCst) {
+                    std::fs::copy(self.0.join("ROADS.DBF"), self.0.join("ROADS.dbf")).unwrap();
+                }
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        if crate::sidecar::tests::ignores_case(dir.path()) {
+            return;
+        }
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        let (mut ds, sync) = read(&path);
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        std::fs::copy(dir.path().join("ROADS.DBF"), dir.path().join("ROADS.dbf")).unwrap();
+        let e = shapefile(&ds, &path, &sync).err().expect("a new spelling is a change").to_string();
+        assert!(e.contains("ROADS.dbf") && e.contains("changed since the layer was read"), "{e}");
+        std::fs::remove_file(dir.path().join("ROADS.dbf")).unwrap();
+        let shp = std::fs::read(&path).unwrap();
+        let planted = std::sync::Arc::new(Plant(dir.path().to_path_buf(), std::sync::atomic::AtomicBool::new(false)));
+        let e = {
+            let _probe = crate::progress::install(Some(planted.clone()));
+            shapefile(&ds, &path, &sync).err().expect("a new spelling while writing is refused").to_string()
+        };
+        assert!(planted.1.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(e.contains("while the layer was written") || e.contains("would be read instead"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), shp);
+    }
+
+    /// Where case is told apart, another `.shp` of the name in another case (`ROADS.shp`) put
+    /// there while the layer is written refuses the publish, with the file as it was.
+    #[test]
+    fn a_shp_in_another_case_that_appears_while_writing_is_refused() {
+        struct Plant(PathBuf, std::sync::atomic::AtomicBool);
+        impl crate::progress::Probe for Plant {
+            fn cancelled(&self) -> bool {
+                use std::sync::atomic::Ordering;
+                let staged = std::fs::read_dir(&self.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+                if staged && !self.1.swap(true, Ordering::SeqCst) {
+                    std::fs::copy(self.0.join("ROADS.SHP"), self.0.join("ROADS.shp")).unwrap();
+                }
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        if crate::sidecar::tests::ignores_case(dir.path()) {
+            return;
+        }
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        let (mut ds, sync) = read(&path);
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        let shp = std::fs::read(&path).unwrap();
+        let planted = std::sync::Arc::new(Plant(dir.path().to_path_buf(), std::sync::atomic::AtomicBool::new(false)));
+        let e = {
+            let _probe = crate::progress::install(Some(planted.clone()));
+            shapefile(&ds, &path, &sync).err().expect("another .shp while writing is refused").to_string()
+        };
+        assert!(planted.1.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(e.contains("ROADS.shp appeared while the layer was written"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), shp);
+    }
+
+    /// Where case is told apart, reading `ROADS.SHP` beside another Shapefile `ROADS.shp` takes
+    /// the parts spelled in its own case (`ROADS.DBF`, not `ROADS.dbf`) and says the other is
+    /// there.
+    #[test]
+    fn reading_beside_a_shp_of_the_name_in_another_case_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        if crate::sidecar::tests::ignores_case(dir.path()) {
+            return;
+        }
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        let other = tempfile::tempdir().unwrap();
+        let mut one = parcels();
+        let rows: Vec<_> = one.features.iter().skip(1).cloned().collect();
+        one.features = rows.into();
+        crate::io::write_path(&one, &other.path().join("x.shp")).unwrap();
+        for ext in ["shp", "shx", "dbf"] {
+            std::fs::copy(other.path().join(format!("x.{ext}")), dir.path().join(format!("ROADS.{ext}"))).unwrap();
+        }
+        let (ds, report) = crate::io::read_path(&path).unwrap();
+        let owners: Vec<_> = ds.features.iter().map(|f| f.attrs[0].clone()).collect();
+        assert_eq!(owners, [Value::Text("Smith".into()), Value::Text("Jones".into())]);
+        assert!(report.messages.iter().any(|m| m.contains("ROADS.shp is there too") && m.contains("ROADS.DBF")), "{:?}", report.messages);
+        let source = crate::source::shp::ShpSource::open_path(&path, "roads").unwrap();
+        let notes = &crate::source::FeatureSource::info(&source).notes;
+        assert!(notes.iter().any(|m| m.contains("ROADS.shp is there too")), "{notes:?}");
+    }
+
+    /// Beside `ROADS.SHP`, parts spelled in lower case keep their names when published, also
+    /// where the file system ignores case (where `ROADS.SHX` would find `ROADS.shx` too).
+    #[test]
+    fn lower_case_parts_beside_an_upper_case_shp_keep_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_lowercase());
+        let before = file_names(dir.path());
+        assert!(before.contains("ROADS.shx") && before.contains("ROADS.cpg"), "{before:?}");
+        let (mut ds, sync) = read(&path);
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        shapefile(&ds, &path, &sync).unwrap();
+        assert_eq!(file_names(dir.path()), before);
+        assert_eq!(std::fs::read(dir.path().join("ROADS.shx")).unwrap().len(), 100 + 8);
+    }
+
+    /// Saving over an upper-case Shapefile writes each part under its own name, with no
+    /// lower-case copy beside it, and removes its spatial index, which would no longer match.
+    #[test]
+    fn saving_over_an_upper_case_shapefile_leaves_no_lower_case_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        let before = file_names(dir.path());
+        std::fs::write(dir.path().join("ROADS.QIX"), b"old index").unwrap();
+        let mut ds = parcels();
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        let (_, _, notes) = crate::io::write_path_to(&ds, &path, Crs::LonLat, &Default::default()).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(file_names(dir.path()), before);
+        assert_eq!(std::fs::read(dir.path().join("ROADS.SHX")).unwrap().len(), 100 + 8);
+        assert_eq!(crate::io::read_path(&path).unwrap().0.features.len(), 1);
+    }
+
+    /// A probe that runs `plant` on the folder once the parts are staged (a `.tmp` beside them),
+    /// as another program writing there meanwhile would.
+    struct OnStaged(PathBuf, fn(&Path), std::sync::atomic::AtomicBool);
+
+    impl crate::progress::Probe for OnStaged {
+        fn cancelled(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            let staged = std::fs::read_dir(&self.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+            if staged && !self.2.swap(true, Ordering::SeqCst) {
+                (self.1)(&self.0);
+            }
+            false
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+
+    /// Runs `f` with an [`OnStaged`] probe planting `plant` in `dir`, and says whether it planted.
+    fn planting<T>(dir: &Path, plant: fn(&Path), f: impl FnOnce() -> T) -> (T, bool) {
+        let probe = std::sync::Arc::new(OnStaged(dir.to_path_buf(), plant, std::sync::atomic::AtomicBool::new(false)));
+        let out = {
+            let _probe = crate::progress::install(Some(probe.clone()));
+            f()
+        };
+        (out, probe.2.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// A spatial index that can't be removed once a Shapefile is saved over or published is
+    /// said, as it no longer matches the file; one removed says nothing.
+    #[test]
+    fn a_spatial_index_that_cannot_be_removed_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        let qix = dir.path().join("ROADS.QIX");
+        let mut ds = parcels();
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        std::fs::write(&qix, b"old index").unwrap();
+        crate::io::KEEP_STALE.set(true);
+        let saved = crate::io::write_path_to(&ds, &path, Crs::LonLat, &Default::default());
+        crate::io::KEEP_STALE.set(false);
+        let (_, _, notes) = saved.unwrap();
+        assert!(qix.exists());
+        assert_eq!(notes.first().and_then(|n| n.loss), Some(crate::loss::LossCode::ChangedStaleSidecar));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("1 old spatial index could not be removed and no longer matches the file written (ROADS.QIX)"),
+            "{notes:?}"
+        );
+        let (_, _, notes) = crate::io::write_path_to(&ds, &path, Crs::LonLat, &Default::default()).unwrap();
+        assert!(notes.is_empty() && !qix.exists(), "{notes:?}");
+        // Publishing.
+        std::fs::write(&qix, b"old index").unwrap();
+        let (mut ds, sync) = read(&path);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        crate::io::KEEP_STALE.set(true);
+        let published = shapefile(&ds, &path, &sync);
+        crate::io::KEEP_STALE.set(false);
+        let published = published.unwrap();
+        assert!(
+            published
+                .notes
+                .iter()
+                .any(|n| n.loss == Some(crate::loss::LossCode::ChangedStaleSidecar)
+                    && n.contains("1 old spatial index could not be removed")),
+            "{:?}",
+            published.notes
+        );
+        let (mut ds, sync) = read(&path);
+        ds.features.set_value(0, 0, Value::Text("Smith".into()));
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert!(published.notes.iter().all(|n| !n.contains("spatial index")) && !qix.exists(), "{:?}", published.notes);
+    }
+
+    /// In a system no `.prj` can describe, a `.prj` another program puts there while the file is
+    /// saved refuses the save, with nothing written; without one the save goes through.
+    #[test]
+    fn a_prj_that_appears_while_saving_without_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let gnomonic = Crs::parse("+proj=gnom +lat_0=35 +lon_0=-90 +datum=WGS84 +units=m +no_defs").unwrap();
+        let shp = std::fs::read(&path).unwrap();
+        let (saved, planted) = planting(
+            dir.path(),
+            |d| std::fs::write(d.join("ROADS.PRJ"), crate::io::WGS84_PRJ).unwrap(),
+            || crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default()),
+        );
+        assert!(planted);
+        let e = saved.expect_err("a .prj that appeared is refused").to_string();
+        assert!(e.contains("ROADS.PRJ appeared while it was written, and would go on saying another system"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), shp);
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default()).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// Beside a file with no `.prj`, a record from before #1958 names one missing in lower case;
+    /// a `.PRJ` another program puts there while the layer is published refuses the publish
+    /// rather than being kept beside a file it doesn't describe. Without one, the publish goes
+    /// through.
+    #[test]
+    fn a_prj_added_while_publishing_with_an_older_record_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let older = |sync: &mut Synced| {
+            sync.files.every_spelling = false;
+            let entry = sync.files.files.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case("ROADS.PRJ")).unwrap();
+            *entry = ("ROADS.prj".into(), None);
+        };
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        let shp = std::fs::read(&path).unwrap();
+        let (published, planted) =
+            planting(dir.path(), |d| std::fs::write(d.join("ROADS.PRJ"), crate::io::WGS84_PRJ).unwrap(), || shapefile(&ds, &path, &sync));
+        assert!(planted);
+        let e = published.err().expect("a .PRJ added meanwhile is refused").to_string();
+        assert!(e.contains("ROADS.PRJ appeared while the layer was written, and would be kept beside a file it doesn't describe"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), shp);
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        shapefile(&ds, &path, &sync).unwrap();
+        assert!(!dir.path().join("ROADS.PRJ").exists());
+    }
+
+    /// An index another program writes while a Shapefile is saved over is found again and
+    /// removed, as it wouldn't match; a folder named like one is left, and nothing is said.
+    #[test]
+    fn an_index_written_while_saving_is_removed_and_a_folder_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        let (saved, planted) = planting(
+            dir.path(),
+            |d| std::fs::write(d.join("ROADS.QIX"), b"new index").unwrap(),
+            || crate::io::write_path_to(&parcels(), &path, Crs::LonLat, &Default::default()),
+        );
+        assert!(planted);
+        let (_, _, notes) = saved.unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(!dir.path().join("ROADS.QIX").exists());
+        std::fs::create_dir(dir.path().join("ROADS.SBN")).unwrap();
+        let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, Crs::LonLat, &Default::default()).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(dir.path().join("ROADS.SBN").is_dir());
+        // A link at an index's name, dangling too, is removed as before.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("ROADS.QIX")).unwrap();
+            let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, Crs::LonLat, &Default::default()).unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+            assert!(dir.path().join("ROADS.QIX").symlink_metadata().is_err());
+            // A link to a folder is no index: left as it is, and nothing said.
+            std::fs::remove_dir(dir.path().join("ROADS.SBN")).unwrap();
+            std::fs::create_dir(dir.path().join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("ROADS.SBN")).unwrap();
+            let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, Crs::LonLat, &Default::default()).unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+            assert!(dir.path().join("ROADS.SBN").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()));
+        }
+    }
+
+    /// A `.prj` a record from before #1958 couldn't speak for, edited while the layer is
+    /// published, refuses the publish rather than being written over; left alone, the publish
+    /// goes through.
+    #[test]
+    fn a_legacy_prj_edited_while_publishing_is_refused() {
+        let older = |sync: &mut Synced| {
+            sync.files.every_spelling = false;
+            let entry = sync.files.files.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case("ROADS.PRJ")).unwrap();
+            *entry = ("ROADS.prj".into(), None);
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), Some(Crs::parse("EPSG:32616").unwrap()), |e| e.to_ascii_uppercase());
+        let prj = std::fs::read(dir.path().join("ROADS.PRJ")).unwrap();
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        let (published, planted) = planting(
+            dir.path(),
+            |d| {
+                let mut bytes = std::fs::read(d.join("ROADS.PRJ")).unwrap();
+                bytes.push(b' ');
+                std::fs::write(d.join("ROADS.PRJ"), bytes).unwrap();
+            },
+            || shapefile(&ds, &path, &sync),
+        );
+        assert!(planted);
+        let e = published.err().expect("an edited .prj is refused").to_string();
+        assert!(e.contains("ROADS.PRJ changed while the layer was written"), "{e}");
+        std::fs::write(dir.path().join("ROADS.PRJ"), &prj).unwrap();
+        // Removed meanwhile, it is said to have been removed.
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        let (published, planted) =
+            planting(dir.path(), |d| std::fs::remove_file(d.join("ROADS.PRJ")).unwrap(), || shapefile(&ds, &path, &sync));
+        assert!(planted);
+        let e = published.err().expect("a removed .prj is refused").to_string();
+        assert!(e.contains("ROADS.PRJ was removed while the layer was written"), "{e}");
+        std::fs::write(dir.path().join("ROADS.PRJ"), &prj).unwrap();
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        shapefile(&ds, &path, &sync).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("ROADS.PRJ")).unwrap(), prj);
+    }
+
+    /// Where case is told apart, a part there under two spellings (`ROADS.dbf` beside
+    /// `ROADS.DBF`) is saved over as the reader reads it, lower case first, and the other is
+    /// kept, as the save says, in the words the reader uses.
+    #[test]
+    fn saving_over_a_part_spelled_twice_keeps_the_other_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        if crate::sidecar::tests::ignores_case(dir.path()) {
+            return;
+        }
+        let upper = std::fs::read(dir.path().join("ROADS.DBF")).unwrap();
+        std::fs::copy(dir.path().join("ROADS.DBF"), dir.path().join("ROADS.dbf")).unwrap();
+        let before = file_names(dir.path());
+        let mut ds = parcels();
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        let (_, _, notes) = crate::io::write_path_to(&ds, &path, Crs::LonLat, &Default::default()).unwrap();
+        assert_eq!(file_names(dir.path()), before);
+        assert_eq!(std::fs::read(dir.path().join("ROADS.DBF")).unwrap(), upper);
+        let (back, report) = crate::io::read_path(&path).unwrap();
+        assert_eq!(back.features.len(), 1);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].loss, Some(crate::loss::LossCode::ChangedStaleSidecar));
+        let note = notes[0].as_str();
+        assert!(note.contains("ROADS.dbf (not ROADS.DBF)") && note.contains("leaves the others as they are"), "{note}");
+        assert!(report.messages.iter().any(|m| m.as_str() == note), "{:?}", report.messages);
+    }
+
+    /// Where case is told apart, saving to `roads.shp` beside another Shapefile `roads.SHP` (whose
+    /// parts are `roads.SHX`, `roads.DBF`, `roads.PRJ`) is refused before anything is written,
+    /// naming the other file.
+    #[test]
+    fn saving_beside_a_shp_of_the_name_in_another_case_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        if crate::sidecar::tests::ignores_case(dir.path()) {
+            return;
+        }
+        roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        for ext in ["SHP", "SHX", "DBF", "PRJ"] {
+            std::fs::rename(dir.path().join(format!("ROADS.{ext}")), dir.path().join(format!("roads.{ext}"))).unwrap();
+        }
+        std::fs::remove_file(dir.path().join("ROADS.CPG")).unwrap();
+        let bytes = |names: &std::collections::BTreeSet<String>| -> Vec<Vec<u8>> {
+            names.iter().map(|n| std::fs::read(dir.path().join(n)).unwrap()).collect()
+        };
+        let before = file_names(dir.path());
+        assert_eq!(before.len(), 4, "{before:?}");
+        let was = bytes(&before);
+        let e = crate::io::write_path(&parcels(), &dir.path().join("roads.shp")).unwrap_err().to_string();
+        assert!(e.contains("roads.SHP is there too") && e.contains("nothing was written"), "{e}");
+        assert_eq!(file_names(dir.path()), before);
+        assert_eq!(bytes(&before), was);
+    }
+
+    #[test]
+    fn saving_a_new_shapefile_preserves_a_stray_prj() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roads.shp");
+        let prj = path.with_extension("PRJ");
+        let gnomonic = Crs::parse("+proj=gnom +lat_0=35 +lon_0=-90 +datum=WGS84 +units=m +no_defs").unwrap();
+        std::fs::write(&prj, crate::io::WGS84_PRJ).unwrap();
+        let error = crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default()).unwrap_err().to_string();
+        assert!(error.contains("already there") && error.contains("nothing was written"), "{error}");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(prj).unwrap(), crate::io::WGS84_PRJ);
+    }
+
+    /// Saving over a Shapefile in a system no `.prj` can describe writes none and removes the
+    /// old file's `.prj`, which would say another system, and says which, by the name it had.
+    /// A save that can't say so ([`crate::io::write_path_in`]) refuses instead.
+    #[test]
+    fn saving_in_a_system_without_a_prj_removes_the_old_prj_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        let gnomonic = Crs::parse("+proj=gnom +lat_0=35 +lon_0=-90 +datum=WGS84 +units=m +no_defs").unwrap();
+        assert!(crate::raster::wkt::to_wkt(gnomonic).is_none());
+        let before = file_names(dir.path());
+        let shp = std::fs::read(&path).unwrap();
+        let e = crate::io::write_path_in(&parcels(), &path, gnomonic).unwrap_err().to_string();
+        assert!(e.contains("has no .prj form") && e.contains("ROADS.PRJ") && e.contains("nothing was written"), "{e}");
+        assert_eq!((file_names(dir.path()), std::fs::read(&path).unwrap()), (before, shp));
+        let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default()).unwrap();
+        assert!(notes.len() == 1 && notes[0].contains("ROADS.PRJ removed"), "{notes:?}");
+        assert!(!file_names(dir.path()).iter().any(|n| n.to_ascii_lowercase().ends_with(".prj")), "{:?}", file_names(dir.path()));
+        assert_eq!(crate::io::read_path(&path).unwrap().0.features.len(), 2);
+        // A `.prj` that can't be removed still says the old system, and the save says so.
+        std::fs::write(dir.path().join("ROADS.PRJ"), crate::io::WGS84_PRJ).unwrap();
+        crate::io::KEEP_STALE.set(true);
+        let saved = crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default());
+        crate::io::KEEP_STALE.set(false);
+        let (_, _, notes) = saved.unwrap();
+        assert!(dir.path().join("ROADS.PRJ").is_file());
+        assert!(
+            notes.len() == 1
+                && notes[0].contains("1 old .prj could not be removed and still says the old file's system")
+                && notes[0].contains("(ROADS.PRJ)"),
+            "{notes:?}"
+        );
+        // Two spellings kept, where case is told apart: one note counts them.
+        if !crate::sidecar::tests::ignores_case(dir.path()) {
+            std::fs::write(dir.path().join("ROADS.prj"), crate::io::WGS84_PRJ).unwrap();
+            crate::io::KEEP_STALE.set(true);
+            let saved = crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default());
+            crate::io::KEEP_STALE.set(false);
+            let (_, _, notes) = saved.unwrap();
+            let kept: Vec<_> = notes.iter().filter(|n| n.contains("could not be removed")).collect();
+            assert!(kept.len() == 1 && kept[0].contains("2 old .prj files could not be removed and still say"), "{notes:?}");
+            std::fs::remove_file(dir.path().join("ROADS.prj")).unwrap();
+        }
+        // A folder at the name says no system: nothing to refuse or remove, and nothing said.
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        std::fs::create_dir(dir.path().join("ROADS.PRJ")).unwrap();
+        crate::io::write_path_in(&parcels(), &path, gnomonic).unwrap();
+        let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default()).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// A part put there under another spelling while a Shapefile is saved (`ROADS.prj`, where
+    /// the save would write `ROADS.PRJ`), which a reader would take instead, refuses the save
+    /// before any part is placed.
+    #[test]
+    fn a_part_spelled_otherwise_that_appears_while_saving_is_refused() {
+        struct Plant(PathBuf, std::sync::atomic::AtomicBool);
+        impl crate::progress::Probe for Plant {
+            fn cancelled(&self) -> bool {
+                use std::sync::atomic::Ordering;
+                let staged = std::fs::read_dir(&self.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+                if staged && !self.1.swap(true, Ordering::SeqCst) {
+                    std::fs::write(self.0.join("ROADS.prj"), "GEOGCS").unwrap();
+                }
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let shp = std::fs::read(&path).unwrap();
+        let planted = std::sync::Arc::new(Plant(dir.path().to_path_buf(), std::sync::atomic::AtomicBool::new(false)));
+        let e = {
+            let _probe = crate::progress::install(Some(planted.clone()));
+            crate::io::write_path(&parcels(), &path).unwrap_err().to_string()
+        };
+        assert!(planted.1.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(e.contains("ROADS.prj appeared while it was written") && e.contains("nothing was written"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), shp);
+        assert!(!file_names(dir.path()).iter().any(|n| n.ends_with(".tmp")));
+    }
+
+    /// A record from before #1958 names a Shapefile's `.shx` and `.prj` missing in lower case
+    /// (`ROADS.shx`, `ROADS.prj`), as its lookup missed `ROADS.SHX` and `ROADS.PRJ`; also beside
+    /// a lower-case `ROADS.shp`. Neither is a change, so the desktop's watch is quiet and the
+    /// layer publishes. A `.PRJ` changed since, so the file read in its own system isn't the
+    /// layer as read, is still refused; a `.dbf` recorded missing that is there is a change.
+    #[test]
+    fn a_record_from_an_older_lookup_still_publishes_and_still_guards() {
+        // Made by an older RustGIS: without the mark of a lookup of every spelling.
+        let older = |sync: &mut Synced, part: &str| {
+            sync.files.every_spelling = false;
+            let entry = sync.files.files.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&format!("ROADS.{part}"))).unwrap();
+            *entry = (format!("ROADS.{}", part.to_ascii_lowercase()), None);
+        };
+        for shp in ["SHP", "shp"] {
+            let dir = tempfile::tempdir().unwrap();
+            let upper = roads(dir.path(), Some(Crs::parse("EPSG:32616").unwrap()), |e| e.to_ascii_uppercase());
+            let path = dir.path().join(format!("ROADS.{shp}"));
+            std::fs::rename(&upper, &path).unwrap();
+            let (mut ds, mut sync) = read(&path);
+            older(&mut sync, "SHX");
+            older(&mut sync, "PRJ");
+            assert!(sync.files.changed(&path).unwrap().is_empty(), "{shp}");
+            assert!(sync.files.resized(&path).is_empty(), "{shp}");
+            let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+            ds.features = rows.into();
+            shapefile(&ds, &path, &sync).unwrap();
+            assert_eq!(std::fs::read(dir.path().join("ROADS.SHX")).unwrap().len(), 100 + 8, "{shp}");
+
+            let (ds, mut sync) = read(&path);
+            older(&mut sync, "SHX");
+            older(&mut sync, "PRJ");
+            let prj = dir.path().join("ROADS.PRJ");
+            let was = std::fs::read(&prj).unwrap();
+            std::fs::write(&prj, crate::raster::wkt::to_wkt(Crs::parse("EPSG:32617").unwrap()).unwrap()).unwrap();
+            assert!(sync.files.changed(&path).unwrap().is_empty(), "{shp}");
+            let e = shapefile(&ds, &path, &sync).err().expect("a .PRJ changed since is refused").to_string();
+            assert!(e.contains("ROADS.PRJ is there, but the layer's record, from an older RustGIS"), "{shp}: {e}");
+            std::fs::write(&prj, was).unwrap();
+
+            let (_, mut sync) = read(&path);
+            older(&mut sync, "SHX");
+            let dbf = sync.files.files.iter_mut().find(|(n, _)| n == "ROADS.DBF").unwrap();
+            *dbf = ("ROADS.dbf".into(), None);
+            assert_eq!(sync.files.changed(&path).unwrap(), ["ROADS.DBF"], "{shp}");
+        }
+    }
+
+    /// A Shapefile whose names the disk stores in other bytes than the path it is opened by
+    /// (macOS keeps `Que\u{301}bec.shp` decomposed and opens it as `Québec.shp`) is read with its
+    /// `.prj` and `.cpg`, as before the parts were found from a listing. Skipped where the disk
+    /// tells the two names apart.
+    #[test]
+    fn a_name_the_disk_stores_otherwise_is_read_with_its_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = tempfile::tempdir().unwrap();
+        let mut ds = parcels();
+        ds.crs = Some(Crs::parse("EPSG:32616").unwrap());
+        crate::io::write_path_in(&ds, &made.path().join("x.shp"), ds.crs.unwrap()).unwrap();
+        std::fs::write(made.path().join("x.cpg"), "UTF-8").unwrap();
+        for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+            std::fs::copy(made.path().join(format!("x.{ext}")), dir.path().join(format!("Que\u{301}bec.{ext}"))).unwrap();
+        }
+        let composed = dir.path().join("Qu\u{e9}bec.shp");
+        if !composed.exists() {
+            return;
+        }
+        let files = Sidecars::shapefile(&composed);
+        for ext in ["shx", "dbf", "prj", "cpg"] {
+            assert!(files.existing(ext).is_some(), "{ext}");
+        }
+        assert!(files.duplicates_note().is_none() && files.other_shp().is_none());
+        let (back, report) = crate::io::read_path(&composed).unwrap();
+        assert_eq!(back.crs, ds.crs, "{report:?}");
+        assert_eq!(back.features.len(), 2);
+        let source = crate::source::shp::ShpSource::open_path(&composed, "q").unwrap();
+        assert_eq!(crate::source::FeatureSource::info(&source).crs, "EPSG:32616");
+    }
+
+    /// A `.shp` the folder lists under the name it is opened by, beside parts the disk stores in
+    /// other bytes (`Qu\u{e9}bec.shp` beside `Que\u{301}bec.prj` and `.cpg` on macOS), is read with
+    /// them: a part with no listed entry is looked for by its spellings before it is taken as
+    /// missing. Without them nothing is found, and the reader says nothing of a `.prj`. It runs
+    /// only on a disk that doesn't tell the two forms apart (macOS) and skips elsewhere; the
+    /// Windows path, a part in another non-ASCII case (`école.dbf` beside `ÉCOLE.SHP`), has no
+    /// test.
+    #[test]
+    fn parts_the_disk_stores_otherwise_beside_a_listed_shp_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = tempfile::tempdir().unwrap();
+        let mut ds = parcels();
+        ds.crs = Some(Crs::parse("EPSG:32616").unwrap());
+        crate::io::write_path_in(&ds, &made.path().join("x.shp"), ds.crs.unwrap()).unwrap();
+        std::fs::write(made.path().join("x.cpg"), "UTF-8").unwrap();
+        for (ext, stem) in
+            [("shp", "Qu\u{e9}bec"), ("shx", "Qu\u{e9}bec"), ("dbf", "Qu\u{e9}bec"), ("prj", "Que\u{301}bec"), ("cpg", "Que\u{301}bec")]
+        {
+            std::fs::copy(made.path().join(format!("x.{ext}")), dir.path().join(format!("{stem}.{ext}"))).unwrap();
+        }
+        let composed = dir.path().join("Qu\u{e9}bec.shp");
+        if !dir.path().join("Qu\u{e9}bec.prj").exists() {
+            return;
+        }
+        let files = Sidecars::shapefile(&composed);
+        assert!(files.existing("prj").is_some() && files.existing("cpg").is_some());
+        assert!(files.duplicates_note().is_none());
+        let (back, report) = crate::io::read_path(&composed).unwrap();
+        assert_eq!(back.crs, ds.crs, "{report:?}");
+        let source = crate::source::shp::ShpSource::open_path(&composed, "q").unwrap();
+        assert_eq!(crate::source::FeatureSource::info(&source).crs, "EPSG:32616");
+        // With them gone, there are none.
+        std::fs::remove_file(dir.path().join("Que\u{301}bec.prj")).unwrap();
+        std::fs::remove_file(dir.path().join("Que\u{301}bec.cpg")).unwrap();
+        let files = Sidecars::shapefile(&composed);
+        assert!(files.existing("prj").is_none() && files.existing("cpg").is_none());
+    }
+
+    /// A record this version made looked for every spelling of each part: a `.PRJ` added after
+    /// it recorded none (`roads.prj` missing) is a change, which the desktop's watch and publish
+    /// see, though a record from before #1958 would have been excused it.
+    #[test]
+    fn a_prj_added_after_a_record_of_this_version_is_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roads.shp");
+        crate::io::write_path_in(&parcels(), &path, Crs::LonLat).unwrap();
+        std::fs::remove_file(path.with_extension("prj")).unwrap();
+        let (ds, sync) = read(&path);
+        assert!(sync.files.every_spelling);
+        assert!(sync.files.changed(&path).unwrap().is_empty());
+        assert!(sync.files.resized(&path).is_empty());
+        std::fs::write(path.with_extension("PRJ"), crate::raster::wkt::to_wkt(Crs::parse("EPSG:32616").unwrap()).unwrap()).unwrap();
+        assert_eq!(sync.files.changed(&path).unwrap(), ["roads.PRJ"]);
+        assert_eq!(sync.files.resized(&path), ["roads.PRJ"]);
+        let e = shapefile(&ds, &path, &sync).err().expect("a .PRJ added since is a change").to_string();
+        assert!(e.contains("roads.PRJ changed since the layer was read"), "{e}");
+    }
+
+    /// Reading a part to publish never opens what isn't a regular file: a named pipe (whose
+    /// open would wait for a writer) or a folder is an error at once, and a missing part none.
+    #[cfg(unix)]
+    #[test]
+    fn a_part_that_isnt_a_file_is_an_error_without_waiting_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("roads.cpg");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        std::fs::create_dir(dir.path().join("roads.prj")).unwrap();
+        let (paths, missing) = ([fifo, dir.path().join("roads.prj")], dir.path().join("roads.shx"));
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let read = |p: &Path| read_part(p, crate::io::shapefile_size_error).map_err(|e| e.to_string());
+                let _ = done.send((paths.iter().map(|p| read(p)).collect::<Vec<_>>(), read(&missing)));
+            })
+            .unwrap();
+        // A read that opened the pipe would never finish: the deadline makes that a failure, not a hang.
+        let (read, missing) = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("reading a named pipe must not wait on it");
+        for r in read {
+            assert!(r.as_ref().is_err_and(|e| e.contains("not a regular file")), "{r:?}");
+        }
+        assert_eq!(missing, Ok(None));
+    }
+
+    /// A part put there under another spelling while the layer is written (`ROADS.cpg`, between
+    /// staging the parts and placing them) is seen by the check before they are placed.
+    #[test]
+    fn a_part_spelled_otherwise_that_appears_while_writing_is_refused() {
+        struct Plant(PathBuf, std::sync::atomic::AtomicBool);
+        impl crate::progress::Probe for Plant {
+            fn cancelled(&self) -> bool {
+                use std::sync::atomic::Ordering;
+                let staged = std::fs::read_dir(&self.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+                if staged && !self.1.swap(true, Ordering::SeqCst) {
+                    std::fs::write(self.0.join("ROADS.cpg"), "UTF-8").unwrap();
+                }
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        std::fs::remove_file(dir.path().join("ROADS.CPG")).unwrap();
+        let shp = std::fs::read(&path).unwrap();
+        let (mut ds, sync) = read(&path);
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        let planted = std::sync::Arc::new(Plant(dir.path().to_path_buf(), std::sync::atomic::AtomicBool::new(false)));
+        let e = {
+            let _probe = crate::progress::install(Some(planted.clone()));
+            shapefile(&ds, &path, &sync).err().expect("a part planted while writing is refused").to_string()
+        };
+        assert!(planted.1.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(e.contains("changed while the layer was written"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), shp);
+        assert!(!file_names(dir.path()).iter().any(|n| n.ends_with(".tmp")));
+    }
+
+    /// Where the file system ignores case, a project naming `roads.shp` for `ROADS.SHP` and its
+    /// parts publishes to them under the names they have.
+    #[test]
+    fn a_path_in_another_case_publishes_under_the_names_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        roads(dir.path(), Some(Crs::parse("EPSG:32616").unwrap()), |e| e.to_ascii_uppercase());
+        let path = dir.path().join("roads.shp");
+        if !path.exists() {
+            return; // The folder tells cases apart: `roads.shp` is another file.
+        }
+        let before = file_names(dir.path());
+        let (mut ds, sync) = read(&path);
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+        assert_eq!(file_names(dir.path()), before);
+        assert!(published.files.changed(&path).unwrap().is_empty());
+    }
+
+    /// A part written for the first time (the `.prj` a defined projection gives) takes the case
+    /// of the `.shp`'s extension: `ROADS.PRJ`.
+    #[test]
+    fn a_new_part_beside_an_upper_case_shp_is_upper_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let (ds, sync) = read(&path);
+        let defined = crate::io::define_projection(&ds, Crs::WebMercator).unwrap();
+        let published = shapefile(&defined, &path, &sync).unwrap();
+        assert!(published.notes.iter().any(|n| n.contains(".prj now says")), "{:?}", published.notes);
+        let names = file_names(dir.path());
+        assert!(names.contains("ROADS.PRJ") && !names.contains("ROADS.prj"), "{names:?}");
+        assert!(published.files.changed(&path).unwrap().is_empty());
+    }
+
+    /// Two `.cpg` files spelled differently, where the file system tells them apart: the reader
+    /// and the publisher take the same one (lower case first), say that the other is there, and
+    /// leave both as they were.
+    #[test]
+    fn the_reader_and_the_publisher_take_the_same_cpg() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parcels.shp");
+        let mut ds = parcels();
+        let mut rows: Vec<_> = ds.features.iter().cloned().collect();
+        rows[0].attrs[0] = Value::Text("Café".into());
+        ds.features = rows.into();
+        crate::io::write_path(&ds, &path).unwrap();
+        let other = path.with_extension("CPG");
+        std::fs::write(&other, "1252").unwrap();
+        if std::fs::read(path.with_extension("cpg")).unwrap() == b"1252" {
+            return; // One file under both names: a file system that ignores case.
+        }
+        let (read_ds, report) = crate::io::read_path(&path).unwrap();
+        assert_eq!(read_ds.features.iter().next().unwrap().attrs[0], Value::Text("Café".into()));
+        assert!(report.messages.iter().any(|m| m.contains("parcels.cpg (not parcels.CPG)")), "{:?}", report.messages);
+        let (mut ds, sync) = read(&path);
+        let mut rows: Vec<_> = ds.features.iter().cloned().collect();
+        rows[1].attrs[0] = Value::Text("Jonés".into());
+        ds.features = rows.into();
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert!(published.notes.iter().any(|n| n.contains("parcels.cpg (not parcels.CPG)")), "{:?}", published.notes);
+        let (back, _) = crate::io::read_path(&path).unwrap();
+        let texts: Vec<_> = back.features.iter().map(|f| f.attrs[0].clone()).collect();
+        assert_eq!(texts, [Value::Text("Café".into()), Value::Text("Jonés".into())]);
+        assert_eq!(std::fs::read(path.with_extension("cpg")).unwrap(), b"UTF-8");
+        assert_eq!(std::fs::read(&other).unwrap(), b"1252");
     }
 
     /// Reads follow symlinks, but replacement would sever them and leave the target stale.
@@ -1112,7 +2318,7 @@ mod tests {
         written(&parcels(), &path);
         std::fs::OpenOptions::new().write(true).open(&dbf).unwrap().set_len(max_bytes() + 1).unwrap();
 
-        let error = Original::read(&path).err().unwrap().to_string();
+        let error = Original::read(&Sidecars::shapefile(&path)).err().unwrap().to_string();
         let limit = (max_bytes() >> 20).to_string();
         assert_eq!(file_size_error_args(&error), Some((dbf.to_str().unwrap(), limit.as_str(), FileSizeAdvice::Shapefile)));
         assert_eq!(std::fs::metadata(&dbf).unwrap().len(), max_bytes() + 1);
@@ -1257,7 +2463,7 @@ mod tests {
             }
             assert!(published.notes.iter().any(|n| n.contains(".prj now says")), "{:?}", published.notes);
             let (back, next) = read(&path);
-            assert_eq!(Original::read(&path).unwrap().crs(), Some(crs));
+            assert_eq!(Original::read(&Sidecars::shapefile(&path)).unwrap().crs(), Some(crs));
             assert_eq!(back.crs, (crs != Crs::LonLat).then_some(crs));
             assert!(same_rows(&defined, &back, PROJECTED_TOLERANCE).is_none());
             assert_eq!(next.rows, published.rows);
@@ -1546,7 +2752,7 @@ mod tests {
         ds.features = rows.into();
         let published = shapefile(&ds, &path, &sync).unwrap();
         assert_eq!(published.notes.len(), 1, "{:?}", published.notes);
-        let note = &published.notes[0];
+        let note = published.notes[0].as_str();
         assert!(note.contains("1 date-time field was written as text (ISO 8601)") && note.contains("'OWNER'"), "{note}");
         assert!(note.contains(&path.display().to_string()), "{note}");
         assert_eq!(published.read.fields[0].ty, FieldType::Text);
@@ -1592,7 +2798,7 @@ mod tests {
         assert_eq!(published.read.fields[0].ty, FieldType::Integer);
         assert_eq!(published.read.features.first().unwrap().attrs[0], Value::Int(100));
         assert_eq!(published.notes.len(), 1, "{:?}", published.notes);
-        let note = &published.notes[0];
+        let note = published.notes[0].as_str();
         assert!(note.contains("1 double field read back as integer") && note.contains("'ID'"), "{note}");
         assert!(note.contains(&path.display().to_string()), "{note}");
     }
@@ -1616,7 +2822,7 @@ mod tests {
         assert_eq!(published.read.fields[1].ty, FieldType::Integer);
         assert_eq!(published.read.features.first().unwrap().attrs[1], Value::Int(100));
         assert_eq!(published.notes.len(), 1, "{:?}", published.notes);
-        let note = &published.notes[0];
+        let note = published.notes[0].as_str();
         assert!(note.contains("'ACRES' N(24,15) to N(24,0)"), "{note}");
         assert!(note.contains(&path.display().to_string()), "{note}");
     }
@@ -1792,7 +2998,7 @@ mod tests {
             assert!(off.is_empty() || off == [2], "{code}: unedited shapes changed: {off:?}");
             if !off.is_empty() {
                 assert_eq!(published.notes.len(), 1, "{code}: {:?}", published.notes);
-                let note = &published.notes[0];
+                let note = published.notes[0].as_str();
                 assert!(
                     note.contains("shapes with projection round-off: 1 (the first, feature 2)") && note.ends_with(" degrees"),
                     "{code}: {note}"
@@ -1896,7 +3102,7 @@ mod tests {
                 let off = differing(&ds, &back.in_lonlat().unwrap());
                 assert!(off.is_empty() || off == [2], "{code} {dy}: unedited shapes changed: {off:?}");
                 assert_eq!(published.notes.len(), usize::from(!off.is_empty()), "{code} {dy}: {:?}", published.notes);
-                if let Some(note) = published.notes.first() {
+                if let Some(note) = published.notes.first().map(crate::loss::Note::as_str) {
                     assert!(
                         note.contains("shapes with projection round-off: 1 (the first, feature 2)")
                             && note.ends_with(" degrees")

@@ -180,6 +180,210 @@ fn complete_chunks_preserve_painter_order_filters_transparency_labels_and_select
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering::Relaxed},
+    };
+
+    // Exercise both budgets in fresh processes before the memory planner reads its override.
+    const CHILD: &str = "RUSTGIS_TEST_LINKED_PROJECTION_BUDGET";
+    let reuse = match std::env::var_os(CHILD) {
+        None => {
+            for (case, bytes) in [("retry", "8589934592"), ("uncached", "1")] {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "stream_tests::linked_projection_is_rebuilt_when_geometry_changes_during_a_draw"])
+                    .env(CHILD, case)
+                    .env(rustgis_data::memory::OVERRIDE, bytes)
+                    .output()
+                    .unwrap();
+                assert!(
+                    child.status.success(),
+                    "{case}: {}{}",
+                    String::from_utf8_lossy(&child.stdout),
+                    String::from_utf8_lossy(&child.stderr)
+                );
+            }
+            return;
+        }
+        Some(case) => case == "retry",
+    };
+
+    // The file is unchanged at the beginning of the second frame. Once that frame reads its
+    // chunk, the source reports a changed version and subsequent reads see the moved feature.
+    struct Changing {
+        first: Chunks,
+        moved: Chunks,
+        phase: Arc<AtomicU8>,
+        discarded_read: Option<u32>,
+    }
+    impl FeatureSource for Changing {
+        fn info(&self) -> &SourceInfo {
+            self.first.info()
+        }
+        fn read(&self, request: &Request) -> rustgis_data::Result<Batch> {
+            if self.phase.load(Relaxed) == 2 { self.moved.read(request) } else { self.first.read(request) }
+        }
+        fn streams_chunks(&self) -> bool {
+            true
+        }
+        fn visits_ids(&self) -> bool {
+            true
+        }
+        fn same_as_opened(&self) -> rustgis_data::Result<bool> {
+            Ok(self.phase.load(Relaxed) != 2)
+        }
+        fn visit_chunks(
+            &self,
+            extent: Option<Extent>,
+            bytes: usize,
+            visit: &mut dyn FnMut(Vec<Feature>) -> rustgis_data::Result<()>,
+        ) -> rustgis_data::Result<Batch> {
+            match self.phase.load(Relaxed) {
+                2 => self.moved.visit_chunks(extent, bytes, visit),
+                phase => {
+                    let read = self.first.visit_chunks(extent, bytes, visit)?;
+                    if phase == 1
+                        && let Some(held) = self.discarded_read
+                    {
+                        // Simulate results reported during the abandoned draw. Their underlying
+                        // jobs may have finished by the time the new source is drawn.
+                        SHADOWS_TO_COME.set(true);
+                        TURNS_TO_COME.set(true);
+                        SHADOW_NOTICES.with_borrow_mut(|notes| notes.push("abandoned shadow notice".into()));
+                        note_held_id(held);
+                        fonts::PENDING_CJK_HIT.set(true);
+                        self.phase.store(2, Relaxed);
+                    }
+                    Ok(read)
+                }
+            }
+        }
+    }
+
+    let mut ds = Dataset::new("changing", GeometryType::Point, vec![]);
+    ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    let mut obstacles = Dataset::new("obstacles", GeometryType::Point, vec![]);
+    obstacles.push(Some(Geometry::Point(Coord::new(-0.04, 0.03))), vec![]);
+    let mut map = Map::new("changing");
+    let mut held = Dataset::new("held", GeometryType::Point, vec![]);
+    held.held_in = rustgis_data::raster::Crs::Epsg(31467);
+    held.push(Some(Geometry::Point(Coord::new(1e15, 5_400_000.0))), vec![]);
+    let held_id = map.add_dataset(held);
+    map.layer_mut(held_id).unwrap().visible = false;
+    let obstacle_layer = map.add_dataset(obstacles);
+    map.layer_mut(obstacle_layer).unwrap().labels.obstacle_weight = 5;
+    let mut one_line = Dataset::new("dashes", GeometryType::Polyline, vec![]);
+    let line = |y| Some(Geometry::Line(vec![vec![Coord::new(-0.06, y), Coord::new(0.06, y)]]));
+    one_line.push(line(-0.04), vec![]);
+    let mut two_lines = one_line.clone();
+    two_lines.push(line(-0.02), vec![]);
+    let dash_layer = map.add_dataset(one_line.clone());
+    map.layer_mut(dash_layer).unwrap().line_strokes =
+        vec![LineStroke { dash: rustgis_map::symbology::Dash::new(&[0.2, 0.2]), ..Default::default() }];
+    map.add_dataset(ds.clone());
+    map.camera = Camera::new(Coord::new(0.0, 0.0), 80.0);
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: map.camera, sky: false };
+
+    let mut moved = ds.clone();
+    moved.features.set_geometry(0, Some(Geometry::Point(Coord::new(0.05, 0.0))));
+    let mut reference = map.clone();
+    reference.layers[0].dataset.features = moved.features.clone();
+    // Keep the frame's picture out of this test so every attempt gathers its own obstacles.
+    let draw = |map: &mut Map| render_cpu(map, &view, true, false, &mut None, &Env::default());
+    let expected = draw(&mut reference).unwrap();
+    approximations::take();
+    let info = SourceInfo {
+        name: ds.name.clone(),
+        format: "test",
+        geometry_type: ds.geometry_type,
+        fields: vec![],
+        extent: ds.extent().union(&moved.extent()),
+        count: Some(1),
+        crs: "EPSG:4326".into(),
+        indexed: false,
+        notes: Default::default(),
+        zm_dropped: false,
+    };
+    let phase = Arc::new(AtomicU8::new(0));
+    let dash_info = SourceInfo {
+        name: two_lines.name.clone(),
+        geometry_type: two_lines.geometry_type,
+        extent: two_lines.extent(),
+        count: Some(2),
+        ..info.clone()
+    };
+    map.layer_mut(dash_layer).unwrap().source = Some(SourceLayer::from_path(
+        "dashes.shp",
+        None,
+        Box::new(Changing {
+            first: Chunks { info: dash_info.clone(), ds: two_lines, size: 2 },
+            moved: Chunks { info: dash_info, ds: one_line, size: 2 },
+            phase: Arc::clone(&phase),
+            discarded_read: None,
+        }),
+    ));
+    map.layers[0].source = Some(SourceLayer::from_path(
+        "changing.shp",
+        None,
+        Box::new(Changing {
+            first: Chunks { info: info.clone(), ds, size: 1 },
+            moved: Chunks { info, ds: moved, size: 1 },
+            phase: Arc::clone(&phase),
+            discarded_read: Some(held_id),
+        }),
+    ));
+
+    let first = draw(&mut map).unwrap();
+    assert!(first.pixmap.data() != expected.pixmap.data(), "the moved point changes the frame");
+    let cached = map.layers[0].source.as_ref().unwrap().projected_bytes();
+    if reuse {
+        assert!(cached > 0, "the first draw must warm the projection cache");
+        phase.store(1, Relaxed);
+    } else {
+        assert_eq!(cached, 0, "the tiny budget must disable projection caching");
+        phase.store(2, Relaxed);
+    }
+
+    let warm_notes = approximations::take();
+    assert!(warm_notes.iter().any(|n| n.text.starts_with("dashes: 2 dashed line(s) drawn solid")), "{warm_notes:?}");
+    approximations::note("earlier".into(), "An earlier frame's notice".into());
+    approximations::obstacles_left_out("earlier frame", 3);
+    let previous_limit = OBSTACLE_LIMIT.replace(Some(0));
+    SHADOW_NOTICES.with_borrow_mut(|notes| notes.push("earlier shadow notice".into()));
+    let (retried, cjk_pending) = fonts::track_pending_cjk(|| draw(&mut map));
+    OBSTACLE_LIMIT.set(previous_limit);
+    let counted = approximations::obstacles_counted();
+    let notes = approximations::take();
+    assert!(notes.iter().any(|n| n.text == "An earlier frame's notice"), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.text.starts_with("dashes: 1 dashed line(s) drawn solid")),
+        "only the accepted frame's dash notice survives: {notes:?}"
+    );
+    assert_eq!(counted.get("earlier frame"), Some(&3));
+    assert_eq!(counted.get("obstacles"), Some(&1), "only the accepted frame counts its omissions");
+    assert_eq!(
+        (SHADOWS_TO_COME.replace(false), TURNS_TO_COME.replace(false)),
+        (false, false),
+        "the abandoned frame's pending flags must be discarded"
+    );
+    assert_eq!(take_shadow_notices(), vec!["earlier shadow notice"]);
+    assert!(map.layer(held_id).unwrap().unplaced_drawn().is_none(), "the held layer was read only by the abandoned frame");
+    assert!(!cjk_pending, "only the abandoned frame was waiting for CJK fonts");
+    let retried = retried.unwrap();
+    assert_eq!(phase.load(Relaxed), 2);
+    assert!(retried.pixmap.data() == expected.pixmap.data());
+    let source = map.layers[0].source.as_ref().unwrap();
+    assert!(source.error.is_none());
+    assert_eq!(source.projected_bytes(), 0);
+
+    let next = draw(&mut map).unwrap();
+    assert!(next.pixmap.data() == expected.pixmap.data());
+    assert_eq!(map.layers[0].source.as_ref().unwrap().projected_bytes(), 0);
+}
+
 #[test]
 fn complete_chunks_accumulate_point_bins_across_boundaries() {
     let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
@@ -189,7 +393,7 @@ fn complete_chunks_accumulate_point_bins_across_boundaries() {
     let mut m = Map::new("test");
     m.add_dataset(ds);
     m.camera = Camera::new(Coord::new(0.0, 0.0), 30.0);
-    m.layers[0].aggregation = Some(rustgis_map::effects::Aggregation { size: 18.0, hexagons: false });
+    m.layers[0].aggregation = Some(rustgis_map::effects::Aggregation::bins(false, 18.0));
     m.layers[0].selection = vec![0];
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
     let expected = render(&mut m.clone(), &view).unwrap();
@@ -201,6 +405,38 @@ fn complete_chunks_accumulate_point_bins_across_boundaries() {
         assert!(
             got.pixmap.data() == expected.pixmap.data(),
             "aggregation changed across chunks: {:?}",
+            got.pixmap.data().iter().zip(expected.pixmap.data()).position(|(a, b)| a != b)
+        );
+    }
+}
+
+/// A heat map read in place sums every batch's points before it is coloured (#882 piece 8b):
+/// the picture is the one the whole layer gives, however the source cuts its chunks.
+#[test]
+fn complete_chunks_accumulate_a_heat_map_across_boundaries() {
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
+    for i in 0..211 {
+        ds.push(Some(Geometry::Point(Coord::new((i % 13) as f64 * 0.002, (i % 7) as f64 * 0.002))), vec![]);
+    }
+    let mut m = Map::new("test");
+    m.add_dataset(ds);
+    m.camera = Camera::new(Coord::new(0.0, 0.0), 30.0);
+    // Weighed by `@row_number`, which keeps its place in the layer in every chunk.
+    let heat = rustgis_map::effects::HeatMap { radius: 12.0, weight: Some("@row_number".into()), ..Default::default() };
+    m.layers[0].aggregation =
+        Some(rustgis_map::effects::Aggregation { heat: Some(heat), ..rustgis_map::effects::Aggregation::bins(true, 24.0) });
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
+    let expected = render(&mut m.clone(), &view).unwrap();
+    let mut hidden = m.clone();
+    hidden.layers[0].visible = false;
+    assert!(render(&mut hidden, &view).unwrap().pixmap.data() != expected.pixmap.data(), "the heat map draws");
+    for size in [1, 17, 300] {
+        let mut actual = m.clone();
+        actual.layers[0] = streamed(&m.layers[0], size);
+        let got = render(&mut actual, &view).unwrap();
+        assert!(
+            got.pixmap.data() == expected.pixmap.data(),
+            "the heat map changed across chunks of {size}: {:?}",
             got.pixmap.data().iter().zip(expected.pixmap.data()).position(|(a, b)| a != b)
         );
     }
@@ -564,6 +800,8 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
+            extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -581,6 +819,8 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             show_no_data: false,
             exclude: vec![],
             layer_order: Default::default(),
+            column_breaks: Default::default(),
+            one_row: false,
             columns: 1,
             labels: Default::default(),
             color: None,
@@ -588,9 +828,18 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             fit: rustgis_map::layout::LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
+            hidden_classes: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
+            patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+            patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
+            wrap_width: None,
+            font: Default::default(),
+            font_name: None,
+            styles: Default::default(),
+            halo: Default::default(),
         },
     );
     let expected = layout::render(&page, &mut [base.clone()], 96.0, &layout::PageInfo::default()).unwrap();
@@ -1113,19 +1362,20 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
         ppp: 1.0,
         wireframe: false,
         cull: Extent::EMPTY,
+        past: 0.0,
         globe: None,
         sprites: Default::default(),
         bursts: Default::default(),
     };
     let flat = base.flat();
     let scale = base.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, false, &mut None).unwrap();
+    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None).unwrap();
     let info = streamed(base.layer(mask).unwrap(), 1).source.unwrap().info().unwrap().clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut actual = base.clone();
     actual.layer_mut(mask).unwrap().source =
         Some(SourceLayer::from_path("mask.shp", None, Box::new(Counted { chunks: Chunks { info, ds, size: 1 }, calls: calls.clone() })));
-    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, false, &mut None).unwrap();
+    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(got.len(), 2);
     for ((id, got), (expected_id, expected)) in got.iter().zip(&expected) {
@@ -1154,7 +1404,7 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
                 _ => {}
             }
         }
-        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, false, &mut None);
+        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None);
         if mode == 4 {
             assert!(got.is_none(), "a failed required mask must still fail the frame");
         } else {
@@ -1376,6 +1626,8 @@ fn layout_export_rejects_unopened_local_shapefiles_and_required_masks() {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                more_extents: Vec::new(),
+                extent_numbers: false,
                 border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                 border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -1652,10 +1904,13 @@ fn streamed_lod_retries_failed_decisions_and_bounds_retained_levels() {
     }
     // The oldest negative entry was evicted; recomputation may now return a different value.
     assert!(source.cached_thinning("mercator", 0, || Ok(true)).unwrap());
-    // Keep recently reused levels, rather than evicting in insertion order.
+    // Keep recently reused levels, rather than evicting in insertion order: level 1 went for 0,
+    // so 2 is the oldest until it is reused, and a new level then pushes out 3 instead.
     assert!(source.cached_thinning("mercator", 2, || panic!("recent level should remain")).unwrap());
-    assert!(source.cached_thinning("mercator", 4, || Ok(true)).unwrap());
+    let new_level = rustgis_map::lod::LEVELS_KEPT as i32 + 1;
+    assert!(source.cached_thinning("mercator", new_level, || Ok(true)).unwrap());
     assert!(source.cached_thinning("mercator", 2, || panic!("hit must refresh recency")).unwrap());
+    assert!(!source.cached_thinning("mercator", 3, || Ok(false)).unwrap(), "the least recent level is evicted");
 }
 
 /// A source panic must not disable caching for later successful frames in the same session.
@@ -2041,6 +2296,65 @@ fn a_kept_view_draws_the_frames_inside_it_without_reading_the_source() {
     assert_eq!(frame(&mut base, &mut actual, &view, "empty again"), [false; 0], "and kept, with nothing in it");
 }
 
+/// A streamed layer with a drop shadow reads, for the view it keeps, as far past the map as its
+/// shadows reach: a feature past the kept margin casts its shadow onto the map, in the frame that
+/// keeps the view and in the one drawn from it.
+#[test]
+fn a_kept_view_holds_the_features_whose_shadows_reach_the_map() {
+    use std::sync::{Arc, Mutex};
+    let center = rustgis_geom::lonlat_to_merc(Coord::new(0.0, 0.0));
+    let res = 2_000.0;
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: Camera::new(center, res), sky: false };
+    // A square from `left` to `left + 10` points right of the map's centre, 10 points tall.
+    let square = |left: f64| {
+        let (x0, x1) = (center.x + left * res, center.x + (left + 10.0) * res);
+        let ring: Vec<Coord> = [(x0, -5.0 * res), (x1, -5.0 * res), (x1, 5.0 * res), (x0, 5.0 * res), (x0, -5.0 * res)]
+            .into_iter()
+            .map(|(x, y)| rustgis_geom::merc_to_lonlat(Coord::new(x, y)))
+            .collect();
+        Some(Geometry::Polygon(vec![vec![ring]]))
+    };
+    let mut squares = Dataset::new("squares", GeometryType::Polygon, vec![]);
+    // One in the map; one 85 points past its right edge, past the kept margin (a quarter of its
+    // width, 80 points) but within its shadow's reach (100 points to the left); one far away, so
+    // that the kept view isn't most of the layer.
+    for left in [-5.0, 160.0 + 85.0, 160.0 + 3_000.0] {
+        squares.push(square(left), vec![]);
+    }
+    let mut base = Map::new("kept shadow");
+    base.basemap = rustgis_map::Basemap::Blank;
+    base.add_dataset(squares.clone());
+    base.layers[0].renderer = Renderer::Single(Symbol {
+        fill: Rgba::rgb(220, 30, 30),
+        stroke_width: 0.0,
+        ..Symbol::default_for(GeometryType::Polygon, base.layers[0].id)
+    });
+    base.layers[0].shadow = Some(rustgis_map::effects::DropShadow { dx: -100.0, dy: 0.0, blur: 0.0, opacity: 1.0, ..Default::default() });
+    let expected = render(&mut base.clone(), &view).unwrap();
+    // The far square's shadow, 5 to 15 points in from the map's right edge, at mid-height.
+    let shade = expected.pixmap.pixel(320 - 10, 120).unwrap();
+    assert!(shade.red() < 60, "the square past the margin casts its shadow onto the map: {shade:?}");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let mut actual = base.clone();
+    let mut layer = streamed(&base.layers[0], usize::MAX);
+    let info = layer.source.as_ref().unwrap().info().unwrap().clone();
+    layer.source = Some(SourceLayer::from_path(
+        "kept.shp",
+        None,
+        Box::new(Near { chunks: Chunks { info, ds: squares, size: usize::MAX }, asked: asked.clone(), all_by_area: true }),
+    ));
+    actual.layers[0] = layer;
+    for what in ["the frame keeping the view", "the frame drawn from it"] {
+        let before = asked.lock().unwrap().len();
+        let Some(RenderOutput::Cpu(got)) = render_with_backend(&mut actual.clone(), &view, true, Backend::Cpu) else {
+            panic!("{what}: a complete frame")
+        };
+        let reads: Vec<bool> = asked.lock().unwrap()[before..].iter().map(Option::is_some).collect();
+        assert!(got.pixmap.data() == expected.pixmap.data(), "{what} (reads {reads:?}): the pixels changed");
+    }
+    assert!(asked.lock().unwrap().iter().any(Option::is_some), "the view was read by area");
+}
+
 /// A source that keeps each request a complete read asks, and answers as the one it wraps.
 struct Asked {
     inner: Box<dyn FeatureSource>,
@@ -2366,4 +2680,276 @@ fn streamed_row_number_keeps_layer_position_across_chunks() {
         };
         assert!(got.pixmap.data() == expected.pixmap.data(), "{name}: streamed pixels differed from whole layer");
     }
+}
+
+/// The production streamed painter still sees fields used by expressions and labels.
+#[test]
+fn shapefile_draw_fields_match_resident_pixels() {
+    rustgis_data::source::shp::use_temporary_index_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("styled.shp");
+    let mut ds = Dataset::new(
+        "styled",
+        GeometryType::Point,
+        vec![Field::new("spare", FieldType::Text), Field::new("score", FieldType::Integer), Field::new("name", FieldType::Text)],
+    );
+    for i in 0..4 {
+        ds.push(
+            Some(Geometry::Point(Coord::new(i as f64 - 1.5, 0.0))),
+            vec![Value::Text("unused".into()), Value::Int(i), Value::Text(format!("Site {i}"))],
+        );
+    }
+    rustgis_data::io::write_path_in(&ds, &path, rustgis_data::raster::Crs::LonLat).unwrap();
+    let source = rustgis_data::source::shp::ShpSource::open_path(&path, "styled").unwrap();
+    ds.fields = source.info().fields.clone();
+    let mut resident = Map::new("styles");
+    resident.basemap = rustgis_map::Basemap::Blank;
+    resident.add_dataset(ds);
+    let layer = &mut resident.layers[0];
+    layer.definition_query = Some("score > 0".into());
+    layer.symbol_by.size = Some("5 + score".into());
+    layer.labels.enabled = true;
+    layer.labels.default.field = "name".into();
+    assert_eq!(draw_fields(layer), Some(vec![1, 2]));
+    let view = View { width: 360.0, height: 120.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 1500.0), sky: false };
+    let expected = render_cpu(&mut resident.clone(), &view, true, false, &mut None, &Env::default()).unwrap();
+    resident.layers[0].source = Some(SourceLayer::from_path(path.to_string_lossy(), None, Box::new(source)));
+    let rendered = render_cpu(&mut resident, &view, true, false, &mut None, &Env::default()).unwrap();
+    assert_eq!(rendered.pixmap.data(), expected.pixmap.data());
+}
+
+/// A broad interactive draw says when it samples, and a zoomed view within the same
+/// layer renders every match once the independent index count is below the cap.
+#[test]
+fn shapefile_broad_draw_samples_only_above_the_view_limit() {
+    use rustgis_data::loss::LossCode;
+    rustgis_data::source::shp::use_temporary_index_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overview.shp");
+    let mut ds = Dataset::new("overview", GeometryType::Point, vec![]);
+    for i in 0..24 {
+        ds.push(Some(Geometry::Point(Coord::new(i as f64 * 0.1 - 1.15, 0.0))), vec![]);
+    }
+    rustgis_data::io::write_path_in(&ds, &path, rustgis_data::raster::Crs::LonLat).unwrap();
+    let opened = rustgis_data::source::shp::ShpSource::open_path(&path, "overview").unwrap();
+    ds.fields = opened.info().fields.clone();
+    let mut resident = Map::new("overview");
+    resident.basemap = rustgis_map::Basemap::Blank;
+    resident.add_dataset(ds);
+    let mut linked = resident.clone();
+    let mut source = SourceLayer::from_path(path.to_string_lossy(), None, Box::new(opened));
+    source.limit = 4;
+    linked.layers[0].source = Some(source);
+    let mut view =
+        View { width: 360.0, height: 120.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 1000.0), sky: false };
+    // Validate the file's boxes before a view can use its spatial index.
+    render(&mut linked, &view).unwrap();
+    approximations::take();
+    let sampled = render(&mut linked, &view).unwrap();
+    let complete = render(&mut resident, &view).unwrap();
+    assert_ne!(sampled.pixmap.data(), complete.pixmap.data());
+    assert!(
+        approximations::take()
+            .iter()
+            .any(|note| { note.loss == Some(LossCode::ApproximatedFeatureSample) && note.contains("4 of the 24 features") })
+    );
+
+    // Four points fit the viewport. Its draw margin also includes the next point on
+    // either side, which must not turn an under-cap view into a sample.
+    view.camera.res = 145.0;
+    let zoomed = render(&mut linked, &view).unwrap();
+    let complete = render(&mut resident, &view).unwrap();
+    assert_eq!(zoomed.pixmap.data(), complete.pixmap.data());
+    assert!(approximations::take().iter().all(|note| note.loss != Some(LossCode::ApproximatedFeatureSample)));
+
+    view.camera.res = 25.0;
+    view.camera.center = rustgis_geom::lonlat_to_merc(Coord::new(-0.05, 0.0));
+    let zoomed = render(&mut linked, &view).unwrap();
+    let complete = render(&mut resident, &view).unwrap();
+    assert_eq!(zoomed.pixmap.data(), complete.pixmap.data());
+    assert!(approximations::take().iter().all(|note| note.loss != Some(LossCode::ApproximatedFeatureSample)));
+}
+
+/// Complete Shapefile drawings must not clear the interaction window's numbering refusal.
+#[test]
+fn streamed_row_number_refusal_survives_whole_draw() {
+    rustgis_data::source::shp::use_temporary_index_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sites.shp");
+    let mut ds = Dataset::new("sites", GeometryType::Point, vec![]);
+    for x in [-20.0, 20.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 0.0))), vec![]);
+    }
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    for pitch in [0.0, 0.4] {
+        let source = rustgis_data::source::open_path(&path, None).unwrap();
+        let mut map = Map::new("refused interaction window");
+        map.basemap = rustgis_map::Basemap::Blank;
+        let id = map.add_streamed("Sites", SourceLayer::from_path(path.to_string_lossy(), None, source));
+        map.layer_mut(id).unwrap().definition_query = Some("@row_number = 1".into());
+        let mut camera = Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(20.0, 0.0)), 30.0);
+        camera.pitch = pitch;
+        let view = View { width: 240.0, height: 120.0, pixels_per_point: 1.0, camera, sky: false };
+        settle(&mut map, &view);
+        let layer = map.layer_mut(id).unwrap();
+        assert_eq!(layer.dataset.features.len(), 1);
+        layer.selection = vec![0];
+        let error = layer.source.as_ref().unwrap().read_error().unwrap();
+        assert!(error.contains("Use Load All Features"), "{error}");
+        assert!(render_with_backend(&mut map, &view, true, Backend::Cpu).is_some());
+        let layer = map.layer(id).unwrap();
+        assert_eq!(layer.source.as_ref().unwrap().read_error(), Some(error));
+        assert_eq!(layer.selection, vec![0]);
+        assert_eq!(layer.query_rows(&layer.dataset), Some(vec![false]));
+    }
+}
+
+/// A map export must report an unnumbered window rather than write a picture missing its layer.
+#[test]
+fn streamed_row_number_refusal_reaches_map_export() {
+    for pitch in [0.0, 35.0] {
+        row_number_export_refusal(pitch, false);
+    }
+}
+
+/// A complete point layer must not strip a refused window's source from the tilted snapshot.
+#[test]
+fn streamed_row_number_refusal_survives_tilted_snapshot() {
+    row_number_export_refusal(35.0, true);
+}
+
+/// Exercises exports with one window source, or with an additional complete depth snapshot.
+fn row_number_export_refusal(pitch: f64, mixed: bool) {
+    let mut ds = Dataset::new("sites", GeometryType::Point, vec![]);
+    for x in [-20.0, 20.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 0.0))), vec![]);
+    }
+    let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+    let source = rustgis_data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+    let mut map = Map::new("refused window");
+    map.basemap = rustgis_map::Basemap::Blank;
+    let id = map.add_streamed("Sites", SourceLayer::from_bytes("sites.fgb", bytes, None, source));
+    let layer = map.layer_mut(id).unwrap();
+    layer.definition_query = Some("@row_number = 1".into());
+    let whole = layer.load_all().unwrap();
+    let second = whole.features.last().unwrap().geometry.as_ref().unwrap().extent().center();
+    if mixed {
+        let other = map.add_dataset(whole.clone());
+        *map.layer_mut(other).unwrap() = streamed(map.layer(other).unwrap(), 1);
+    }
+    let view = View {
+        width: 240.0,
+        height: 120.0,
+        pixels_per_point: 1.0,
+        camera: Camera { pitch, ..Camera::new(rustgis_geom::lonlat_to_merc(second), 30.0) },
+        sky: false,
+    };
+    let why = render_png(&mut map, &view).unwrap_err();
+    assert!(why.contains("Sites") && why.contains("@row_number") && why.contains("Use Load All Features"), "{why}");
+    map.layer_mut(id).unwrap().definition_query = None;
+    assert!(render_png(&mut map, &view).is_ok(), "clearing the query must recover the export");
+}
+
+/// A moving view's drape whose masked layer's mask can't be read has no extruded shapes to show
+/// (#3333): none rather than the rest without that layer's, so the view's own frame draws it and
+/// says why.
+#[test]
+fn a_drapes_failed_mask_read_gives_no_shapes() {
+    let c = Coord::new;
+    let square =
+        |x0: f64, x1: f64, y0: f64, y1: f64| Geometry::Polygon(vec![vec![vec![c(x0, y0), c(x1, y0), c(x1, y1), c(x0, y1), c(x0, y0)]]]);
+    let mut base = Map::new("drape mask");
+    base.basemap = rustgis_map::Basemap::Blank;
+    let mut district = Dataset::new("district", GeometryType::Polygon, vec![]);
+    district.push(Some(square(-1.0, 1.0, -1.0, 1.0)), vec![]);
+    let mask = base.add_dataset(district);
+    let mut blocks = Dataset::new("blocks", GeometryType::Polygon, vec![]);
+    blocks.push(Some(square(-0.2, 0.2, -0.2, 0.2)), vec![]);
+    let id = base.add_dataset(blocks);
+    if let Some(l) = base.layer_mut(id) {
+        l.extrusion = Some(rustgis_map::effects::Extrusion { height: 1_000.0, factor: 1.0, ..Default::default() });
+        l.mask = Some("district".into());
+    }
+    let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 40.0 };
+    let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+    assert_eq!(extruded_shapes_on_drape(&mut base.clone(), &view, TILT_DRAPE_MARGIN, 4096).map(|s| s.len()), Some(1));
+    let mut failed = base.clone();
+    *failed.layer_mut(mask).unwrap() = streamed(base.layer(mask).unwrap(), 0);
+    assert!(extruded_shapes_on_drape(&mut failed, &view, TILT_DRAPE_MARGIN, 4096).is_none());
+}
+
+/// A point layer read in place and drawn in symbol levels draws its levels a batch at a time:
+/// said, with `approximated.levels`, once it has more than one batch; one batch says nothing.
+#[test]
+fn levels_drawn_a_batch_at_a_time_are_said() {
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![]);
+    for i in 0..6 {
+        ds.push(Some(Geometry::Point(Coord::new(i as f64 * 0.001, 0.0))), vec![]);
+    }
+    let mut m = Map::new("test");
+    m.add_dataset(ds);
+    m.camera = Camera::new(Coord::new(0.0, 0.0), 30.0);
+    let mark = |size: f32| rustgis_map::LineStroke {
+        markers: Some(rustgis_map::LineMarkers { size, at: rustgis_map::Placements::FIRST, ..Default::default() }),
+        ..Default::default()
+    };
+    m.layers[0].line_strokes = vec![mark(12.0), mark(4.0)];
+    m.layers[0].stroke_levels = true;
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
+    let said = |size: usize| {
+        let mut actual = m.clone();
+        actual.layers[0] = streamed(&m.layers[0], size);
+        crate::approximations::take();
+        render(&mut actual, &view).unwrap();
+        crate::approximations::take()
+            .iter()
+            .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels) && n.contains("a batch of features at a time"))
+    };
+    assert!(!said(100), "one batch");
+    assert!(said(2), "three batches");
+    // Room for one waiting in each batch of two: one past it in each, three said together.
+    let mut actual = m.clone();
+    actual.layers[0] = streamed(&m.layers[0], 2);
+    crate::approximations::take();
+    crate::LEVEL_LIMIT.with(|c| c.set(Some(1)));
+    let r = render(&mut actual, &view);
+    crate::LEVEL_LIMIT.with(|c| c.set(None));
+    r.unwrap();
+    let notes = crate::approximations::take();
+    assert!(notes.iter().any(|n| n.contains("3 of its features are drawn a feature at a time")), "{notes:?}");
+}
+
+/// Points of a layer read in place, drawn apart by Displacement with symbol levels on: their
+/// marks draw a point at a time, said as for a layer in memory.
+#[test]
+fn displaced_marks_of_a_layer_read_in_place_are_said() {
+    use rustgis_map::effects::{Aggregation, Displacement};
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![]);
+    for _ in 0..2 {
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    }
+    let mut m = Map::new("test");
+    m.add_dataset(ds);
+    m.camera = Camera::new(Coord::new(0.0, 0.0), 30.0);
+    let mark = |size: f32| rustgis_map::LineStroke {
+        markers: Some(rustgis_map::LineMarkers { size, at: rustgis_map::Placements::FIRST, ..Default::default() }),
+        ..Default::default()
+    };
+    m.layers[0].line_strokes = vec![mark(12.0), mark(4.0)];
+    m.layers[0].stroke_levels = true;
+    let d = Displacement { distance: 20.0, ..Displacement::default() };
+    m.layers[0].aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
+    let said = |levels: bool| {
+        let mut actual = m.clone();
+        actual.layers[0].stroke_levels = levels;
+        actual.layers[0] = streamed(&actual.layers[0], 1);
+        crate::approximations::take();
+        render(&mut actual, &view).unwrap();
+        crate::approximations::take()
+            .iter()
+            .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels) && n.contains("a point at a time"))
+    };
+    assert!(said(true), "levels on");
+    assert!(!said(false), "levels off");
 }

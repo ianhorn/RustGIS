@@ -176,7 +176,7 @@ pub(crate) fn add_layer_from(
     origin: Option<&str>,
     connection: Option<&str>,
 ) -> Result<String, String> {
-    let anonymous = l.get("anonymous").and_then(Value::as_bool) == Some(true);
+    let anonymous = rustgis_engine::cmd::asks_anonymous(l);
     let public = from_public(l);
     let connection = connection_for(app, connection, &src.url).filter(|_| !anonymous);
     let name = l.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -197,7 +197,7 @@ pub(crate) fn add_layer_from(
         // The layer's bounds go along, for its features' axes (#1053).
         let bounds = l.get("bbox").cloned().unwrap_or_default();
         let mut params = json!({"url": items, "name": title, "service": true, "bounds": bounds});
-        let anonymous = l.get("anonymous").and_then(Value::as_bool) == Some(true)
+        let anonymous = rustgis_engine::cmd::asks_anonymous(l)
             || rustgis_engine::render::rustgis_tiles::logins::origin(&src.url)
                 != rustgis_engine::render::rustgis_tiles::logins::origin(items);
         if anonymous {
@@ -377,7 +377,7 @@ pub fn start(app: &mut RustGisApp, p: &Value, refresh: bool) -> Result<(), Strin
 impl Import {
     /// Anonymous service provenance forbids selecting a login, including for same-origin links.
     fn request(&self, url: &str) -> Result<String, String> {
-        if self.params.get("anonymous").and_then(Value::as_bool) == Some(true) {
+        if rustgis_engine::cmd::asks_anonymous(&self.params) {
             return Ok(rustgis_engine::data::login_address::inner(url).to_string());
         }
         let base = self.params.get("url").and_then(Value::as_str).unwrap_or_default();
@@ -394,7 +394,7 @@ impl Import {
     /// Consumes the engine plan verbatim: foreign-hop anonymity cannot reselect a login.
     fn discover(&mut self, app: &mut RustGisApp) -> Result<(), String> {
         let listing = app.session.run("service.groupPlan", &self.params)?;
-        if listing.get("request").and_then(|p| p.get("anonymous")).and_then(Value::as_bool) == Some(true) {
+        if listing.get("request").is_some_and(rustgis_engine::cmd::asks_anonymous) {
             self.params["anonymous"] = json!(true);
             if let Some(params) = self.params.as_object_mut() {
                 params.remove("connection");
@@ -622,7 +622,7 @@ pub fn poll_pages(app: &mut RustGisApp, ctx: &egui::Context) {
 /// points back at the first page's origin.
 fn next_request(app: &mut RustGisApp, params: &Value, pages: &Pages, reach: Reach) -> Result<String, String> {
     rustgis_engine::render::rustgis_tiles::address::check_reach(pages.next_url(), reach)?;
-    if params.get("anonymous").and_then(Value::as_bool) == Some(true) {
+    if rustgis_engine::cmd::asks_anonymous(params) {
         return Ok(rustgis_engine::data::login_address::inner(pages.next_url()).to_string());
     }
     request_from(app, params.get("connection").and_then(Value::as_str), pages.referrer(), pages.next_url())
@@ -646,7 +646,7 @@ pub(crate) fn go_on(app: &mut RustGisApp, mut landed: Landed, left: usize, reach
         match step {
             Step::Decoded(dataset, report, note) => {
                 noted(app, &landed, note);
-                app.add_landed_read(landed, *dataset, report);
+                app.add_landed_read(landed, *dataset, *report);
             }
             Step::Failed(e) => {
                 app.session.request_failed(&landed.params, &e);
@@ -819,7 +819,7 @@ mod tests {
                 let body = if clean.contains("dialog-links.example") { &collections } else { &landing };
                 // A fetch connects no wider than its ceiling.
                 let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
-                done(Ok(cache::Fetched { bytes: body.clone().into_bytes(), origin }));
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.clone().into_bytes(), origin }));
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             app.run("ui.addService", json!({"url": "https://dialog-root.example/ogc", "type": "ogcapi"})).unwrap();
@@ -870,7 +870,7 @@ mod tests {
                 let body = json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}],"links":links});
                 // A fetch connects no wider than its ceiling.
                 let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
-                done(Ok(cache::Fetched { bytes: body.to_string().into_bytes(), origin }));
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.to_string().into_bytes(), origin }));
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             app.run("ui.addUrl", json!({"url": first, "name": "Parcels", "service": true})).unwrap();
@@ -907,7 +907,7 @@ mod tests {
                 let body = json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}],"links":links});
                 let reach = if clean.starts_with(first) { observed } else { Reach::Local };
                 let origin = Origin::with_observed_reach(&clean, reach.min(ceiling)).unwrap();
-                done(Ok(cache::Fetched { bytes: body.to_string().into_bytes(), origin }));
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.to_string().into_bytes(), origin }));
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             app.run("ui.addUrl", json!({"url": first, "name": "Corp", "service": true})).unwrap();
@@ -946,7 +946,7 @@ mod tests {
             let body = json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}],"links":links});
             // Every page is on the internet; a fetch connects no wider than its ceiling.
             let origin = Origin::with_observed_reach(&clean, Reach::Public.min(ceiling)).unwrap();
-            done(Ok(cache::Fetched { bytes: body.to_string().into_bytes(), origin }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: body.to_string().into_bytes(), origin }));
         });
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.run("ui.addUrl", json!({"url": page(1), "name": "Many", "service": true})).unwrap();
@@ -991,7 +991,7 @@ mod tests {
                 // The list is where the test says; a fetch connects no wider than its ceiling.
                 let reach = if clean.starts_with(list) { observed } else { Reach::Local };
                 let origin = Origin::with_observed_reach(&clean, reach.min(ceiling)).unwrap();
-                done(Ok(cache::Fetched { bytes: body.to_string().into_bytes(), origin }));
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.to_string().into_bytes(), origin }));
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             let text = collections.to_string();
@@ -1039,7 +1039,7 @@ mod tests {
                 log.lock().unwrap().push((clean.clone(), ceiling));
                 let body = if clean.starts_with(&list_at) { &list_body } else { &tileset_body };
                 let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
-                done(Ok(cache::Fetched { bytes: body.to_string().into_bytes(), origin }));
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.to_string().into_bytes(), origin }));
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             let text = collections.to_string();
@@ -1120,7 +1120,11 @@ mod tests {
                 let clean = cache::split_download_limit(&url).0.to_string();
                 log.lock().unwrap().push((clean.clone(), ceiling));
                 let origin = Origin::with_observed_reach(&clean, ceiling).unwrap();
-                done(Ok(cache::Fetched { bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
+                done(Ok(cache::Fetched {
+                    validators: Default::default(),
+                    bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(),
+                    origin,
+                }));
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             app.run("ui.addService", json!({"url": url, "type": "wms", "fromDocument": public})).unwrap();

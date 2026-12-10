@@ -26,6 +26,9 @@ impl TickSide {
 /// Labelled values a colorbar shows at most.
 pub const MAX_COLORBAR_TICKS: usize = 21;
 
+/// Most decimals a colorbar's labels are written with.
+pub const MAX_COLORBAR_DECIMALS: u8 = 6;
+
 pub(super) fn ticks() -> usize {
     5
 }
@@ -89,7 +92,7 @@ pub fn color_scale(rl: &RasterLayer) -> Option<ColorScale> {
     let at = |v: f64| colorizer.key_color(&[v as f32], shade).map(Rgba);
     match &style.renderer {
         RasterRenderer::Stretch { .. } | RasterRenderer::ShadedRelief { ramp: Some(_), .. } => {
-            let n = Normalizer::new(style.stretch, stats, &r.data_type);
+            let n = Normalizer::drawn(&style, r, 0, stats);
             let (lo, hi) = (n.lo, n.hi);
             let colors = (0..RAMP_SAMPLES)
                 .map(|i| at(lo + (hi - lo) * i as f64 / (RAMP_SAMPLES - 1) as f64).unwrap_or(Rgba::new(0, 0, 0, 0)))
@@ -110,7 +113,7 @@ pub fn color_scale(rl: &RasterLayer) -> Option<ColorScale> {
                         [_, b] => at(*b),
                         _ => None,
                     }
-                    .unwrap_or_else(|| ramp.pick(i, breaks.len()))
+                    .unwrap_or_else(|| style.renderer.classify_color(i).unwrap_or_else(|| ramp.pick(i, breaks.len())))
                 })
                 .collect();
             Some(ColorScale::Steps { edges, colors })
@@ -124,7 +127,7 @@ pub fn color_scale(rl: &RasterLayer) -> Option<ColorScale> {
                 .collect();
             (!v.is_empty()).then_some(ColorScale::Values(v))
         }
-        RasterRenderer::Colormap => {
+        RasterRenderer::Colormap { .. } => {
             let cats = r.bands.first().and_then(|b| b.stats.categories.as_ref())?;
             let v: Vec<(f64, Rgba)> =
                 cats.iter().filter(|v| !mask.hides(**v as f32)).filter_map(|v| at(*v).map(|c| (*v, c))).take(MAX_COLORBAR_VALUES).collect();

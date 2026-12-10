@@ -14,3 +14,12 @@ rustgis-engine = { workspace = true, features = ["geolibre", "pdf"] }
 serde_json = { workspace = true }
 rustgis-assistant = { workspace = true }
 rustgis-keychain = { workspace = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+tokio = { workspace = true, features = ["signal", "sync", "time"] }
+
+[dev-dependencies]
+# A layer's rows as a slice, for tests written before they became columns (#2431).
+rustgis-data = { workspace = true, features = ["row-slice"] }
+# Decodes rendered PNGs to compare their pixels.
+image = { workspace = true }

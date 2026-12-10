@@ -2,13 +2,13 @@
 
 use super::*;
 
-/// What an export of a layout whose texts name installed families is told while the app is still
-/// indexing the fonts (its first seconds; the app's exports don't wait for them): those texts
+/// What an export of a layout whose texts, north arrows, scale bars or legends name installed families is told
+/// while the app is still indexing the fonts (its first seconds; the app's exports don't wait for them): those texts
 /// are drawn in their fallbacks. A script or the command line indexes them at once.
 pub(in crate::cmd::layout) fn named_fonts_unread(layout: &Layout) -> Option<&'static str> {
-    let named = layout.elements.iter().any(|e| matches!(&e.kind, ElementKind::Text { font_name: Some(_), .. }));
+    let named = layout.elements.iter().any(|e| e.kind.named_font().is_some());
     (named && rustgis_render::families::available().is_none()).then_some(
-        "the installed fonts are still being read, so texts in a named font family are drawn in their fallback: export again in a moment",
+        "the installed fonts are still being read, so texts, north arrows, scale bars and legends in a named font family are drawn in their fallback: export again in a moment",
     )
 }
 
@@ -61,55 +61,93 @@ fn layout_bytes_for(
 /// millimetres from the page's top left), drawn at that `dpi` rather than cut out of the whole
 /// page: what the assistant's `view_map` shows of a layout. It says what exporting the page says
 /// of it: texts cut off, named fonts still being read, frames drawn without their cast shadows,
-/// pictures drawn as a grey box, charts' notices.
+/// pictures drawn as a grey box, charts' notices, and a whole page drawn at a lower dpi than asked.
 pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>) -> Result<Vec<u8>, String> {
+    let img = layout_page(s, li, dpi, region, |layout, maps, info| match region {
+        Some(r) => rustgis_render::layout::render_region(layout, maps, dpi, info, r),
+        None => rustgis_render::layout::render(layout, maps, dpi, info),
+    })?;
+    img.encode_png().map_err(|e| e.to_string())
+}
+
+/// Draws layout `li`'s current page with `draw`, which draws it at `dpi` (or its part in
+/// `region`), and says in `s` what the drawing leaves out of it, for whoever the page is drawn
+/// for: [`layout_png`] and a publication preview.
+pub(super) fn layout_page(
+    s: &mut Session,
+    li: usize,
+    dpi: f64,
+    region: Option<[f64; 4]>,
+    draw: impl FnOnce(&Layout, &mut [Map], &rustgis_render::layout::PageInfo) -> Result<tiny_skia::Pixmap, String>,
+) -> Result<tiny_skia::Pixmap, String> {
     let layout = s.project.layouts.get(li).ok_or("no layout")?.clone();
     if let Some(note) = named_fonts_unread(&layout) {
         s.warn(note);
     }
     let page = layout.series.as_ref().map_or(0, |sr| sr.page);
-    let series = series_info(s, li, page);
+    let series = series_info(s, li, page)?;
     let info = rustgis_render::layout::PageInfo {
         page: page + 1,
         pages: series.as_ref().map_or(1, |i| i.0),
         page_name: series.map(|i| i.1).unwrap_or_default(),
     };
+    // A region says what is cut in it where the page draws each element: an anchored one is where
+    // its frame shows its place (#3925), not at its stored box.
+    let placed = region.and_then(|_| rustgis_render::layout::with_anchors(&layout, &s.project.maps));
+    let shown = placed.as_ref().unwrap_or(&layout);
     let mut clipped = rustgis_render::layout::clipped_text(&layout, &s.project.maps, dpi, &info);
     // A region says the texts cut off in it, not those elsewhere on the page it doesn't show.
     if let Some(r) = region {
-        clipped.retain(|(id, _)| layout.element(*id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+        clipped.retain(|(id, _)| shown.element(*id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
     let mut gaps: SectionGaps = rustgis_render::layout::sections_not_drawn(&layout, &s.project.maps).into_iter().map(|g| (g, 1)).collect();
     if let Some(r) = region {
-        gaps.retain(|g, _| layout.element(g.frame).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+        gaps.retain(|g, _| shown.element(g.frame).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
-    let mut grey = rustgis_render::layout::pictures_not_drawn(&layout);
+    let mut grey = rustgis_render::layout::pictures_not_drawn(&layout, &s.project.maps);
     if let Some(r) = region {
-        grey.retain(|g| layout.element(g.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+        grey.retain(|g| shown.element(g.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
     let mut profiles: ProfileNotes =
         rustgis_render::layout::profiles_not_drawn(&layout, &s.project.maps).into_iter().map(|n| (n, 1)).collect();
     if let Some(r) = region {
-        profiles.retain(|n, _| layout.element(n.element).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+        profiles.retain(|n, _| shown.element(n.element).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
-    let ((img, mut unfitted), mut charts) = rustgis_render::layout::drawn_charts(|| {
-        rustgis_render::layout::unfitted_legends(|| {
-            crate::cmd::share::saying_shadows(s, "The layout", |s| match region {
-                Some(r) => rustgis_render::layout::render_region(&layout, &mut s.project.maps, dpi, &info, r),
-                None => rustgis_render::layout::render(&layout, &mut s.project.maps, dpi, &info),
+    let (((img, mut unfitted), mut charts), mut credits) = rustgis_render::layout::cut_credits(|| {
+        rustgis_render::layout::drawn_charts(|| {
+            rustgis_render::layout::unfitted_legends(|| {
+                crate::cmd::share::saying_shadows(s, "The layout", |s| draw(&layout, &mut s.project.maps, &info))
             })
         })
     });
     let img = img?;
+    // After drawing: a layer read in place holds the rows its frame just read.
+    let mut cut = rustgis_render::layout::tables_cut(&layout, &s.project.maps, dpi);
     if let Some(r) = region {
-        unfitted.retain(|l| layout.element(l.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
-        charts.retain(|(id, _)| layout.element(*id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+        cut.retain(|t| shown.element(t.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+        unfitted.retain(|l| shown.element(l.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+        charts.retain(|(id, _)| shown.element(*id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+        credits.retain(|c| shown.element(c.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
     if let Some(note) = rustgis_render::layout::clipped_text_notice(&layout, &clipped) {
         s.warn(note);
     }
+    let mut off = rustgis_render::layout::elements_off_page_placed(&layout, &s.project.maps);
+    if let Some(r) = region {
+        off.retain(|o| shown.element(o.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+    }
+    say_off_page_elements(s, &off);
+    // Not filtered by the region, unlike the notices above: an element the frame doesn't show has no
+    // place on the page, so no region holds it, and it is left out of every one.
+    say_anchored_hidden(s, &rustgis_render::layout::anchored_hidden(&layout, &s.project.maps));
     say_unfitted_legends(s, &unfitted);
+    for note in rustgis_render::layout::table_notices(&cut) {
+        s.say_warning(note);
+    }
     for note in chart_notice_lines(&layout, &charts) {
+        say_chart_note(s, note);
+    }
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);
     }
     if let Some(note) = rustgis_render::layout::sections_notice(&gaps, 1) {
@@ -119,12 +157,21 @@ pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>
     for note in rustgis_render::layout::profiles_notice(&profiles, 1) {
         s.warn(note);
     }
-    img.encode_png().map_err(|e| e.to_string())
+    // A region has a budget of its own: of it, only what it draws a turned element below.
+    let drawn_page = rustgis_render::layout::anchored_page(&layout, &s.project.maps);
+    say_page_scale(
+        s,
+        match region {
+            None => rustgis_render::layout::page_scale_notice(&drawn_page, dpi, "PNG"),
+            Some(at) => rustgis_render::layout::region_scale_notice(&drawn_page, dpi, at, "PNG"),
+        },
+    );
+    Ok(img)
 }
 
 /// [`chart_notices`] of the charts of `layout` a drawing of it drew, as [`chart_notice_lines_in`]
 /// words them.
-fn chart_notice_lines(layout: &Layout, drawn: &[rustgis_render::layout::DrawnChart]) -> Vec<String> {
+fn chart_notice_lines(layout: &Layout, drawn: &[rustgis_render::layout::DrawnChart]) -> Vec<ChartNote> {
     chart_notice_lines_in(drawn.iter().map(|chart| (None, layout, chart)))
 }
 
@@ -132,10 +179,12 @@ fn chart_notice_lines(layout: &Layout, drawn: &[rustgis_render::layout::DrawnCha
 /// order first met, naming the charts it is true of by name and id, each once whatever the pages:
 /// the first ten, and how many more. A chart given its layout's index, as a report's pages give
 /// it, is named with that layout, and is another chart than one of the same id in another layout.
+/// Each keeps the code of the loss it says ([`ChartNote`]); those of one code are joined in one,
+/// each chart named with its own counts, so an export says each kind of loss once.
 pub(in crate::cmd) fn chart_notice_lines_in<'a>(
     drawn: impl IntoIterator<Item = (Option<usize>, &'a Layout, &'a rustgis_render::layout::DrawnChart)>,
-) -> Vec<String> {
-    let mut said: Vec<(String, Vec<((Option<usize>, u32), String)>)> = Vec::new();
+) -> Vec<ChartNote> {
+    let mut said: Vec<(ChartNote, Vec<((Option<usize>, u32), String)>)> = Vec::new();
     for (li, layout, (id, data)) in drawn {
         let Some(e) = layout.element(*id) else { continue };
         let mut named = format!("\"{}\" ({id})", crate::project::short_name(&e.name));
@@ -151,16 +200,19 @@ pub(in crate::cmd) fn chart_notice_lines_in<'a>(
             }
         }
     }
-    said.into_iter()
-        .map(|(note, charts)| {
-            let n = charts.len();
-            let mut names = charts.into_iter().take(10).map(|(_, named)| named).collect::<Vec<_>>().join(", ");
-            if n > 10 {
-                names.push_str(&format!(" and {} more", n - 10));
-            }
-            if n == 1 { format!("Chart {names}: {note}") } else { format!("{n} charts ({names}): {note}") }
-        })
-        .collect()
+    one_per_code(
+        said.into_iter()
+            .map(|(note, charts)| {
+                let n = charts.len();
+                let mut names = charts.into_iter().take(10).map(|(_, named)| named).collect::<Vec<_>>().join(", ");
+                if n > 10 {
+                    names.push_str(&format!(" and {} more", n - 10));
+                }
+                let (note, code) = note;
+                (if n == 1 { format!("Chart {names}: {note}") } else { format!("{n} charts ({names}): {note}") }, code)
+            })
+            .collect(),
+    )
 }
 
 /// The section lines an export doesn't draw, each with the pages it is missing from.
@@ -197,8 +249,8 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     let dpi = if dpi.is_finite() { dpi.clamp(36.0, 600.0) } else { 150.0 };
     let current = saved.series.as_ref().map_or(0, |sr| sr.page);
     // Only a whole-series PDF names every page.
-    let info = series_info(s, li, current);
-    let names = if all && pdf { series_pages(s, li) } else { None };
+    let info = series_info(s, li, current)?;
+    let names = if all && pdf { series_pages(s, li)? } else { None };
     // A series whose index layer is gone has no pages to step through (#3075).
     if all
         && pdf
@@ -211,6 +263,12 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     // Every page of a map series (PDF), or just the layout as it is now.
     let pages: Vec<usize> = match (&names, all && pdf) {
         (Some(n), true) => {
+            if n.is_empty() {
+                return Err(
+                    "the map series index layer has no features; add or restore features, or export the current page with allPages: false"
+                        .into(),
+                );
+            }
             if n.len() > 500 {
                 s.warn(format!("The map series has {} pages; the PDF holds the first 500", n.len()));
             }
@@ -226,8 +284,20 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     // each with the page (from 1) it is on.
     let (mut left_out, mut by_corners): (Vec<(usize, u32, String, &'static str)>, Vec<(usize, u32, String)>) = (Vec::new(), Vec::new());
     let mut clipped = BTreeMap::new();
+    // The anchored elements a page leaves out, each once, whichever pages.
+    let mut anchored_out = Vec::<String>::new();
+    // What each page says of the resolution it is drawn at, each once: a turned element anchored to
+    // the frame is on the pages whose frame shows its place.
+    let mut scale_notes = Vec::<String>::new();
+    // And the pictures that don't draw, each once, whichever pages (an anchored one is on the pages
+    // whose frame shows its place).
+    let mut grey_pages = Vec::<rustgis_render::layout::PictureGap>::new();
+    // And those it draws past the page's edge, as each page's frame places them.
+    let mut anchored_off = Vec::<rustgis_render::layout::OffPage>::new();
     let mut gaps = SectionGaps::new();
     let mut profiles = ProfileNotes::new();
+    // Each table cut on a page, as its first such page cut it.
+    let mut cut = BTreeMap::<u32, rustgis_render::layout::TableCut>::new();
     let render_pages = || -> Result<(Vec<rustgis_render::pdf::Page>, Option<Vec<u8>>), String> {
         let mut out = Vec::new();
         let mut png = None;
@@ -250,6 +320,27 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
                 },
             };
             clipped.extend(rustgis_render::layout::clipped_text(layout, &s.project.maps, dpi, &info));
+            for off in rustgis_render::layout::elements_off_page_placed(layout, &s.project.maps) {
+                if !anchored_off.iter().any(|o| o.id == off.id) && layout.element(off.id).is_some_and(|e| e.anchor.is_some()) {
+                    anchored_off.push(off);
+                }
+            }
+            let drawn_page = rustgis_render::layout::anchored_page(layout, &s.project.maps);
+            if let Some(note) = rustgis_render::layout::page_scale_notice(&drawn_page, dpi, if pdf { "PDF" } else { "PNG" })
+                && !scale_notes.contains(&note)
+            {
+                scale_notes.push(note);
+            }
+            for gap in rustgis_render::layout::pictures_not_drawn(layout, &s.project.maps) {
+                if !grey_pages.iter().any(|g| g.id == gap.id) {
+                    grey_pages.push(gap);
+                }
+            }
+            for named in rustgis_render::layout::anchored_hidden(layout, &s.project.maps) {
+                if !anchored_out.contains(&named) {
+                    anchored_out.push(named);
+                }
+            }
             for gap in rustgis_render::layout::sections_not_drawn(layout, &s.project.maps) {
                 *gaps.entry(gap).or_default() += 1;
             }
@@ -295,6 +386,19 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
                 let img = rustgis_render::layout::render(layout, &mut s.project.maps, dpi, &info)?;
                 png = Some(crate::cmd::exports::held_to(download, |limit| rustgis_render::png::within(&img, limit))?);
             }
+            // Counted once the page is drawn: a layer read in place holds that page's rows.
+            if let Some(layout) = s.project.layouts.get(li) {
+                for table in rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi) {
+                    // As the first page that cuts it counts it; a lost sort field is every page's, and
+                    // a layer read in place on any page is said.
+                    match cut.get_mut(&table.id) {
+                        Some(kept) => kept.merge(table),
+                        None => {
+                            cut.insert(table.id, table);
+                        }
+                    }
+                }
+            }
             // A cancelled export stops here, its layout put back below.
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
@@ -305,11 +409,12 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     // export says them.
     // And the legends a fit drew that still don't fit, each once, whatever the page.
     // And what each chart drew, for its notices.
-    let (((result, said), unfitted), charts) =
-        rustgis_render::layout::drawn_charts(|| rustgis_render::layout::unfitted_legends(|| rustgis_render::shadows_said(render_pages)));
+    let ((((result, said), unfitted), charts), credits) = rustgis_render::layout::cut_credits(|| {
+        rustgis_render::layout::drawn_charts(|| rustgis_render::layout::unfitted_legends(|| rustgis_render::shadows_said(render_pages)))
+    });
     if result.is_ok() {
-        for w in crate::cmd::share::shadow_warnings("The layout", &said) {
-            s.warn(w);
+        for w in crate::cmd::share::shadow_warnings("The layout", said) {
+            s.say_warning(w);
         }
     }
     // Stepping through the series moved the frame; put the layout back however that went.
@@ -320,19 +425,34 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     if let Some(note) = rustgis_render::layout::clipped_text_notice(&saved, &clipped.into_iter().collect::<Vec<_>>()) {
         s.warn(note);
     }
+    // A series' pages move its frame only: its elements' boxes are the same on every page, and
+    // an anchored element is left out of the pages whose frame doesn't show its place.
+    let mut off = rustgis_render::layout::elements_off_page(&saved);
+    off.extend(anchored_off);
+    say_off_page_elements(s, &off);
+    say_anchored_hidden(s, &anchored_out);
     if let Some(note) = rustgis_render::layout::sections_notice(&gaps, pages.len()) {
         s.warn(note);
     }
     // A series' pages move its frame only: its pictures are the same on every page.
-    say_pictures_not_drawn(s, &rustgis_render::layout::pictures_not_drawn(&saved), "");
+    say_pictures_not_drawn(s, &grey_pages, "");
     for note in rustgis_render::layout::profiles_notice(&profiles, pages.len()) {
         s.warn(note);
     }
     say_unfitted_legends(s, &unfitted);
+    for note in rustgis_render::layout::table_notices(&cut.into_values().collect::<Vec<_>>()) {
+        s.say_warning(note);
+    }
     for note in chart_notice_lines(&saved, &charts) {
+        say_chart_note(s, note);
+    }
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);
     }
     pictured_notices(s, &frames_pictured, &pages_pictured);
+    for note in scale_notes {
+        say_page_scale(s, Some(note));
+    }
     georeference_notices(s, &left_out, &by_corners, pages.len());
     if !pdf {
         return png.ok_or_else(|| "nothing to draw".to_string());
@@ -341,6 +461,30 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         crate::cmd::exports::held_to(download, |limit| rustgis_render::pdf::write_with_within(&pages, &saved.name, options, limit))?;
     outlined_notice(s, &outlined);
     Ok(bytes)
+}
+
+/// Says the elements an export cuts at the page's edge or leaves out (#3389), in one counted
+/// notice with `dropped.off-page`.
+fn say_off_page_elements(s: &mut Session, off: &[rustgis_render::layout::OffPage]) {
+    if let Some(note) = rustgis_render::layout::elements_off_page_notice(off) {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedOffPage, note.into());
+    }
+}
+
+/// Says the anchored elements an export leaves out because the place they follow is outside their
+/// frame (#3925).
+fn say_anchored_hidden(s: &mut Session, hidden: &[String]) {
+    if let Some(note) = rustgis_render::layout::anchored_hidden_notice(hidden) {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedAnchored, note.into());
+    }
+}
+
+/// Says that a page past the renderer's budget is drawn at a lower dpi than asked (#3463), as the
+/// approximation it is: once, whatever the pages of a series.
+fn say_page_scale(s: &mut Session, note: Option<String>) {
+    if let Some(note) = note {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResolution, note.into());
+    }
 }
 
 /// Says which faces a PDF set in outlines though its text was to be in fonts (#1815), with why:
@@ -518,6 +662,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<crate::cmd::exports:
     }
     let (dpi, all, georeference) = (f(p, "dpi").unwrap_or(150.0), b(p, "allPages").unwrap_or(true), b(p, "georeference").unwrap_or(true));
     let options = pdf_options(p)?;
+    series_layer(s, li)?;
     let mut project = s.project.clone();
     for m in &mut project.maps {
         m.detach_reads();
@@ -551,7 +696,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<crate::cmd::exports:
 fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd::exports::Room, &str)>) -> Result<String, String> {
     let dpi = if dpi.is_finite() { dpi.clamp(36.0, 600.0) } else { 150.0 };
     let current = s.project.layouts.get(li).ok_or("no layout")?.series.as_ref().map_or(0, |sr| sr.page);
-    let series = series_info(s, li, current);
+    let series = series_info(s, li, current)?;
     let info = rustgis_render::layout::PageInfo {
         page: current + 1,
         pages: series.as_ref().map_or(1, |i| i.0),
@@ -561,29 +706,50 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     let layout = s.project.layouts.get(li).ok_or("no layout")?;
     let clipped = rustgis_render::layout::clipped_text(layout, &s.project.maps, dpi, &info);
     let note = rustgis_render::layout::clipped_text_notice(layout, &clipped);
+    let off = rustgis_render::layout::elements_off_page_placed(layout, &s.project.maps);
+    let hidden = rustgis_render::layout::anchored_hidden(layout, &s.project.maps);
+    let scale = rustgis_render::layout::page_scale_notice(&rustgis_render::layout::anchored_page(layout, &s.project.maps), dpi, "SVG");
     let gaps = rustgis_render::layout::sections_not_drawn(layout, &s.project.maps).into_iter().map(|g| (g, 1)).collect();
-    let grey = rustgis_render::layout::pictures_not_drawn(layout);
+    let grey = rustgis_render::layout::pictures_not_drawn(layout, &s.project.maps);
     let profiles: ProfileNotes = rustgis_render::layout::profiles_not_drawn(layout, &s.project.maps).into_iter().map(|n| (n, 1)).collect();
-    let ((drawn, unfitted), charts) = rustgis_render::layout::drawn_charts(|| {
-        rustgis_render::layout::unfitted_legends(|| {
-            crate::cmd::exports::held_to(download, |limit| {
-                rustgis_render::svg::layout_svg_within(layout, &mut s.project.maps, dpi, &info, limit)
+    let ((((drawn, said), unfitted), charts), credits) = rustgis_render::layout::cut_credits(|| {
+        rustgis_render::layout::drawn_charts(|| {
+            rustgis_render::layout::unfitted_legends(|| {
+                rustgis_render::shadows_said(|| {
+                    crate::cmd::exports::held_to(download, |limit| {
+                        rustgis_render::svg::layout_svg_within(layout, &mut s.project.maps, dpi, &info, limit)
+                    })
+                })
             })
         })
     });
     let (text, pictured) = drawn?;
     let chart_notes = chart_notice_lines(layout, &charts);
+    // After drawing, as the other exports count.
+    let cut = rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi);
+    for note in crate::cmd::share::shadow_warnings("The layout", said) {
+        s.say_warning(note);
+    }
     for note in [note, rustgis_render::layout::sections_notice(&gaps, 1)].into_iter().flatten() {
         s.warn(note);
     }
+    say_off_page_elements(s, &off);
+    say_anchored_hidden(s, &hidden);
     say_pictures_not_drawn(s, &grey, "");
     for note in rustgis_render::layout::profiles_notice(&profiles, 1) {
         s.warn(note);
     }
     say_unfitted_legends(s, &unfitted);
+    for note in rustgis_render::layout::table_notices(&cut) {
+        s.say_warning(note);
+    }
     for note in chart_notes {
+        say_chart_note(s, note);
+    }
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);
     }
     pictured_notices(s, &pictured, &[]);
+    say_page_scale(s, scale);
     Ok(text)
 }

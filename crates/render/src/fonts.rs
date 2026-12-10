@@ -150,18 +150,6 @@ pub fn ui_fonts() -> &'static UiFonts {
     })
 }
 
-/// Offset in ems that puts an installed CJK face on the interface face's baseline when their
-/// line boxes are centred. Hiragino Sans GB, for example, has half an em of extra line gap.
-pub fn cjk_ui_baseline_offset(bytes: &[u8], index: u32) -> f32 {
-    fn baseline(bytes: &[u8], index: u32) -> Option<f32> {
-        let face = ttf_parser::Face::parse(bytes, index).ok()?;
-        let ascent = f32::from(face.ascender());
-        let height = ascent - f32::from(face.descender()) + f32::from(face.line_gap());
-        Some((ascent - height / 2.0) / f32::from(face.units_per_em()))
-    }
-    baseline(&ui_fonts().regular, 0).zip(baseline(bytes, index)).map_or(0.0, |(ui, cjk)| ui - cjk)
-}
-
 /// Installed serif families: (regular, bold, italic, bold italic) files, in order of preference.
 /// Full paths, as the sans candidates are; a variable Noto Serif is looked for after these (see
 /// [`variable_noto_serif`]), then [`SERIF_LAST`].
@@ -513,7 +501,8 @@ fn in_apple_dirs<T: Copy>(files: &[(&str, T)]) -> impl Iterator<Item = (std::pat
 pub(crate) const ANDROID_FONT_DIRS: &[&str] = &["/system/fonts", "/product/fonts", "/system_ext/fonts"];
 
 /// Android's Noto collections use JP, KR, SC, TC, HK face order (AOSP `data/fonts/fonts.xml`).
-/// Older devices can have only Droid Sans Fallback, whose single face covers CJK.
+/// Older devices can have only Droid Sans Fallback, whose single face covers CJK. The sans faces
+/// come first, the legacy fallback before the serif collection, so the interface stays sans.
 fn android_cjk_files(region: CjkRegion) -> [(&'static str, u32); 3] {
     let index = match region {
         CjkRegion::Japanese => 0,
@@ -521,7 +510,7 @@ fn android_cjk_files(region: CjkRegion) -> [(&'static str, u32); 3] {
         CjkRegion::SimplifiedChinese => 2,
         CjkRegion::TraditionalChinese => 3,
     };
-    [("NotoSansCJK-Regular.ttc", index), ("NotoSerifCJK-Regular.ttc", index), ("DroidSansFallback.ttf", 0)]
+    [("NotoSansCJK-Regular.ttc", index), ("DroidSansFallback.ttf", 0), ("NotoSerifCJK-Regular.ttc", index)]
 }
 
 /// Every installed CJK font candidate for `region`, in order of preference: (path, face index).
@@ -667,6 +656,9 @@ fn scan_cjk_roots_bounded(roots: &[std::path::PathBuf], max_depth: usize, max_di
     // without re-reading the directory or double-counting against the directory/entry/file caps.
     let mut seen: std::collections::HashMap<std::path::PathBuf, (usize, Vec<std::ffi::OsString>)> = std::collections::HashMap::new();
     let mut skipped_dirs: Vec<std::path::PathBuf> = Vec::new();
+    // Canonical folders whose listing failed: one reached again (a symlink alias, a second root)
+    // isn't read or counted again, so the notice's count of unreadable folders holds.
+    let mut unreadable: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     let mut dirs_visited = 0usize;
     let mut files_seen = 0usize;
     let mut entries_seen = 0usize;
@@ -720,10 +712,13 @@ fn scan_cjk_roots_bounded(roots: &[std::path::PathBuf], max_depth: usize, max_di
                 }
                 continue;
             }
+            if unreadable.contains(&canonical) {
+                continue;
+            }
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(err) => {
-                    if err.kind() != std::io::ErrorKind::NotFound {
+                    if err.kind() != std::io::ErrorKind::NotFound && unreadable.insert(canonical) {
                         summary.unreadable_dirs += 1;
                         summary.sample_path.get_or_insert_with(|| dir.clone());
                     }
@@ -1014,7 +1009,7 @@ thread_local! {
     static BLOCKING_CJK_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set when [`CjkScanState::resolve_region`] returns `Pending` on this thread, so a
     /// synchronous non-blocking export can warn if a CJK lookup was still waiting on the scan.
-    static PENDING_CJK_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PENDING_CJK_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with blocking Linux CJK folder resolution on the current thread. Intended for
@@ -1855,6 +1850,10 @@ mod tests {
             for dir in super::ANDROID_FONT_DIRS {
                 assert!(paths.contains(&(PathBuf::from(dir).join("NotoSansCJK-Regular.ttc"), index)), "{region:?}");
                 assert!(paths.contains(&(PathBuf::from(dir).join("DroidSansFallback.ttf"), 0)), "{region:?}: legacy face");
+                // The legacy sans face is tried before the serif collection, so the interface
+                // stays sans on a folder holding only those two.
+                let at = |name: &str| paths.iter().position(|(p, _)| p == &PathBuf::from(dir).join(name));
+                assert!(at("DroidSansFallback.ttf") < at("NotoSerifCJK-Regular.ttc"), "{region:?}: sans before serif");
             }
         }
         let korean = cjk_paths(CjkRegion::Korean);
@@ -2131,6 +2130,29 @@ mod tests {
         let err_notice = err_summary.notice().expect("errors should produce a notice");
         assert!(err_notice.contains("2 unreadable folder(s)"), "{err_notice}");
         assert!(err_notice.contains("3 directory entry error(s)"), "{err_notice}");
+    }
+
+    /// An unreadable folder reached by two routes (symlinks, a second root) is counted once.
+    #[cfg(unix)]
+    #[test]
+    fn scan_cjk_roots_counts_an_unreadable_folder_once_however_it_is_reached() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::os::unix::fs::symlink(&locked, dir.path().join("a")).unwrap();
+        std::os::unix::fs::symlink(&locked, dir.path().join("b")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Run as root, permissions don't bite: nothing to test.
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let scan = (!readable).then(|| super::scan_cjk_roots_bounded(&[dir.path().to_path_buf(), locked.clone()], 6, 10, 10));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(scan) = scan {
+            assert_eq!(scan.summary.unreadable_dirs, 1, "{:?}", scan.summary);
+            let notice = scan.summary.notice().expect("an unreadable folder is said");
+            assert!(notice.contains("1 unreadable folder(s)"), "{notice}");
+        }
     }
 
     #[cfg(unix)]

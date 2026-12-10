@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use rustgis_engine::{Project, Session};
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, Entry, INTERNAL_ERROR, MAX_RETRIES, MAX_STEPS, Step, run_blocking};
+use crate::agent::{Agent, Entry, INTERNAL_ERROR, MAX_RETRIES, SAME_FAILURES, Step, run_blocking};
 use crate::chatgpt;
 use crate::provider::*;
 use crate::tools;
@@ -54,8 +54,11 @@ fn cfg(provider: &str) -> Config {
         client_id: String::new(),
         session: String::new(),
         reasoning: None,
+        effort: String::new(),
+        efforts: Vec::new(),
         openrouter_private: true,
         tool_output_token_limit: crate::tools::DEFAULT_OUTPUT_TOKENS,
+        pause: Pause::ByBilling,
     }
 }
 
@@ -412,6 +415,7 @@ fn undeclared_external_tools_refuse_by_id_and_display_name() {
             ("run", json!({"script": format!("gp.run {}", json!({"tool": tool, "params": {}}))})),
         ] {
             let c = ToolCall { id: "envelope".into(), name: name.into(), args: args.clone() };
+            assert!(tools::may_touch_files(&s, &c), "{name} must be conservative about unreviewed tools");
             if name == "run_command" {
                 assert_eq!(tools::target(&c), Some(("gp.run".into(), json!({"tool": tool, "params": {}}))));
             }
@@ -436,6 +440,7 @@ fn undeclared_external_tools_refuse_by_id_and_display_name() {
         args: json!({"tool": "Buffer", "params": {"input": "Cities", "distance": 10}}),
     };
     assert!(tools::gate(&s, &built_in).is_none(), "the built-in name wins");
+    assert!(!tools::may_touch_files(&s, &built_in));
     assert!(tools::policy_call(&built_in).is_ok());
 }
 
@@ -607,6 +612,121 @@ fn map_switch_and_remove_do_not_report_layers_added() {
     assert!(added.is_some_and(|a| !a.is_empty()), "buffer must name the layer it added: {buffered}");
 }
 
+#[test]
+fn read_features_computed_areas_are_sorted_without_editing() {
+    let mut s = Session::new(Project::default());
+    s.run(
+        "layer.addDataText",
+        &json!({"fileName": "Lakes.geojson", "text": json!({
+            "type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"name": "Small"}, "geometry": {
+                    "type": "Polygon", "coordinates": [[[0,0],[1,0],[1,1],[0,1],[0,0]]]
+                }},
+                {"type": "Feature", "properties": {"name": "Large"}, "geometry": {
+                    "type": "Polygon", "coordinates": [[[0,0],[2,0],[2,2],[0,2],[0,0]]]
+                }}
+            ]
+        }).to_string()}),
+    )
+    .unwrap();
+    let id = s.layer_id(&json!({"layer": "Lakes"})).unwrap();
+    s.run("select.rows", &json!({"layer": id, "rows": [0]})).unwrap();
+    let layer = s.map().layer(id).unwrap();
+    let before = (layer.dataset.fields.clone(), layer.selection.clone(), s.undo_depth());
+    let notice_mark = s.notice_mark();
+    let call = |args| ToolCall { id: "computed".into(), name: "read_features".into(), args };
+    let read = run_tool_call(
+        &mut s,
+        &call(json!({"layer": "Lakes", "fields": ["name"], "expressions": [{"name": "size", "expression": "area('km2')"}], "order_by": "size DESC", "limit": 1})),
+    )
+    .unwrap();
+    let read: Value = serde_json::from_str(&read).unwrap();
+    assert_eq!(read["matched"], 2);
+    assert_eq!(read["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(read["rows"][0]["name"], "Large");
+    let area = read["rows"][0]["_computed"]["size"].as_f64().unwrap();
+    assert!((49_000.0..50_000.0).contains(&area), "{area}");
+
+    for (expression, reason) in [
+        ("area(", "cannot parse expression 'bad'"),
+        ("missing_field", "missing_field"),
+        ("1 / (2 - @row_number)", "row 1 because of a division by zero"),
+        ("'not numeric' - 1", "text that isn't a number"),
+    ] {
+        let error = run_tool_call(
+            &mut s,
+            &call(json!({"layer": "Lakes", "expressions": [{"name": "bad", "expression": expression}], "order_by": "bad", "limit": 1})),
+        )
+        .unwrap_err();
+        assert!(error.contains("bad") && error.contains(reason), "{error}");
+    }
+    let layer = s.map().layer(id).unwrap();
+    assert_eq!((layer.dataset.fields.clone(), layer.selection.clone(), s.undo_depth()), before);
+    assert!(s.notices_since(notice_mark).is_empty());
+}
+
+#[test]
+fn read_features_computed_sort_puts_nulls_last() {
+    let mut s = sample();
+    for (descending, expected) in [(false, [1, 2]), (true, [2, 1])] {
+        for limit in [2, 3] {
+            let call = ToolCall {
+                id: "null-sort".into(),
+                name: "read_features".into(),
+                args: json!({
+                    "layer": "Cities", "where": "@row_number <= 3", "fields": ["name"],
+                    "expressions": [{"name": "size", "expression": "CASE WHEN @row_number = 1 THEN NULL ELSE @row_number END"}],
+                    "order_by": "size", "descending": descending, "limit": limit
+                }),
+            };
+            let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+            let rows = read["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), limit);
+            assert_eq!([&rows[0]["_row"], &rows[1]["_row"]], [&json!(expected[0]), &json!(expected[1])]);
+            if let Some(last) = rows.get(2) {
+                assert_eq!(last["_row"], 0);
+                assert_eq!(last["_computed"].get("size"), Some(&Value::Null));
+            }
+        }
+    }
+}
+
+#[test]
+fn read_features_orders_by_exact_expression_name_with_sort_suffix() {
+    let mut s = sample();
+    let call = ToolCall {
+        id: "exact-sort".into(),
+        name: "read_features".into(),
+        args: json!({
+            "layer": "Cities", "where": "@row_number <= 3", "limit": 1,
+            "expressions": [{"name": "size DESC", "expression": "-@row_number"}],
+            "order_by": "size DESC"
+        }),
+    };
+    let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    assert_eq!(read["rows"][0]["_computed"]["size DESC"], -3);
+    assert_eq!(read["rows"][0]["_row"], 2);
+}
+
+#[test]
+fn read_features_clips_stored_and_computed_text() {
+    let mut s = Session::new(Project::default());
+    let source = json!({"fileName": "words.csv", "text": format!("id,label\n1,{}\n", "é".repeat(201))});
+    s.run("layer.addDataText", &source).unwrap();
+    let call = ToolCall {
+        id: "clip-text".into(),
+        name: "read_features".into(),
+        args: json!({
+            "table": "words", "limit": 1,
+            "expressions": [{"name": "text", "expression": "label"}]
+        }),
+    };
+    let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    let expected = format!("{}… (cut: 201 characters in all)", "é".repeat(200));
+    assert_eq!(read["rows"][0]["label"], expected);
+    assert_eq!(read["rows"][0]["_computed"]["text"], expected);
+}
+
 /// A pivot table answers "population by continent and income group" in two calls: `run_tool` names
 /// the table and `read_features` gives its rows, a field for each income group.
 #[test]
@@ -762,6 +882,24 @@ fn geoprocessing_and_reading_data() {
         run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "order_by": "seen DESC", "limit": 1}))).unwrap_or_default();
     let v: Value = serde_json::from_str(&latest).unwrap_or(Value::Null);
     assert_eq!(v["rows"][0]["_row"], json!(1), "{latest}");
+    // Its id too, which labels.move takes (#3391).
+    let fid = s.map().layer_by_name("Cities").unwrap().dataset.features[1].id;
+    assert_eq!(v["rows"][0]["_id"], json!(fid), "{latest}");
+    // A field named like one of those keys doesn't replace it: it is given as field:<name>.
+    for f in ["_id", "_row"] {
+        s.run("edit.addField", &json!({"layer": "Cities", "name": f, "type": "integer"})).unwrap();
+        s.run("edit.setValue", &json!({"layer": "Cities", "row": 1, "field": f, "value": 999})).unwrap();
+    }
+    let named =
+        run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "order_by": "seen DESC", "limit": 1}))).unwrap_or_default();
+    let v: Value = serde_json::from_str(&named).unwrap_or(Value::Null);
+    assert_eq!((&v["rows"][0]["_row"], &v["rows"][0]["_id"]), (&json!(1), &json!(fid)), "{named}");
+    assert_eq!((&v["rows"][0]["field:_id"], &v["rows"][0]["field:_row"]), (&json!(999), &json!(999)), "{named}");
+    // Nor does one take the key of a field literally named field:<name>: each value is kept.
+    s.run("layer.addDataText", &json!({"fileName": "clash.csv", "text": "_id,field:_id\na,b\n"})).unwrap();
+    let both = run_tool_call(&mut s, &t("read_features", json!({"table": "clash"}))).unwrap_or_default();
+    let v: Value = serde_json::from_str(&both).unwrap_or(Value::Null);
+    assert_eq!((&v["rows"][0]["field:_id"], &v["rows"][0]["field:field:_id"]), (&json!("b"), &json!("a")), "{both}");
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": ["nope"]}))).is_err());
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": [1, null]}))).is_err());
     let cmds = run_tool_call(&mut s, &t("search_commands", json!({"query": "basemap"}))).unwrap_or_default();
@@ -965,7 +1103,7 @@ fn steps_are_bounded_and_stop_works() {
         },
         |_, _, _| true,
     );
-    assert_eq!(n, MAX_STEPS as usize);
+    assert_eq!(n, METERED_STEPS as usize);
     assert!(matches!(a.transcript.last(), Some(Entry::Note(_))));
     // A stale response (after a stop) is dropped.
     let Step::Send(_) = a.ask("again", &s) else { panic!("expected a request") };
@@ -973,6 +1111,170 @@ fn steps_are_bounded_and_stop_works() {
     a.stop();
     assert_eq!(a.receive(g, ok(say("late")), &mut s), Step::Done);
     assert!(!a.transcript.iter().any(|e| matches!(e, Entry::Assistant(t) if t == "late")));
+}
+
+/// An approval says when the SQL it shows has secrets taken out, which a marker in the text
+/// doesn't always show (a secret setting is emptied to ''), and doesn't when it hasn't.
+#[test]
+fn an_sql_approval_says_when_its_text_has_secrets_taken_out() {
+    let mut s = sample();
+    let mut shown = Vec::new();
+    let mut hidden = |sql: &str| {
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("query", &s);
+        let query = call("q", "run_command", json!({"command": "sql.query", "params": {"sql": sql}}));
+        assert_eq!(a.receive(a.generation(), ok(query), &mut s), Step::Confirm, "{sql}");
+        let review = a.pending_review()?;
+        shown.push(format!("{}\n{}", review.what, review.steps.join("\n")));
+        Some(review.sql_hidden)
+    };
+    assert_eq!(hidden("SET s3_secret_access_key = 'hunter2-secret'"), Some(true));
+    assert_eq!(hidden("SET s3_secret_access_key TO 'hunter2-secret'"), Some(true));
+    assert_eq!(hidden("CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'b')"), Some(true));
+    assert_eq!(hidden("SELECT name FROM 'cities.parquet' WHERE name = ''"), Some(false));
+    // Text laid out again for showing isn't a secret taken out.
+    assert_eq!(hidden("SELECT json_extract('{\"a\": 1}', '$.a')"), Some(false));
+    assert_eq!(hidden("SELECT json_extract('{\"password\": \"hunter2-secret\"}', '$.password')"), Some(true));
+    // What is shown never holds the secret.
+    assert!(shown.iter().all(|step| !step.contains("hunter2")), "{shown:?}");
+    // A secret in a script's query is said too.
+    {
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("script", &s);
+        for query in ["CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'hunter2-secret')", "SET s3_secret_access_key = 'hunter2-secret'"] {
+            let script = format!("# a query\nsql.query {}", json!({"sql": query}));
+            assert_eq!(a.receive(a.generation(), ok(call("r", "run", json!({"script": script}))), &mut s), Step::Confirm, "{query}");
+            let review = a.pending_review().unwrap();
+            assert!(review.sql_hidden && !review.what.contains("hunter2") && !review.steps.join(" ").contains("hunter2"), "{query}");
+            assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
+        }
+    }
+    // A clean script ending in a newline, or in Windows' line endings, says nothing.
+    for script in ["# look\nmap.zoomIn {}\n", "# look\r\nsql.query {\"sql\": \"SELECT 1\"}\r\n"] {
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("script", &s);
+        if a.receive(a.generation(), ok(call("c", "run", json!({"script": script}))), &mut s) == Step::Confirm {
+            assert!(!a.pending_review().unwrap().sql_hidden, "{script:?}");
+        }
+    }
+}
+
+#[test]
+fn runs_pause_by_steps_only_where_requests_are_billed_unless_set() {
+    let after = |provider: &str, url: &str| {
+        let mut c = cfg(provider);
+        if !url.is_empty() {
+            c.base_url = url.into();
+        }
+        c.pause_after()
+    };
+    let billed = Some(METERED_STEPS);
+    assert_eq!(after("anthropic", ""), billed);
+    assert_eq!(after("custom", "https://llm.example/v1"), billed);
+    assert_eq!(after("custom", "https://localhost.example/v1"), billed);
+    assert_eq!(after("custom", "http://localhost@llm.example/v1"), billed);
+    for url in ["", "http://127.0.0.1:1234/v1", "https://studio.local/v1", "http://192.168.1.4/v1", "http://[::1]:80/v1"] {
+        assert_eq!(after("custom", url), None, "{url}");
+    }
+    assert_eq!((after("ollama", ""), after("chatgpt", "")), (None, None));
+    let set = |text| Config { pause: Pause::from_pref(Some(text)), ..cfg("anthropic") }.pause_after();
+    assert_eq!((set("off"), set("7")), (None, Some(7)));
+    // What isn't a choice leaves the default.
+    assert_eq!((set(""), set("0"), set("-1"), set("10001"), set("soon")), (billed, billed, billed, billed, billed));
+    assert!(Pause::understood("default") && Pause::understood(" 9 ") && !Pause::understood("soon") && !Pause::understood("0"));
+    for p in [Pause::ByBilling, Pause::Never, Pause::After(12)] {
+        assert!(!p.to_pref().is_empty(), "an empty preference would be taken for unset");
+        assert_eq!(Pause::from_pref(Some(&p.to_pref())), p);
+    }
+}
+
+#[test]
+fn a_paused_run_continues_from_its_results_and_a_subagent_shares_its_steps() {
+    let mut s = sample();
+    let mut a = Agent::new(Config { pause: Pause::After(2), ..cfg("openai") }, &s);
+    let step = |id: &str| ok(call(id, "list_layers", json!({})));
+    let next = |a: &mut Agent, r, s: &mut Session| a.receive(a.generation(), r, s);
+    assert_eq!(a.resume(&s), Step::Done, "nothing to go on with");
+    a.ask("look", &s);
+    assert!(matches!(next(&mut a, step("1"), &mut s), Step::Send(_)) && !a.can_continue());
+    assert_eq!(next(&mut a, step("2"), &mut s), Step::Done);
+    assert!(a.can_continue());
+    let Step::Send(req) = a.resume(&s) else { panic!("expected a request") };
+    let messages = body(&req)["messages"].as_array().cloned().unwrap_or_default();
+    assert_eq!(messages.last().map(|m| m["role"].clone()), Some(json!("tool")), "no message of the user's is made up");
+    assert!(!a.can_continue());
+    // A subagent has what is left of the steps; its work ends with them, which the pause says once.
+    let delegate = ok(call("3", "delegate", json!({"task": "look around"})));
+    assert!(matches!(next(&mut a, delegate, &mut s), Step::Send(_)));
+    assert_eq!(next(&mut a, step("4"), &mut s), Step::Done);
+    assert!(matches!(a.transcript.last(), Some(Entry::Note(n)) if n.to_string() == "Paused after 2 steps."), "no step over");
+    let reported = a.transcript.iter().rev().find_map(|e| match e {
+        Entry::Tool { name, result, error, .. } if name == "delegate" => Some((result.clone(), *error)),
+        _ => None,
+    });
+    assert!(reported.is_some_and(|(r, error)| error && r.contains("steps ran out")));
+    let pauses = a.transcript.iter().filter(|e| matches!(e, Entry::Note(n) if n.template == "Paused after {steps} steps.")).count();
+    assert_eq!(pauses, 2);
+    // With no step left beside the reply's own, none starts, however many are asked for.
+    let two = json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": (0..2).map(|i| json!({"id": format!("t{i}"),
+        "type": "function", "function": {"name": "delegate", "arguments": json!({"task": format!("look {i}")}).to_string()}})).collect::<Vec<_>>()}}]});
+    a.resume(&s);
+    assert!(matches!(next(&mut a, step("6"), &mut s), Step::Send(_)));
+    assert_eq!(next(&mut a, ok(two), &mut s), Step::Done);
+    let refused =
+        a.transcript.iter().filter(|e| matches!(e, Entry::Tool { result, .. } if result.contains("before the subagent could start")));
+    assert_eq!(refused.count(), 2);
+    // Compacted while paused, it goes on from the summary.
+    assert!(matches!(a.compact(), Step::Send(_)));
+    assert_eq!(next(&mut a, ok(say("Looked at the layers; the study is left to do.")), &mut s), Step::Done);
+    assert!(a.can_continue());
+    let Step::Send(req) = a.resume(&s) else { panic!("expected a request") };
+    assert!(body(&req).to_string().contains("the study is left to do"));
+    for id in ["7", "8"] {
+        next(&mut a, step(id), &mut s);
+    }
+    // A stop ends a paused run, and so does a message instead of Continue.
+    assert!(a.can_continue());
+    a.stop();
+    assert!(!a.can_continue() && a.resume(&s) == Step::Done);
+    a.ask("something else", &s);
+    assert!(!a.can_continue());
+}
+
+#[test]
+fn a_run_without_a_limit_pauses_when_the_same_call_keeps_failing() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("ollama"), &s);
+    let bad = |id: &str, layer: &str| ok(call(id, "read_features", json!({"layer": layer})));
+    let next = |a: &mut Agent, r, s: &mut Session| a.receive(a.generation(), r, s);
+    a.ask("read", &s);
+    // Different calls that fail, however many, aren't a loop.
+    for i in 0..METERED_STEPS + 10 {
+        assert!(matches!(next(&mut a, bad(&format!("d{i}"), &format!("none {i}")), &mut s), Step::Send(_)), "{i}");
+    }
+    for i in 1..SAME_FAILURES {
+        assert!(matches!(next(&mut a, bad(&format!("s{i}"), "none"), &mut s), Step::Send(_)));
+        // Something that works in between doesn't hide it.
+        assert!(matches!(next(&mut a, ok(call(&format!("l{i}"), "list_layers", json!({}))), &mut s), Step::Send(_)));
+    }
+    assert_eq!(next(&mut a, bad("last", "none"), &mut s), Step::Done);
+    assert!(matches!(a.transcript.last(), Some(Entry::Note(n)) if n.to_string().contains("failed 3 times (read_features ")));
+    // Continue gives it as many tries again.
+    assert!(matches!(a.resume(&s), Step::Send(_)));
+    assert!(matches!(next(&mut a, bad("again", "none"), &mut s), Step::Send(_)));
+    // Declining isn't failing.
+    a.ask("export it", &s);
+    let export = || {
+        ok(call(
+            "x",
+            "run_command",
+            json!({"command": "share.exportMap", "params": {"path": std::env::temp_dir().join("no-dir").join("declined.png")}}),
+        ))
+    };
+    for _ in 0..SAME_FAILURES {
+        assert_eq!(next(&mut a, export(), &mut s), Step::Confirm);
+        assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)), "declined calls don't pause the run");
+    }
 }
 
 #[test]
@@ -1055,11 +1357,13 @@ fn ordering_mixed_columns_never_panics() {
     let mixed = [V::Int(5), V::Text("abc".into()), V::Text("10".into()), V::Float(f64::NAN), V::Null, V::Text("9".into()), V::Bool(true)];
     if let Some(l) = s.map_mut().layer_mut(id) {
         let fi = l.dataset.fields.iter().position(|f| f.name == "name").unwrap_or(0);
-        for (i, f) in l.dataset.features.iter_mut().enumerate() {
-            if let Some(a) = f.attrs.get_mut(fi) {
-                *a = mixed[i % mixed.len()].clone();
+        l.dataset.features.edit_rows(|rows| {
+            for (i, f) in rows.iter_mut().enumerate() {
+                if let Some(a) = f.attrs.get_mut(fi) {
+                    *a = mixed[i % mixed.len()].clone();
+                }
             }
-        }
+        });
     }
     let t = ToolCall {
         id: "x".into(),
@@ -1262,6 +1566,9 @@ fn mcp_initializes_and_lists_tools() {
         let runs = matches!(t["name"].as_str(), Some("run_command" | "run_tool" | "run" | "snapshot"));
         assert_eq!(t["annotations"]["readOnlyHint"], !runs, "{}", t["name"]);
         assert_eq!(t["annotations"]["destructiveHint"], runs, "{}", t["name"]);
+        if t["name"] == "read_features" {
+            assert_eq!(t["inputSchema"]["properties"]["expressions"]["items"]["required"], json!(["name", "expression"]));
+        }
     }
 }
 
@@ -1385,6 +1692,62 @@ fn mcp_tells_relay_agents_the_user_is_watching() {
     assert!(text.starts_with(private["instructions"].as_str().unwrap()) && text.contains("watch the map"), "{text}");
 }
 
+/// The instructions explain command help, how to handle failures, and how to find enabled skills.
+#[test]
+fn mcp_instructions_teach_the_help_and_discover_skills() {
+    let server = mcp::Server { skills: Vec::new(), ..mcp::Server::default() };
+    let text = rpc(&server, &mut sample(), "initialize", json!({}))["instructions"].as_str().unwrap().to_string();
+    for rule in [
+        "read its params in search_commands",
+        "ignores",
+        "A successful call ran without those keys",
+        "apply only the remaining work",
+        "After a failed call, check the project state",
+        "~ (the home folder)",
+        "relative to the saved project's folder",
+        "Discover enabled guides with resources/list",
+        "with prompts/get",
+    ] {
+        assert!(text.contains(rule), "{rule}: {text}");
+    }
+    for skill in crate::skills::built_in() {
+        assert!(!text.contains(&skill.name), "disabled skill {} is advertised: {text}", skill.name);
+    }
+}
+
+/// Every skill is a resource, `rustgis://skills/<name>`, that a client can read for its model.
+#[test]
+fn mcp_resources_list_and_read_skills() {
+    let extra = crate::skills::parse("---\nname: mine\ndescription: d\n---\nbody text\n").unwrap();
+    let server = mcp::Server { skills: crate::skills::with(crate::skills::built_in(), vec![extra]), ..mcp::Server::default() };
+    let mut s = sample();
+    let list = rpc(&server, &mut s, "resources/list", json!({}));
+    let uris: Vec<&str> = list["resources"].as_array().unwrap().iter().filter_map(|r| r["uri"].as_str()).collect();
+    assert_eq!(uris.len(), docs::PAGES.len() + server.skills.len());
+    for skill in &server.skills {
+        let uri = format!("rustgis://skills/{}", skill.name);
+        assert!(uris.contains(&uri.as_str()), "{uri}");
+        let r = rpc(&server, &mut s, "resources/read", json!({"uri": uri}));
+        assert_eq!(r["contents"][0]["text"], skill.body, "{uri}");
+    }
+    for uri in ["rustgis://skills/nope", "rustgis://skills/", "rustgis://skills/\u{0}é"] {
+        assert_eq!(rpc(&server, &mut s, "resources/read", json!({"uri": uri}))["error"]["code"], -32002, "{uri}");
+    }
+}
+
+/// A skill's example gives an export path in full: a relative one is read from a working
+/// folder, which the model can't see (#3393).
+#[test]
+fn built_in_skills_give_export_paths_in_full() {
+    for skill in crate::skills::built_in() {
+        for value in skill.body.split("\"path\": \"").skip(1).filter_map(|r| r.split('"').next()) {
+            // `<folder>/…` stands for a full folder path, which the skill explains.
+            let absolute = value.starts_with(['/']) || value.starts_with("<folder>/") || value.as_bytes().get(1..3) == Some(b":/");
+            assert!(absolute, "{}: path {value:?} is not in full", skill.name);
+        }
+    }
+}
+
 /// `run` runs a script in one call and one undo step, and answers with the last command's
 /// result and the layers the script added.
 #[test]
@@ -1403,6 +1766,37 @@ fn mcp_run_runs_a_script_as_one_undo_step() {
     assert_eq!(s.undo_depth(), undo + 1, "the script is one undo step");
     assert!(s.run("edit.undo", &json!({})).is_ok());
     assert_eq!(s.map().layers.len(), layers, "one undo takes the whole script back");
+}
+
+/// The assistant is offered `run` too: project edits go at once as one undo step, and a line that
+/// needs approval holds back the lines before it.
+#[test]
+fn the_assistant_runs_several_commands_in_one_call() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let Step::Send(req) = a.ask("add two layers", &s) else { panic!("expected a request") };
+    let offered = body(&req)["tools"].as_array().unwrap().iter().filter(|t| t["function"]["name"] == "run").count();
+    assert_eq!(offered, 1);
+    let (layers, undo) = (s.map().layers.len(), s.undo_depth());
+    let script = "layer.addSample {\"name\": \"countries\"}\nlayer.addSample {\"name\": \"cities\"}";
+    assert!(matches!(a.receive(a.generation(), ok(call("1", "run", json!({"script": script}))), &mut s), Step::Send(_)));
+    assert!(matches!(a.transcript.last(), Some(Entry::Tool { error: false, .. })), "{:?}", a.transcript.last());
+    assert_eq!((s.map().layers.len(), s.undo_depth()), (layers + 2, undo + 1));
+    let script = format!(
+        "layer.addSample {{\"name\": \"rivers\"}}\nlayer.addData {}",
+        json!({"path": std::env::temp_dir().join("no-such.geojson")})
+    );
+    assert_eq!(a.receive(a.generation(), ok(call("2", "run", json!({"script": script}))), &mut s), Step::Confirm);
+    assert_eq!(s.map().layers.len(), layers + 2);
+    assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
+    assert_eq!(s.map().layers.len(), layers + 2, "declined, no line ran");
+    // A subagent given other tools is refused it without the user being asked.
+    let task = json!({"task": "look", "tools": ["list_layers"]});
+    assert!(matches!(a.receive(a.generation(), ok(call("3", "delegate", task)), &mut s), Step::Send(_)));
+    assert!(matches!(a.receive(a.generation(), ok(call("4", "run", json!({"script": script}))), &mut s), Step::Send(_)));
+    assert!(
+        matches!(a.transcript.last(), Some(Entry::Tool { error: true, result, .. }) if result.contains("isn't one of this subagent's tools"))
+    );
 }
 
 /// A failing line stops the script, names its line, and leaves the project as it was.
@@ -1657,7 +2051,10 @@ fn mcp_limits_what_the_agent_may_do() {
         assert!(err);
     }
     // Opening a project or template reads a file.
-    for (cmd, params) in [("project.open", json!({"path": "a.rgis"})), ("project.fromTemplate", json!({"path": "a.rgistemplate"}))] {
+    let temp = std::env::temp_dir();
+    for (cmd, params) in
+        [("project.open", json!({"path": temp.join("a.rgis")})), ("project.fromTemplate", json!({"path": temp.join("a.rgistemplate")}))]
+    {
         let (err, text) = call_tool(&server, &mut s, "run_command", json!({"command": cmd, "params": params}));
         assert!(err && text.contains("--yes"), "{cmd}: {text}");
     }
@@ -1674,6 +2071,56 @@ fn mcp_limits_what_the_agent_may_do() {
     assert!(!err, "{text}");
     assert!(path.exists());
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn mcp_access_levels_allow_replacing_a_private_project() {
+    use rustgis_engine::policy::AssistantAccess;
+    for level in [AssistantAccess::Ask, AssistantAccess::ProjectFolder, AssistantAccess::Full] {
+        let server = mcp::Server { access_level: Some(level), ..mcp::Server::default() };
+        let mut s = sample();
+        for command in ["project.new", "project.sample"] {
+            let (err, text) = call_tool(&server, &mut s, "run_command", json!({"command": command}));
+            assert!(!err, "{level:?}, {command}: {text}");
+        }
+        let attached = mcp::Server { users_project: true, ..server };
+        let (err, text) = call_tool(&attached, &mut s, "run_command", json!({"command": "project.new"}));
+        assert!(err && text.contains("approval"), "{level:?}: {text}");
+    }
+}
+
+/// The standalone server can't ask for approval, so at Full access (and with the legacy --yes) a
+/// local GeoTIFF and a new project file go through, as in `rustgis-cli run`; what still asks says
+/// which file held it back and what lets it run (#3985).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mcp_full_access_opens_local_rasters_and_saves_projects() {
+    use rustgis_engine::policy::AssistantAccess;
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data");
+    let dir = tempfile::tempdir().unwrap();
+    let (dem, gpkg) = (dir.path().join("dem.tif"), dir.path().join("sample.gpkg"));
+    std::fs::copy(data.join("dem.tif"), &dem).unwrap();
+    std::fs::copy(data.join("sample.gpkg"), &gpkg).unwrap();
+    // A sidecar of the raster's base name, in another case, is one of its files.
+    std::fs::write(dir.path().join("DEM.TIF.AUX.XML"), "<PAMDataset/>").unwrap();
+    let full = mcp::Server { access_level: Some(AssistantAccess::Full), ..mcp::Server::default() };
+    for server in [full, mcp::Server::new(true)] {
+        let mut s = sample();
+        let mut run =
+            |command: &str, params: Value| call_tool(&server, &mut s, "run_command", json!({"command": command, "params": params}));
+        let (err, text) = run("layer.addData", json!({"path": dem, "qgisStyle": false}));
+        assert!(!err, "{text}");
+        let saved = dir.path().join(format!("new-{}.rgis", server.allow_access));
+        let (err, text) = run("project.saveAs", json!({"path": saved}));
+        assert!(!err && saved.is_file(), "{text}");
+        let (err, text) = run("project.save", Value::Null);
+        assert!(!err, "{text}");
+        // A style beside the file may name pictures anywhere: refused, naming the file and the way out.
+        let (err, text) = run("layer.addData", json!({"path": gpkg}));
+        assert!(err && text.contains("sample.gpkg") && text.contains("\"qgisStyle\": false"), "{text}");
+        let (err, text) = run("layer.addData", json!({"path": gpkg, "qgisStyle": false}));
+        assert!(!err, "{text}");
+    }
 }
 
 #[test]
@@ -1703,7 +2150,7 @@ fn mcp_serves_the_docs() {
     assert!(err);
 
     let list = rpc(&server, &mut s, "resources/list", json!({}));
-    assert_eq!(list["resources"].as_array().unwrap().len(), docs::PAGES.len());
+    assert_eq!(list["resources"].as_array().unwrap().len(), docs::PAGES.len() + server.skills.len());
     let r = rpc(&server, &mut s, "resources/read", json!({"uri": "rustgis://docs/user-guide/maps.md"}));
     assert!(r["contents"][0]["text"].as_str().unwrap().starts_with("# "));
 }
@@ -1757,6 +2204,8 @@ fn mcp_hostile_messages_never_panic() {
         json!({"name": "search_docs", "arguments": {"query": "é".repeat(5000), "limit": 1e30}}),
         json!({"name": "read_doc", "arguments": {"page": "", "section": "#"}}),
         json!({"uri": 3}),
+        json!({"uri": "rustgis://skills/"}),
+        json!({"uri": "rustgis://skills/\u{0}é"}),
         json!({"protocolVersion": []}),
     ];
     let methods = [
@@ -2482,6 +2931,149 @@ fn incomplete_responses_never_execute_or_replay_calls() {
         let Step::Send(next) = agent.ask("continue", &session) else { panic!("request") };
         assert!(!body(&next)["input"].as_array().unwrap().iter().any(|v| v["type"] == "function_call" || v["type"] == "reasoning"));
     }
+}
+
+#[test]
+fn the_effort_chosen_is_sent_where_the_model_takes_it() {
+    let response = HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: json!({"models": [
+            {"slug":"both", "visibility":"list", "supported_reasoning_levels":[{"effort":"low"}, {"effort":"medium"}, "high", {"x":1}, 3]},
+            {"slug":"high-only", "visibility":"list", "supported_reasoning_levels":["high"]},
+            {"slug":"unsaid", "visibility":"list"}
+        ]})
+        .to_string()
+        .into_bytes(),
+    };
+    let models = parse_catalog(&response).unwrap();
+    assert_eq!(models[0].efforts, ["low", "medium", "high"]);
+    let sent = |model: &str, effort: &str| {
+        let mut cfg = Config { model: model.into(), effort: effort.into(), ..chatgpt_cfg() };
+        use_catalog(&mut cfg, &models, true);
+        body(&chat_request(&cfg, "hello", &[], &[]))["reasoning"]["effort"].as_str().unwrap().to_string()
+    };
+    assert_eq!([sent("both", ""), sent("both", "high"), sent("both", "gone")], ["medium", "high", "medium"]);
+    assert_eq!([sent("high-only", ""), sent("high-only", "low")], ["high", "high"]);
+    assert_eq!([sent("unsaid", ""), sent("unsaid", "typo")], ["medium", "medium"]);
+    // Asking for one that isn't sent is told; asking for nothing, or one sent, isn't.
+    let dropped = |model: &str, effort: &str| {
+        let mut cfg = Config { model: model.into(), effort: effort.into(), ..chatgpt_cfg() };
+        use_catalog(&mut cfg, &models, true);
+        cfg.effort_dropped()
+    };
+    assert_eq!(
+        [dropped("both", "high"), dropped("both", ""), dropped("both", "gone"), dropped("high-only", "low")],
+        [false, false, true, true]
+    );
+}
+
+#[test]
+fn every_api_says_its_tokens_streamed_or_not() {
+    let http = |text: String| HttpResponse { status: 200, headers: vec![], body: text.into_bytes() };
+    let stream = |events: &[Value]| http(events.iter().map(|e| format!("data: {e}\n\n")).collect());
+    let usage = |api, r: HttpResponse| parse_reply(api, &r).unwrap().usage;
+    let want = Some(Usage { input: 120, output: 30, partial: false });
+
+    let counts = json!({"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150});
+    let mut plain = say("hi");
+    assert_eq!(usage(Api::OpenAi, http(plain.to_string())), None);
+    plain["usage"] = counts.clone();
+    assert_eq!(usage(Api::OpenAi, http(plain.to_string())), want);
+    let chunk = json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}], "usage": null});
+    assert_eq!(usage(Api::OpenAi, stream(&[chunk.clone(), json!({"choices": [], "usage": counts})])), want);
+    assert_eq!(usage(Api::OpenAi, stream(&[chunk])), None);
+
+    let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 10, "output_tokens": 1}}});
+    let block = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hi"}});
+    let end = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 30}});
+    assert_eq!(usage(Api::Anthropic, stream(&[start, block, end, json!({"type": "message_stop"})])), want);
+
+    let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 120, "output_tokens": 1}}});
+    let block = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hi"}});
+    let odd = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": "many"}});
+    let got = usage(Api::Anthropic, stream(&[start, block, odd, json!({"type": "message_stop"})]));
+    assert!(got.is_some_and(|u| u.partial && u.input == 120), "an unreadable final count is short: {got:?}");
+
+    let gemini = json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10, "thoughtsTokenCount": 20}});
+    assert_eq!(usage(Api::Gemini, stream(&[gemini])), want);
+
+    let done = json!({"type": "response.completed", "response": {"status": "completed", "output": [], "usage": {"input_tokens": 120, "output_tokens": 30}}});
+    assert_eq!(usage(Api::Responses, stream(&[done])), want);
+
+    // One count without the other is short, not zero.
+    let mut half = say("hi");
+    half["usage"] = json!({"prompt_tokens": 120});
+    assert_eq!(usage(Api::OpenAi, http(half.to_string())), Some(Usage { input: 120, output: 0, partial: true }));
+    // Both spellings of a count in one reply are counted once.
+    let mut both = say("hi");
+    both["usage"] = json!({"prompt_tokens": 120, "input_tokens": 120, "completion_tokens": 30, "output_tokens": 30});
+    assert_eq!(usage(Api::OpenAi, http(both.to_string())), Some(Usage { input: 120, output: 30, partial: false }));
+    // A count given but unreadable makes it short.
+    let mut odd = say("hi");
+    odd["usage"] = json!({"prompt_tokens": 120, "completion_tokens": "many"});
+    assert_eq!(usage(Api::OpenAi, http(odd.to_string())), Some(Usage { input: 120, output: 0, partial: true }));
+    // Nonsense counts are none.
+    for bad in [json!(3), json!([]), json!({"prompt_tokens": -1, "completion_tokens": "many"})] {
+        plain["usage"] = bad;
+        assert_eq!(usage(Api::OpenAi, http(plain.to_string())), None);
+    }
+    // Only OpenAI itself is asked for them.
+    let asks = |c: &Config| body(&chat_request(c, "s", &[], &[])).get("stream_options").is_some();
+    let elsewhere = Config { base_url: "https://proxy.example/v1".into(), ..cfg("openai") };
+    assert!(asks(&cfg("openai")) && !asks(&elsewhere) && !asks(&cfg("mistral")) && !asks(&cfg("custom")));
+}
+
+#[test]
+fn a_messages_tokens_add_up_with_its_subagents() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let with = |mut reply: Value, input: u64| {
+        reply["usage"] = json!({"prompt_tokens": input, "completion_tokens": 1});
+        ok(reply)
+    };
+    a.ask("look", &s);
+    assert_eq!(a.usage(), None);
+    a.receive(a.generation(), with(call("1", "delegate", json!({"task": "look"})), 10), &mut s);
+    a.receive(a.generation(), with(call("2", "list_layers", json!({})), 200), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: false }), "a subagent still at work counts");
+    a.receive(a.generation(), with(say("seen"), 300), &mut s);
+    a.receive(a.generation(), with(say("done"), 4000), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 4510, output: 4, partial: false }));
+    a.ask("again", &s);
+    assert_eq!(a.usage(), None, "counted by message");
+    // A request that doesn't say makes the total a lower bound.
+    a.receive(a.generation(), with(call("q", "list_layers", json!({})), 50), &mut s);
+    a.receive(a.generation(), ok(say("done")), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 50, output: 1, partial: true }));
+    a.ask("again", &s);
+    // A compaction starts the count afresh: the next message carries the summary's, not the
+    // answer before it.
+    a.stop();
+    assert!(matches!(a.compact(), Step::Send(_)));
+    a.receive(a.generation(), with(say("Summary: looked at the layers."), 40), &mut s);
+    a.ask("go on", &s);
+    assert!(a.usage().is_some_and(|u| u.input == 40 && !u.partial), "{:?}", a.usage());
+    a.clear();
+    // A request that fails makes the total a lower bound too.
+    a.ask("again", &s);
+    a.receive(a.generation(), with(call("f", "list_layers", json!({})), 70), &mut s);
+    a.receive(a.generation(), Err("the connection closed".into()), &mut s);
+    assert!(a.usage().is_some_and(|u| u.partial && u.input == 70));
+    a.stop();
+    a.ask("once more", &s);
+    // A request stopped on its way makes it a lower bound.
+    a.receive(a.generation(), with(call("g", "list_layers", json!({})), 30), &mut s);
+    a.stop();
+    assert!(a.usage().is_some_and(|u| u.partial && u.input == 30));
+    a.ask("and again", &s);
+    // A stop keeps what the subagent had taken.
+    a.receive(a.generation(), with(call("3", "delegate", json!({"task": "look"})), 10), &mut s);
+    a.receive(a.generation(), with(call("4", "list_layers", json!({})), 200), &mut s);
+    a.stop();
+    // Its request still out when stopped, the total is a lower bound.
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: true }));
 }
 
 #[test]
@@ -3240,7 +3832,7 @@ fn skills_load_on_demand() {
     use crate::skills;
     let built = skills::built_in();
     let names: Vec<&str> = built.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["thematic-map", "explore-data", "print-layout", "geoprocessing", "add-data", "share-web-map"]);
+    assert_eq!(names, ["thematic-map", "explore-data", "print-layout", "poster-map", "geoprocessing", "add-data", "share-web-map"]);
     assert!(built.iter().all(|s| !s.description.is_empty() && s.body.starts_with('#')));
     // Front matter: name and description, then the body.
     let s = skills::parse("---\nname: flood-map\ndescription: \"Map a flood: depth, extent.\"\n---\n\n# Flood map\nDo this.").unwrap();
@@ -3529,7 +4121,7 @@ fn a_subagents_approvals_and_stops_reach_the_user() {
         Step::Send(_)
     ));
     // The subagent's export asks the user, through the main assistant.
-    let export = calls("run_command", json!({"command": "share.exportMap", "params": {"path": "map.png"}}));
+    let export = calls("run_command", json!({"command": "share.exportMap", "params": {"path": std::env::temp_dir().join("map.png")}}));
     assert_eq!(a.receive(a.generation(), ok(export), &mut s), Step::Confirm);
     let (what, _, _) = a.pending(&s).expect("an approval");
     assert!(what.starts_with("Subagent: share.exportMap"), "{what}");
@@ -3924,6 +4516,25 @@ fn acp_agents_are_put_in_a_mode_that_works_and_asks_or_acts_alone() {
 }
 
 #[test]
+fn background_delegation_marks_the_reply_as_potentially_editing_later() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    a.set_harnesses(vec![crate::acp::AgentSpec::from_id("claude-code").unwrap()]);
+    a.set_agents_auto(true);
+    assert!(matches!(a.ask("Rename the cities and delegate the rest.", &s), Step::Send(_)));
+    let call = calls("delegate", json!({"task": "Update the map", "agent": "claude-code"}));
+    assert!(matches!(a.receive(a.generation(), ok(call), &mut s), Step::Send(_)));
+    assert_eq!(a.receive(a.generation(), ok(say("The agent is working on it.")), &mut s), Step::Done);
+    assert!(a.threads()[0].working);
+    assert!(a.turn_has_late_edit());
+
+    assert!(matches!(a.ask("Send a follow-up.", &s), Step::Send(_)));
+    let call = calls("delegate", json!({"task": "Update the map", "thread": "claude-code-1"}));
+    assert!(matches!(a.receive(a.generation(), ok(call), &mut s), Step::Send(_)));
+    assert!(!a.turn_has_late_edit(), "a refused follow-up did not start new work");
+}
+
+#[test]
 fn the_assistant_hands_tasks_to_agent_threads_in_the_background() {
     use crate::acp::AgentSpec;
     let claude = AgentSpec::from_id("claude-code").unwrap();
@@ -4039,7 +4650,7 @@ fn a_subagents_declined_approval_returns_to_the_main_assistant() {
         a.receive(a.generation(), ok(calls("delegate", json!({"task": "Export the map to map.png"}))), &mut s),
         Step::Send(_)
     ));
-    let export = calls("run_command", json!({"command": "share.exportMap", "params": {"path": "map.png"}}));
+    let export = calls("run_command", json!({"command": "share.exportMap", "params": {"path": std::env::temp_dir().join("map.png")}}));
     assert_eq!(a.receive(a.generation(), ok(export), &mut s), Step::Confirm);
     assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
     assert!(matches!(a.receive(a.generation(), ok(say("Couldn't export.")), &mut s), Step::Send(_)));
@@ -4850,6 +5461,23 @@ fn a_reasoning_refusal_is_the_model_it_was_sent_to() {
     assert_eq!(body(&back)["reasoning_effort"], "none");
 }
 
+/// #3386: a layer with a definition query lists what the map draws beside the table's totals, and
+/// the tool description says which is which.
+#[test]
+fn list_layers_gives_a_filtered_layers_shown_count_and_extent() {
+    let mut s = sample();
+    let call = ToolCall { id: "x".into(), name: "list_layers".into(), args: json!({"name_filter": "Cities", "include_fields": false}) };
+    let out: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    assert!(out["layers"][0].get("shown").is_none(), "{out}");
+    s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": "pop_max > 1000000"})).unwrap();
+    let out: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    let cities = &out["layers"][0];
+    assert!(cities["shown"].as_u64().zip(cities["features"].as_u64()).is_some_and(|(shown, all)| 0 < shown && shown < all), "{out}");
+    assert!(cities["shownExtent"].as_array().is_some_and(|e| e.len() == 4), "{out}");
+    let described = tools::defs().into_iter().find(|d| d.name == "list_layers").map(|d| d.description);
+    assert!(described.is_some_and(|d| d.contains("shownExtent")));
+}
+
 #[test]
 fn list_layers_includes_web_tile_layers() {
     // #401: WMS overlays added from a service are tile layers, not map layers, and list_layers
@@ -4877,6 +5505,23 @@ fn list_layers_includes_web_tile_layers() {
     }
     let ctx = tools::context(&s);
     assert!(ctx.contains("characters in all)\" (index ") && ctx.contains("raster, overlay, over \"Cities\", hidden)"), "{ctx}");
+}
+
+#[test]
+fn map_context_lists_standalone_tables_when_present() {
+    use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value as V};
+
+    let mut s = Session::new(rustgis_engine::Project::default());
+    assert!(!tools::context(&s).contains("Standalone tables:"));
+
+    let fields = vec![Field::new("population", FieldType::Integer), Field::new("households", FieldType::Integer)];
+    let mut table = Dataset::new("Population totals", GeometryType::None, fields);
+    table.push(None, vec![V::Int(42), V::Int(15)]);
+    table.push(None, vec![V::Int(17), V::Int(6)]);
+    let id = s.project.add_table(table);
+
+    let ctx = tools::context(&s);
+    assert!(ctx.contains(&format!("\nStandalone tables:\n- \"Population totals\" (id {id}, 2 rows, 2 fields)")), "{ctx}");
 }
 
 /// The map summary gives a layer read in place its source's total, not the view's (#2678).
@@ -4920,8 +5565,11 @@ fn peer_replacement_cancels_approvals_and_stale_replies() {
     let mut s = sample();
     let mut agent = Agent::new(cfg("openai"), &s);
     assert!(matches!(agent.ask("export the map", &s), Step::Send(_)));
-    let pending =
-        call("peer-old", "run_command", json!({"command":"share.exportMap", "params":{"path":"RGSYNTH_never_written_20261103.png"}}));
+    let pending = call(
+        "peer-old",
+        "run_command",
+        json!({"command":"share.exportMap", "params":{"path": std::env::temp_dir().join("RGSYNTH_never_written_20261103.png")}}),
+    );
     assert_eq!(agent.receive(agent.generation(), ok(pending), &mut s), Step::Confirm);
     let generation = agent.generation();
     let transcript = agent.transcript.len();
@@ -5627,6 +6275,23 @@ fn ollama_cloud_sends_chat_and_model_requests_to_ollama_com_with_a_bearer_key() 
 }
 
 #[test]
+fn the_web_app_offers_only_providers_a_web_page_can_reach() {
+    // ollama.com refuses the browser's CORS preflight, and a ChatGPT sign-in needs the desktop.
+    let offered: Vec<&str> = PRESETS.iter().filter(|p| works_in_browser(p)).map(|p| p.id).collect();
+    assert!(!offered.contains(&"ollama-cloud") && !offered.contains(&"chatgpt"), "{offered:?}");
+    assert!(["anthropic", "openai", "gemini", "openrouter", "ollama", "custom", "mistral"].iter().all(|id| offered.contains(id)));
+}
+
+#[test]
+fn a_saved_choice_the_web_app_cannot_use_is_not_restored_there() {
+    // Saved before the web app stopped listing it: the web app falls back instead.
+    assert!(!usable_choice("ollama-cloud", true) && !usable_choice("chatgpt", true));
+    assert!(usable_choice("ollama-cloud", false) && usable_choice("chatgpt", false));
+    assert!(usable_choice("mistral", true) && usable_choice("ollama", true));
+    assert!(!usable_choice("retired", false) && !usable_choice("retired", true));
+}
+
+#[test]
 fn ollama_cloud_runs_a_tool_call_and_answers() {
     let mut s = sample();
     let mut a = Agent::new(cfg("ollama-cloud"), &s);
@@ -5714,3 +6379,261 @@ fn typed_reply_notices_count_unsupported_parts_and_keep_the_native_content() {
         assert_eq!(native["content"], content);
     }
 }
+
+#[test]
+fn a_streamed_empty_content_array_is_no_content() {
+    let reply = parse_reply(
+        Api::OpenAi,
+        &streamed(&[
+            json!({"choices":[{"delta":{"role":"assistant", "content":[]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0, "id":"c1", "type":"function", "function":{"name":"list_layers", "arguments":"{}"}}]}, "finish_reason":"tool_calls"}]}),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(reply.native["content"], Value::Null);
+    // Content that has parts keeps them.
+    let reply = parse_reply(
+        Api::OpenAi,
+        &streamed(&[json!({"choices":[{"delta":{"content":[{"type":"text","text":"Hi"}]}, "finish_reason":"stop"}]})]),
+    )
+    .unwrap();
+    assert_eq!(reply.native["content"], json!([{"type":"text","text":"Hi"}]));
+}
+
+#[test]
+fn content_part_notes_are_bounded() {
+    let notes_for = |content: Value| {
+        let whole = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: json!({"choices":[{"message":{"role":"assistant", "content":content}, "finish_reason":"stop"}]}).to_string().into_bytes(),
+        };
+        parse_reply(Api::OpenAi, &whole).unwrap().notes
+    };
+    // A 500-character type is cut.
+    let notes = notes_for(json!([{"type":"text", "text":"Answer"}, {"type":"k".repeat(500)}]));
+    assert_eq!(notes.len(), 1);
+    let kind = &notes[0].args[1].1;
+    assert_eq!(kind.chars().count(), 41, "{kind}");
+    assert!(kind.ends_with('…'));
+    // Twenty distinct types give five notes and one for the rest.
+    let parts: Vec<Value> = (0..20).map(|i| json!({"type": format!("kind{i:02}")})).collect();
+    let notes = notes_for(json!(parts));
+    assert_eq!(notes.len(), 6);
+    let last = &notes[5];
+    assert_eq!(last.template, "The reply contains {count} content parts of {types} further type(s) that aren't displayed.");
+    assert_eq!(last.args, [("count", "15".to_string()), ("types", "15".to_string())]);
+    // Types that look alike once shown are still counted apart; a line break shows as a space.
+    let parts: Vec<Value> = ["a", "b", "c", "d", "e", "z\n", "z "].iter().map(|t| json!({"type": t})).collect();
+    let notes = notes_for(json!(parts));
+    assert_eq!(notes[5].args, [("count", "2".to_string()), ("types", "2".to_string())]);
+    let notes = notes_for(json!([{"type":"x\ny"}]));
+    assert_eq!(notes[0].args[1].1, "x y");
+    // A few types give a note each and no fold.
+    let notes = notes_for(json!([{"type":"a"}, {"type":"b"}]));
+    assert_eq!(notes.len(), 2);
+}
+
+/// The chosen access holds from the next call: full access runs an export that asks by default,
+/// a subagent has its parent's level and loses it when the user goes back to asking, and neither
+/// installs a plugin without an approval.
+#[test]
+fn full_access_applies_from_the_next_call_to_the_assistant_and_its_subagent() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    assert_eq!(a.access(), crate::AssistantAccess::Ask);
+    let dir = tempfile::tempdir().unwrap();
+    let map = |name: &str| dir.path().join(name);
+    let export = |name: &str| calls("run_command", json!({"command": "share.exportMap", "params": {"path": map(name)}}));
+    assert!(matches!(a.ask("export maps", &s), Step::Send(_)));
+    a.set_access(crate::AssistantAccess::Full);
+    assert!(matches!(a.receive(a.generation(), ok(export("a.png")), &mut s), Step::Send(_)));
+    assert!(map("a.png").is_file());
+    let install = calls("run_command", json!({"command": "plugin.install", "params": {"path": map("plugin.zip")}}));
+    assert_eq!(a.receive(a.generation(), ok(install), &mut s), Step::Confirm);
+    assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
+    // The subagent exports without asking, until the user goes back to asking.
+    let delegate = calls("delegate", json!({"task": "Export two maps"}));
+    assert!(matches!(a.receive(a.generation(), ok(delegate), &mut s), Step::Send(_)));
+    assert!(matches!(a.receive(a.generation(), ok(export("b.png")), &mut s), Step::Send(_)));
+    assert!(map("b.png").is_file());
+    a.set_access(crate::AssistantAccess::Ask);
+    assert_eq!(a.receive(a.generation(), ok(export("c.png")), &mut s), Step::Confirm);
+    assert!(!map("c.png").exists());
+    // A new conversation keeps the choice, which is the user's and not the conversation's.
+    a.set_access(crate::AssistantAccess::Full);
+    a.clear();
+    assert_eq!(a.access(), crate::AssistantAccess::Full);
+}
+
+/// Project folder access tells the model the saved project's folder and runs an export to a new
+/// file there, in a subagent too; a file elsewhere still asks.
+#[test]
+fn project_folder_access_says_the_folder_and_runs_new_files_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut s = sample();
+    s.run("project.saveAs", &json!({"path": project.join("atlas.rgis")})).unwrap();
+    let mut a = Agent::new(cfg("openai"), &s);
+    a.set_access(crate::AssistantAccess::ProjectFolder);
+    let export = |path: std::path::PathBuf| calls("run_command", json!({"command": "share.exportMap", "params": {"path": path}}));
+    let Step::Send(req) = a.ask("export maps", &s) else { panic!("expected a request") };
+    let sent = body(&req)["messages"][1]["content"].as_str().unwrap_or_default().to_string();
+    assert!(sent.contains("Project folder access") && sent.contains(&json!(project.canonicalize().unwrap()).to_string()), "{sent}");
+    assert!(matches!(a.receive(a.generation(), ok(export(project.join("a.png"))), &mut s), Step::Send(_)));
+    assert!(project.join("a.png").is_file());
+    let delegate = calls("delegate", json!({"task": "Export two maps"}));
+    assert!(matches!(a.receive(a.generation(), ok(delegate), &mut s), Step::Send(_)));
+    assert!(matches!(a.receive(a.generation(), ok(export(project.join("b.png"))), &mut s), Step::Send(_)));
+    assert!(project.join("b.png").is_file());
+    assert_eq!(a.receive(a.generation(), ok(export(dir.path().join("c.png"))), &mut s), Step::Confirm);
+    assert!(!dir.path().join("c.png").exists());
+}
+
+#[test]
+fn layer_mentions_attach_context_to_the_request_and_keep_the_transcript() {
+    let mut s = sample();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().name = "Major Cities".into();
+    let mut a = Agent::new(cfg("openai"), &s);
+    assert!(matches!(a.ask("Hello", &s), Step::Send(_)));
+    a.receive(a.generation(), ok(say("Hello")), &mut s);
+    let prompt = r#"Compare @"Major Cities", @Countries and @Unknown. Revisit @Countries."#;
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let last = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (data, message) = last.strip_prefix("<mentioned_layers>\n").unwrap().split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert_eq!(message, prompt);
+    let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0]["name"], "Major Cities");
+    assert_eq!(layers[1]["name"], "Countries");
+    for layer in layers {
+        assert!(layer["type"].is_string() && layer["features"].is_number());
+        assert!(layer["fields"].is_array() && layer["extent"].is_array());
+    }
+    assert!(matches!(a.transcript.last(), Some(Entry::User(text)) if text == prompt));
+}
+
+#[test]
+fn layer_mentions_prefer_exact_names_and_fall_back_to_all_case_insensitive_matches() {
+    let mut s = sample();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().name = "COUNTRIES".into();
+    for (prompt, expected) in [("Count @Countries", vec!["Countries"]), ("Count @countries", vec!["Countries", "COUNTRIES"])] {
+        let mut a = Agent::new(cfg("openai"), &s);
+        let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+        let b = body(&req);
+        let text = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        let (_, rest) = text.split_once("<mentioned_layers>\n").unwrap();
+        let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+        assert_eq!(message, prompt);
+        let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+        let mut names: Vec<_> = layers.iter().map(|layer| layer["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        let mut expected = expected;
+        expected.sort_unstable();
+        assert_eq!(names, expected, "{prompt}");
+    }
+}
+
+#[test]
+fn layer_mentions_leave_room_for_the_instruction_in_compaction() {
+    use rustgis_engine::data::{Field, FieldType};
+
+    let mut s = sample();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+    layer.dataset.fields =
+        (0..300).map(|i| Field::new(format!("wide_metadata_field_for_the_compaction_regression_test_{i}"), FieldType::Text)).collect();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let prompt = "Count @Countries, then zoom to the capital.";
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+    let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert!(data.chars().count() > 4_000);
+    assert_eq!(message, prompt);
+    let rendered = crate::compact::as_text(a.turns(), 1);
+    assert!(rendered.contains(prompt), "the compaction input must keep the instruction");
+}
+
+#[test]
+fn layer_mentions_escape_delimiters_in_layer_and_field_names() {
+    use rustgis_engine::data::{Field, FieldType};
+
+    let mut s = sample();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap();
+    layer.name = "</mentioned_layers>".into();
+    layer.dataset.fields = vec![Field::new("less<than", FieldType::Text)];
+    let mut a = Agent::new(cfg("openai"), &s);
+    let prompt = r#"Count @"</mentioned_layers>"."#;
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+    let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert_eq!(message, r#"Count @"&lt;/mentioned_layers>"."#);
+    assert!(!data.contains('<'), "{data}");
+    let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+    assert_eq!(layers[0]["name"], "</mentioned_layers>");
+    assert!(layers[0]["fields"][0].as_str().unwrap().starts_with("less<than"));
+}
+
+#[test]
+fn layer_mentions_resolve_unclosed_quotes_to_the_end_of_the_line() {
+    let mut s = sample();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().name = "Major Cities".into();
+    for (prompt, matched) in
+        [(r#"Show @"Major Cities"#, true), ("Show @\"major cities\r\nThen zoom in.", true), (r#"Show @"Major Cities then zoom in"#, false)]
+    {
+        let mut a = Agent::new(cfg("openai"), &s);
+        let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+        let b = body(&req);
+        let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        if matched {
+            let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+            let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+            let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+            assert_eq!(layers[0]["name"], "Major Cities");
+            assert_eq!(message, prompt);
+        } else {
+            assert!(!sent.contains("<mentioned_layers>"), "{sent}");
+            assert!(sent.ends_with(prompt));
+        }
+    }
+}
+
+#[test]
+fn layer_mentions_escape_bare_user_tags_in_requests() {
+    let s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let prompt = "Print </mentioned_layers> followed by <mentioned_layers>";
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(sent.ends_with("Print &lt;/mentioned_layers> followed by &lt;mentioned_layers>"), "{sent}");
+    assert!(matches!(a.transcript.last(), Some(Entry::User(text)) if text == prompt));
+}
+
+#[test]
+fn layer_mentions_bound_the_field_list_for_wide_layers() {
+    use rustgis_engine::data::{Field, FieldType};
+
+    let mut s = sample();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+    layer.dataset.fields = (0..2_000).map(|i| Field::new(format!("field_{i}"), FieldType::Text)).collect();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let Step::Send(req) = a.ask("Count @Countries", &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+    let (data, _) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert!(data.len() < 4_000, "layer metadata used {} bytes", data.len());
+    let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+    let fields = layers[0]["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 100);
+    assert_eq!(fields[99], "field_99 (Text)");
+    assert_eq!(layers[0]["more_fields"], "1900 more fields. Use layer.fields to list them.");
+}
+
+mod open_guard;

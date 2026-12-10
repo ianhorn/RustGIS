@@ -5,6 +5,7 @@ mod accent;
 mod arrange;
 mod elements;
 mod map;
+mod panels;
 mod review;
 mod size;
 mod sources;
@@ -16,12 +17,15 @@ use crate::{RustGisApp, i18n, theme::Tokens};
 use accent::accent_step;
 use arrange::{Arrangement, arrange_step};
 use elements::{Elements, elements_step};
-use map::{Area, area_extent, map_step};
-use review::review_step;
+use map::{Area, Coords, area_extent, map_step};
+use panels::{PanelDraft, panels_held, panels_step};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use review::land_left;
+use review::{Preview, drop_stale_preview, review_step};
 use rustgis_engine::Session;
 use rustgis_engine::cmd::layout::{
-    MAX_PUBLICATION_LINES, MAX_PUBLICATION_TEXT, PUBLICATION_HEADINGS, PUBLICATION_PROFILES, publication_default_reference,
-    publication_style_accent,
+    MAX_PUBLICATION_LINES, MAX_PUBLICATION_TEXT, PUBLICATION_MAX_PANEL_LABEL, PUBLICATION_MAX_PANELS, PUBLICATION_MOSAIC,
+    PUBLICATION_PROFILES, SheetLanguage, publication_style_accent,
 };
 use rustgis_engine::geom::Extent;
 use rustgis_engine::map::Map;
@@ -38,6 +42,8 @@ pub enum Step {
     Size,
     Map,
     Style,
+    /// A mosaic sheet's detail maps.
+    Panels,
     /// What is drawn around the map.
     Elements,
     Placement,
@@ -110,12 +116,19 @@ pub struct Draft {
     pub size: String,
     pub orientation: Orientation,
     pub area: Area,
-    /// West, south, east and north as typed for [`Area::Coordinates`], filled from the view when
-    /// it is first picked and kept while another choice is.
-    pub coords: Option<[f64; 4]>,
+    /// West, south, east and north for [`Area::Coordinates`], with the code of the map's system
+    /// they are in (none: degrees): filled from the view when it is first picked, kept while
+    /// another choice is, and converted by the map step when the map's system changes.
+    pub coords: Option<Coords>,
     /// The layout's name; empty leaves it to the command.
     pub name: String,
     pub style: String,
+    /// A deliberate style choice survives changing between paper and slide sizes.
+    pub style_chosen: bool,
+    /// A mosaic sheet's detail maps, from 1 to [`PUBLICATION_MAX_PANELS`]; sent only with the mosaic style.
+    pub panels: Vec<PanelDraft>,
+    /// The identity the next panel added takes ([`PanelDraft::id`]).
+    pub next_panel: u64,
     pub title: String,
     /// Whether the title was typed; until then it is the active map's name, as the menu's.
     pub title_typed: bool,
@@ -156,6 +169,8 @@ pub struct Draft {
     pub arrangement: Arrangement,
     /// Whether Create also sets a chosen arrangement as the favourite.
     pub make_favourite: bool,
+    /// The sheet last drawn on the review, while what it was drawn from holds.
+    preview: Option<Preview>,
 }
 
 impl Draft {
@@ -171,6 +186,9 @@ impl Draft {
             coords: None,
             name: String::new(),
             style: "classic".into(),
+            style_chosen: false,
+            panels: vec![PanelDraft::from_view(s, 0)],
+            next_panel: 1,
             title: s.map().name.clone(),
             title_typed: false,
             kicker: String::new(),
@@ -192,6 +210,7 @@ impl Draft {
             list_follows: true,
             arrangement: Arrangement::Best,
             make_favourite: false,
+            preview: None,
         }
     }
 
@@ -213,6 +232,20 @@ impl Draft {
     fn steps(&self) -> &'static [Step] {
         if self.figure() {
             return &[Step::Size, Step::Map, Step::Elements, Step::Placement, Step::Reference, Step::Review];
+        }
+        if self.mosaic() {
+            return &[
+                Step::Size,
+                Step::Map,
+                Step::Style,
+                Step::Panels,
+                Step::Elements,
+                Step::Placement,
+                Step::Texts,
+                Step::Sources,
+                Step::Accent,
+                Step::Review,
+            ];
         }
         &[Step::Size, Step::Map, Step::Style, Step::Elements, Step::Placement, Step::Texts, Step::Sources, Step::Accent, Step::Review]
     }
@@ -239,10 +272,14 @@ impl Draft {
     /// `layout.publication`'s parameters: the fields set; one left empty is left to the command's
     /// default, but for the title, which empty means none.
     pub fn params(&self) -> Value {
-        let profile = match (self.figure(), self.orientation) {
-            (true, _) | (false, Orientation::Auto) => self.size.clone(),
-            (false, Orientation::Portrait) => format!("{}-portrait", self.size),
-            (false, Orientation::Landscape) => format!("{}-landscape", self.size),
+        let profile = if rustgis_engine::map::layout::is_slide_page(&self.size) {
+            self.size.clone()
+        } else {
+            match (self.figure(), self.orientation) {
+                (true, _) | (false, Orientation::Auto) => self.size.clone(),
+                (false, Orientation::Portrait) => format!("{}-portrait", self.size),
+                (false, Orientation::Landscape) => format!("{}-landscape", self.size),
+            }
         };
         let mut p = json!({"profile": profile});
         if let Some(arrangement) = self.arrangement.value() {
@@ -250,6 +287,11 @@ impl Draft {
         }
         if !self.name.trim().is_empty() {
             p["name"] = json!(self.name.trim());
+        }
+        // The sheet's own words in the interface's language, when a sheet is written in it (#3740).
+        let language = sheet_language();
+        if language != SheetLanguage::ENGLISH {
+            p["language"] = json!(language.code);
         }
         let reference: Vec<&str> = lines(&self.reference).collect();
         if self.no_reference || !reference.is_empty() {
@@ -259,6 +301,9 @@ impl Draft {
             return p;
         }
         p["style"] = json!(self.style);
+        if self.mosaic() {
+            p["panels"] = json!(self.panels.iter().map(PanelDraft::value).collect::<Vec<_>>());
+        }
         p["title"] = json!(self.title.trim());
         for (key, text) in [("subtitle", &self.subtitle), ("note", &self.note), ("author", &self.author)] {
             if !text.trim().is_empty() {
@@ -302,8 +347,13 @@ impl Draft {
         let given = |i: usize| self.left_out(Field::Heading(i)).is_none() && !self.headings[i].trim().is_empty();
         let Some(last) = (0..self.headings.len()).rev().find(|&i| given(i)) else { return Vec::new() };
         (0..=last)
-            .map(|i| if given(i) { self.headings[i].trim() } else { PUBLICATION_HEADINGS.get(i).copied().unwrap_or_default() })
+            .map(|i| if given(i) { self.headings[i].trim() } else { sheet_language().headings.get(i).copied().unwrap_or_default() })
             .collect()
+    }
+
+    /// A sheet in the mosaic style, the one that takes panels.
+    fn mosaic(&self) -> bool {
+        !self.figure() && self.style == PUBLICATION_MOSAIC.0
     }
 
     fn editorial(&self) -> bool {
@@ -443,6 +493,7 @@ fn step_name(step: Step) -> &'static str {
         Step::Size => tl_raw!("Size"),
         Step::Map => tl_raw!("Map"),
         Step::Style => tl_raw!("Style"),
+        Step::Panels => tl_raw!("Panels"),
         Step::Elements => tl_raw!("Elements"),
         Step::Placement => tl_raw!("Placement"),
         Step::Texts => tl_raw!("Texts"),
@@ -459,6 +510,7 @@ fn step_label(step: Step) -> &'static str {
         Step::Size => tl!("Size"),
         Step::Map => tl!("Map"),
         Step::Style => tl!("Style"),
+        Step::Panels => tl!("Panels"),
         Step::Elements => tl!("Elements"),
         Step::Placement => tl!("Placement"),
         Step::Texts => tl!("Texts"),
@@ -480,11 +532,21 @@ fn style_accent(style: &str, fallback: egui::Color32) -> egui::Color32 {
     publication_style_accent(style).map_or(fallback, |c| egui::Color32::from_rgb(c.r(), c.g(), c.b()))
 }
 
+/// The language a sheet made here writes its own words in (#3740): the interface's when a sheet
+/// is written in it, else English. Its headings, reference and decimal mark are the defaults shown.
+pub(crate) fn sheet_language() -> SheetLanguage {
+    SheetLanguage::of(i18n::current().code()).unwrap_or(SheetLanguage::ENGLISH)
+}
+
 /// How the wizard names the credit line `layout.publication` writes when none is given: kept as a
 /// literal here so catalog extraction sees it, and verified against the engine's
 /// `PUBLICATION_DEFAULT_CREDIT` in tests.
 fn default_credit() -> String {
-    i18n::fmt("Made with RustGIS · {date}", &[("date", tl_raw!("today's date"))])
+    // The sheet writes its own language's credit (#3740): shown as it will be drawn.
+    match sheet_language() {
+        l if l == SheetLanguage::ENGLISH => i18n::fmt("Made with RustGIS · {date}", &[("date", tl_raw!("today's date"))]),
+        l => l.credit.replace("{date}", tl_raw!("today's date")),
+    }
 }
 
 /// A field's width beside its label: 260 points, or what the row leaves once a longer label
@@ -495,7 +557,7 @@ fn field_width(ui: &egui::Ui) -> f32 {
 }
 
 /// The size the window opens at, tall enough for the tallest step in English (the style step's
-/// seven styles, their outlines and descriptions), with room for the rounding a high-density
+/// eight styles, in two columns, with their outlines and descriptions), with room for the rounding a high-density
 /// screen adds to each line. A narrower screen narrows it (`dialog_width`); on a shorter one
 /// egui's window limits its height to the screen.
 const SIZE: egui::Vec2 = egui::vec2(600.0, 515.0);
@@ -511,8 +573,10 @@ const LIST_WIDTH: f32 = 110.0;
 
 /// The steps of this draft, each clickable to go to it, in `height`: a shorter window scrolls
 /// them, bringing the current one into view once when it changes, not each frame, so the list can
-/// be scrolled by hand.
-fn step_list(ui: &mut egui::Ui, d: &mut Draft, height: f32) {
+/// be scrolled by hand. Answers the step clicked, for the caller to go to once the step shown is
+/// drawn: a value being typed in it is read in the click's frame.
+fn step_list(ui: &mut egui::Ui, d: &mut Draft, height: f32) -> Option<Step> {
+    let mut picked = None;
     ui.vertical(|ui| {
         ui.set_width(LIST_WIDTH);
         egui::ScrollArea::vertical().id_salt("publication_wizard_steps").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
@@ -525,11 +589,30 @@ fn step_list(ui: &mut egui::Ui, d: &mut Draft, height: f32) {
                     item.scroll_to_me(None);
                 }
                 if item.clicked() {
-                    d.go(step);
+                    picked = Some(step);
                 }
             }
         });
     });
+    picked
+}
+
+/// What Create sends `layout.publication`, and Preview draws; why a pick no longer holds. It
+/// resolves the area, which may walk a whole layer, so it runs only on those two.
+fn create_params(s: &Session, d: &Draft) -> Result<Value, String> {
+    d.arrangement.held(s)?;
+    if d.mosaic() {
+        panels_held(s, &d.panels)?;
+    }
+    let extent = area_extent(s, &d.area, d.coords.as_ref())?;
+    let mut params = d.sent(s);
+    if let Some(Coords { sides, crs }) = extent {
+        params["extent"] = json!(sides);
+        if let Some(crs) = crs {
+            params["crs"] = json!(crs);
+        }
+    }
+    Ok(params)
 }
 
 /// Shows the wizard while it is open; Create runs `layout.publication` as the menu does, and the
@@ -543,8 +626,14 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     if !d.title_typed {
         d.title.clone_from(&app.session.map().name);
     }
+    d.elements.follow_language();
+    drop_stale_preview(&app.session, &mut d);
     let t = Tokens::get(ctx);
     let (mut open, mut close, mut create) = (true, false, false);
+    // What the map step's conversion of the coordinates lost, said once.
+    let mut lost = Vec::new();
+    // A bug the preview's drawing met, said once.
+    let mut bug = None;
     // Narrower on a screen too narrow for it, as the other dialogs are.
     let frame = egui::Frame::window(&ctx.global_style());
     let screen = ctx.content_rect();
@@ -583,8 +672,9 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             let body = egui::vec2(ui.available_width(), (ui.available_height() - footer).max(0.0));
             ui.allocate_ui_with_layout(body, egui::Layout::left_to_right(egui::Align::Min), |ui| {
                 ui.set_min_size(body);
+                let mut picked = None;
                 if list {
-                    step_list(ui, &mut d, body.y);
+                    picked = step_list(ui, &mut d, body.y);
                     ui.separator();
                 }
                 ui.vertical(|ui| {
@@ -594,17 +684,21 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match d.step {
                             Step::Size => size_step(ui, &mut d),
-                            Step::Map => map_step(ui, &app.session, &mut d),
+                            Step::Map => lost = map_step(ui, &app.session, &mut d),
                             Step::Style => style_step(ui, &mut d, t.accent),
+                            Step::Panels => panels_step(ui, &app.session, &mut d),
                             Step::Elements => elements_step(ui, &app.session, &mut d),
                             Step::Placement => arrange_step(ui, &app.session, &mut d),
                             Step::Texts => texts_step(ui, &mut d, app.session.map()),
                             Step::Sources => sources_step(ui, &mut d, app.session.map()),
                             Step::Reference => reference_step(ui, &mut d),
                             Step::Accent => accent_step(ui, &mut d, t.accent),
-                            Step::Review => review_step(ui, &app.session, &d),
+                            Step::Review => bug = review_step(ui, &app.session, &mut d, app.reads_off_frame),
                         });
                 });
+                if let Some(step) = picked {
+                    d.go(step);
+                }
             });
             ui.separator();
             ui.horizontal(|ui| {
@@ -627,15 +721,13 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             });
         });
+    for said in lost.into_iter().map(String::from).chain(bug) {
+        app.session.warn(said);
+    }
     // A layout the command refuses is said (a map with no extent), and the wizard stays.
     if create {
-        let held = d.arrangement.held(&app.session).map_err(String::from);
-        match held.and_then(|_| area_extent(&app.session, &d.area, d.coords)) {
-            Ok(extent) => {
-                let mut params = d.sent(&app.session);
-                if let Some(extent) = extent {
-                    params["extent"] = json!(extent);
-                }
+        match create_params(&app.session, &d) {
+            Ok(params) => {
                 if crate::ribbon::make_publication(app, params) {
                     close = true;
                     // Only once the layout is made: a refused one changes no preference.

@@ -47,7 +47,7 @@ fn network<'a>(inp: &'a dyn Inputs, p: &Json, tool: &str) -> Result<Network<'a>,
     rows.dedup();
     let mut notes = Vec::new();
     // A line joins the network through its segments: one with no part of two vertices has none.
-    let has_segment = |r: usize| match ds.features.get(r).and_then(|f| f.geometry.as_ref()) {
+    let has_segment = |r: usize| match ds.features.geometry(r) {
         Some(Geometry::Line(parts)) => parts.iter().any(|part| part.len() >= 2),
         _ => false,
     };
@@ -139,8 +139,8 @@ fn place(inp: &dyn Inputs, p: &Json, key: &str, net: &mut Network<'_>, tool: &st
         64,
         || (),
         |_, _, &r| {
-            let Some(f) = ds.features.get(r) else { return Ok(Got::NoPoint) };
-            let at = match &f.geometry {
+            let Some(f) = ds.features.row(r) else { return Ok(Got::NoPoint) };
+            let at = match f.geometry() {
                 Some(Geometry::Point(c)) => *c,
                 Some(Geometry::MultiPoint(v)) => match v.as_slice() {
                     [] => return Ok(Got::NoPoint),
@@ -150,7 +150,7 @@ fn place(inp: &dyn Inputs, p: &Json, key: &str, net: &mut Network<'_>, tool: &st
                 _ => return Ok(Got::NoPoint),
             };
             let Some(at) = to.point(at).filter(|c| c.is_finite() && c.y.abs() <= 90.0) else { return Ok(Got::NoPoint) };
-            Ok::<_, String>(graph.place(at, snap_m)?.map_or(Got::Far, |placed| Got::Placed(f.id, placed)))
+            Ok::<_, String>(graph.place(at, snap_m)?.map_or(Got::Far, |placed| Got::Placed(f.id(), placed)))
         },
     )?;
     let (mut placed, mut no_point, mut several, mut far) = (Vec::new(), 0usize, 0usize, 0usize);
@@ -340,9 +340,9 @@ pub(super) fn service_area(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Str
     };
     for ((row, band, facility), lines) in parts {
         crate::control::check()?;
-        let Some(f) = ds.features.get(row) else { continue };
+        let Some(f) = ds.features.row(row) else { continue };
         reached.insert(facility);
-        let mut attrs: Vec<Value> = (0..ds.fields.len()).map(|i| f.attrs.get(i).cloned().unwrap_or(Value::Null)).collect();
+        let mut attrs: Vec<Value> = (0..ds.fields.len()).map(|i| f.value(i).clone()).collect();
         let fid = facilities.get(facility).map_or(Value::Null, |(id, _)| Value::Int(id.cast_signed()));
         let from = if band == 0 { 0.0 } else { breaks.get(band - 1).copied().unwrap_or(0.0) };
         attrs.extend([fid, Value::Float(from), Value::Float(breaks.get(band).copied().unwrap_or(0.0))]);
@@ -730,8 +730,8 @@ mod tests {
         assert!(r.messages.iter().any(|m| m.contains("3 feature(s) of 'roads' have no line, and were left out")), "{:?}", r.messages);
         assert!(!r.messages.iter().any(|m| m.contains("no number in cost")), "a feature with no line is counted once: {:?}", r.messages);
         let mut costs = roads();
-        costs.features[3].attrs[0] = Value::Null;
-        costs.features[2].attrs[0] = Value::Float(0.0);
+        costs.features.set_value(3, 0, Value::Null);
+        costs.features.set_value(2, 0, Value::Float(0.0));
         let inputs = map(vec![costs, points("shops", &[Some(c(0.005, 0.0))])]);
         let r = service_area(&inputs, &json!({"network": "roads", "facilities": "shops", "breaks": "5", "costField": "cost"})).unwrap();
         assert!(r.messages.iter().any(|m| m.contains("1 line(s) of 'roads' have no number in cost")), "{:?}", r.messages);
@@ -743,7 +743,7 @@ mod tests {
         assert!(!r.messages.iter().any(|m| m.contains("past the largest number")), "{:?}", r.messages);
         // A cost so large its segments' costs overflow closes the line too, counted apart.
         let mut huge = roads();
-        huge.features[3].attrs[0] = Value::Float(1e306);
+        huge.features.set_value(3, 0, Value::Float(1e306));
         let inputs = map(vec![huge, points("shops", &[Some(c(0.005, 0.0))])]);
         let r = service_area(&inputs, &json!({"network": "roads", "facilities": "shops", "breaks": "5", "costField": "cost"})).unwrap();
         assert!(
@@ -754,9 +754,11 @@ mod tests {
         );
         // Every line closed so: the refusal says why.
         let mut all = roads();
-        for f in all.features.iter_mut() {
-            f.attrs[0] = Value::Float(1e306);
-        }
+        all.features.edit_rows(|rows| {
+            for f in rows.iter_mut() {
+                f.attrs[0] = Value::Float(1e306);
+            }
+        });
         let inputs = map(vec![all, points("shops", &[Some(c(0.005, 0.0))])]);
         let e = service_area(&inputs, &json!({"network": "roads", "facilities": "shops", "breaks": "5", "costField": "cost"})).unwrap_err();
         assert!(e.contains("has no lines to search") && e.contains("4 line(s) of 'roads' cost so much"), "{e}");
@@ -780,7 +782,7 @@ mod tests {
     #[test]
     fn od_rows_keep_negative_ids_and_count_pairs_past_the_kept_ones() {
         let mut from = points("from", &[Some(c(0.0, 0.0))]);
-        from.features[0].id = (-2i64).cast_unsigned();
+        from.features.set_id(0, (-2i64).cast_unsigned());
         let to = points("to", &[Some(c(0.01, 0.0)), Some(c(1.005, 1.0))]);
         let inputs = map(vec![roads(), from, to]);
         let r = od_cost_matrix(&inputs, &json!({"network": "roads", "origins": "from", "destinations": "to", "count": 1})).unwrap();
@@ -791,7 +793,7 @@ mod tests {
         let r = service_area(
             &map(vec![roads(), {
                 let mut shops = points("shops", &[Some(c(0.005, 0.0))]);
-                shops.features[0].id = (-7i64).cast_unsigned();
+                shops.features.set_id(0, (-7i64).cast_unsigned());
                 shops
             }]),
             &json!({"network": "roads", "facilities": "shops", "breaks": "1"}),

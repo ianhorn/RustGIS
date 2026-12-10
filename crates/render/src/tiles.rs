@@ -1026,6 +1026,8 @@ pub(crate) mod tests {
             let deep = url.strip_prefix("https://tiles.test/deep/").and_then(|p| p.split('/').next()?.parse::<u32>().ok());
             if gone || deep.is_some_and(|z| z < 8) || column.is_some_and(|x| x % 2 == 1) {
                 done(Err("http status: 404".into()));
+            } else if url.starts_with("https://mosaic-detail.test/") {
+                done(Ok(if url.contains("/19/") { color(20, 20, 220) } else { color(220, 20, 20) }));
             } else if url.starts_with("https://tiles.test/red/")
                 || url.starts_with("https://tiles.test/split/11/")
                 || column.is_some()
@@ -1848,6 +1850,47 @@ pub(crate) mod tests {
         assert!(reds > 0 && reds < 800, "some of its tiles are there: {reds}");
     }
 
+    /// A WMTS layer warped to Web Mercator says when its server has none of its tiles in view
+    /// (#3282): its map tiles were made empty, which counted as drawn. One missing only some
+    /// doesn't say it.
+    #[test]
+    fn a_wmts_layer_warped_to_web_mercator_without_a_tile_in_view_says_so() {
+        use rustgis_data::ogc::warp::{Grid, Matrix, Warp};
+        serve();
+        let matrix =
+            Matrix { id: "m0".into(), left: 2_420_000.0, top: 1_350_000.0, cell: 5.0, tile_w: 256, tile_h: 256, cols: 5000, rows: 5000 };
+        let says = |kind: &str, area: Option<[f64; 4]>, at: Coord| {
+            let url = Warp { epsg: 2056, grid: Grid::Tiles(vec![matrix.clone()]), area, systems: Vec::new() }
+                .address(&format!("https://wmts.test/{kind}/{{nm}}/{{ncol}}/{{nrow}}.png"));
+            let mut map = Map::new("Map");
+            map.basemap = rustgis_map::Basemap::Blank;
+            map.graticule = false;
+            map.tiles.push(TileLayer::new("WMTS", TileKind::Raster, url));
+            let center = lonlat_to_merc(at);
+            let view = View {
+                width: 2000.0,
+                height: 100.0,
+                pixels_per_point: 1.0,
+                camera: Camera { center, res: 5.0, bearing: 0.0, pitch: 0.0 },
+                sky: false,
+            };
+            let r = crate::render_complete(&mut map, &view).unwrap();
+            let drawn = (0..2000).filter(|x| r.pixmap.pixel(*x, 50).is_some_and(|p| p.red() > 200 && p.green() < 60)).count();
+            (r.tile_errors, drawn)
+        };
+        let bern = Coord::new(7.4474, 46.948);
+        let (said, drawn) = says("gone", None, bern);
+        assert!(matches!(&said[..], [e] if e.starts_with("WMTS: none of the tiles in view are on the server (HTTP 404)")), "{said:?}");
+        assert_eq!(drawn, 0);
+        let (said, drawn) = says("edge", None, bern);
+        assert!(said.is_empty(), "{said:?}");
+        assert!(drawn > 0, "some of its tiles are there: {drawn}");
+        // A view wholly outside the layer's area asks for nothing: no tile is missing, so it says nothing.
+        let (said, drawn) = says("gone", Some([5.9, 45.8, 10.5, 47.8]), Coord::new(-100.0, 40.0));
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(drawn, 0);
+    }
+
     /// A tilted view, drawn in bands, says that a layer has no tile in view only when no band has
     /// one: a far band past a layer's coverage, drawn at a lower zoom, says nothing of the view.
     #[test]
@@ -1907,7 +1950,7 @@ pub(crate) mod tests {
     }
 
     /// What a PNG export of `tiles` (name, address) says.
-    fn export_says(tiles: &[(&str, &str)]) -> Vec<String> {
+    fn export_says(tiles: &[(&str, &str)]) -> Vec<rustgis_data::loss::Note> {
         serve();
         let camera = Camera { center: lonlat_to_merc(Coord::new(11.25, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
         let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
@@ -2161,6 +2204,8 @@ pub(crate) mod tests {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                more_extents: Vec::new(),
+                extent_numbers: false,
                 border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                 border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                 bearing: 0.0,

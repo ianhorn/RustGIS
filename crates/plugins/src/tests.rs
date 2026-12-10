@@ -117,11 +117,17 @@ fn plugins_ship_skills_and_skills_packages_have_no_code() {
 fn hostile_modules_are_stopped_not_crashes() {
     load("unit-hostile", &[]);
     let mut host = Recorder::default();
-    for (id, want) in [("s", "too long"), ("g", "out of bounds"), ("o", "error")] {
+    for (id, want) in [("s", "used its 500 million instructions and was stopped"), ("g", "out of bounds"), ("o", "error")] {
         let cmd = crate::command(&format!("plugin:unit-hostile/{id}")).unwrap();
         let e = crate::run_command(&cmd, &mut host, &json!({})).unwrap_err();
         assert!(e.contains(want), "{id}: {e}");
     }
+    // Running out of fuel says what to do instead, and isn't the clock's stop (the app adds
+    // its two minutes to that one only).
+    let cmd = crate::command("plugin:unit-hostile/s").unwrap();
+    let e = crate::run_command(&cmd, &mut host, &json!({})).unwrap_err();
+    assert!(e.contains("layer.addUrl") && e.contains("plugin tool"), "{e}");
+    assert!(!e.ends_with(crate::RAN_TOO_LONG), "{e}");
     crate::unload("unit-hostile");
 }
 
@@ -402,12 +408,76 @@ fn wasm_host_requests_stop_at_the_time_limit() {
     // The limit is far off for the first request, so no scheduling delay can end it early; the
     // deadline then passes before the second.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut timed = crate::Timed { host: &mut host, deadline };
+    let mut timed = crate::Timed { host: &mut host, deadline, limit: std::time::Duration::from_secs(600) };
     assert!(timed.call("a", &json!({})).is_ok());
     timed.deadline = std::time::Instant::now();
     let e = timed.call("b", &json!({})).unwrap_err();
-    assert!(e.contains("too long"), "{e}");
+    assert!(e.contains("ran for its 600 s and was stopped") && e.contains("plugin tool"), "{e}");
     assert_eq!(host.0, 1, "the request after the limit never reached the host");
+}
+
+/// A call that used all its fuel names the budget; a command is told where heavy work belongs, a
+/// tool (which has the larger budget) is not.
+#[test]
+fn a_fuel_stop_names_its_budget() {
+    let command = crate::runtime::fuel_stop(crate::runtime::COMMAND_FUEL);
+    assert!(command.starts_with("it used its 500 million instructions and was stopped: "), "{command}");
+    assert!(command.contains("layer.addUrl, layer.addDataText, host.addLayer") && command.ends_with("plugin tool"), "{command}");
+    assert_eq!(crate::runtime::fuel_stop(crate::runtime::TOOL_FUEL), "it used its 30 billion instructions and was stopped");
+}
+
+/// A command that answers after its declared `timeout` says how long it was given, and what to
+/// do instead of waiting on it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_wasm_command_past_its_timeout_says_its_limit() {
+    struct Slow;
+    impl Host for Slow {
+        fn call(&mut self, _: &str, _: &Value) -> Result<Value, String> {
+            std::thread::sleep(std::time::Duration::from_millis(1_100)); // test-wait: pass the command's one-second limit
+            Ok(json!(1))
+        }
+    }
+    let mut manifest: Value = serde_json::from_str(&testing::manifest("unit-timeout", &[])).unwrap();
+    manifest["commands"][1]["timeout"] = json!(1);
+    let wasm = testing::wasm();
+    let pkg = Package::from_zip(&testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &wasm)])).unwrap();
+    crate::load(pkg, "test").unwrap();
+    let cmd = crate::command("plugin:unit-timeout/f").unwrap();
+    let e = crate::run_command(&cmd, &mut Slow, &json!({"op": "x"})).unwrap_err();
+    assert!(e.starts_with("Forward: it ran for its 1 s and was stopped: "), "{e}");
+    assert!(e.contains("layer.addUrl") && e.contains("plugin tool"), "{e}");
+    crate::unload("unit-timeout");
+}
+
+/// A command that fails after its `timeout` has passed gets the time-limit error too, not only one
+/// that answers: the slow request is why it failed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_wasm_command_that_fails_past_its_timeout_says_its_limit() {
+    struct SlowAndFailing;
+    impl Host for SlowAndFailing {
+        fn call(&mut self, _: &str, _: &Value) -> Result<Value, String> {
+            std::thread::sleep(std::time::Duration::from_millis(1_100)); // test-wait: pass the command's one-second limit
+            Err("the server didn't answer".into())
+        }
+    }
+    let mut manifest: Value = serde_json::from_str(&testing::manifest("unit-timeout-fail", &[])).unwrap();
+    manifest["commands"][1]["timeout"] = json!(1);
+    let wasm = testing::wasm();
+    let pkg = Package::from_zip(&testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &wasm)])).unwrap();
+    crate::load(pkg, "test").unwrap();
+    let cmd = crate::command("plugin:unit-timeout-fail/f").unwrap();
+    let e = crate::run_command(&cmd, &mut SlowAndFailing, &json!({"op": "x"})).unwrap_err();
+    assert!(e.starts_with("Forward: it ran for its 1 s and was stopped: "), "{e}");
+    // Inside its limit, the plugin's own error stands.
+    manifest["commands"][1]["timeout"] = json!(60);
+    let pkg = Package::from_zip(&testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &wasm)])).unwrap();
+    crate::load(pkg, "test").unwrap();
+    let cmd = crate::command("plugin:unit-timeout-fail/f").unwrap();
+    let e = crate::run_command(&cmd, &mut SlowAndFailing, &json!({"op": "x"})).unwrap_err();
+    assert_eq!(e, "Forward: the server didn't answer");
+    crate::unload("unit-timeout-fail");
 }
 
 /// Enabled plugin tools register with geoprocessing and return layers or selections.
@@ -1575,6 +1645,59 @@ fn path_mode_file_parameters_hand_process_tools_the_path_unread() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn folder_and_save_parameters_hand_process_tools_a_path() {
+    let params = |m: &mut Value, folder: Value, save: Value| m["tools"][2]["params"] = json!([folder, save]);
+    let folder = json!({"name": "models", "label": "Models", "kind": "folder"});
+    let save = json!({"name": "out", "label": "Out", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg"});
+    // Only a process plugin with `files` declares them.
+    for (one, said) in [(&folder, "is a folder, which only"), (&save, "mode 'save'")] {
+        let mut wasm: Value = serde_json::from_str(&testing::manifest("save-param", &["files"])).unwrap();
+        wasm["tools"][2]["params"] = json!([one]);
+        assert!(Manifest::parse(&wasm.to_string()).unwrap_err().contains(said), "{one}");
+    }
+    let mut m: Value = serde_json::from_str(&testing::process_manifest("save-param", &["files"], &["prog".into()])).unwrap();
+    params(&mut m, folder.clone(), save.clone());
+    let parsed = Manifest::parse(&m.to_string()).unwrap();
+    let mut bad = m.clone();
+    bad["permissions"] = json!([]);
+    assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("'files' permission"));
+    // A save default is a file name, not a place.
+    for default in [json!("out/result.gpkg"), json!("..\\result.gpkg"), json!(".."), json!(""), json!(7)] {
+        let mut bad = m.clone();
+        bad["tools"][2]["params"][1]["default"] = default.clone();
+        assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("file name"), "{default}");
+    }
+    let decl = parsed.tools.iter().find(|t| t.id == "r").unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-test-save-param-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let there = dir.join("there.gpkg");
+    std::fs::write(&there, b"x").unwrap();
+    let text = |p: &std::path::Path| p.display().to_string();
+    let run = |models: Value, out: Value| crate::tools::request(decl, &json!({"models": models, "out": out}), Default::default());
+    // A new file and an existing one pass as full paths, with nothing read or created.
+    let new = dir.join("new.gpkg");
+    for out in [&new, &there] {
+        let r = run(json!(text(&dir)), json!(text(out))).unwrap();
+        assert_eq!((r["params"]["models"].as_str(), r["params"]["out"].as_str()), (Some(text(&dir).as_str()), Some(text(out).as_str())));
+        assert!(r.get("files").is_none());
+    }
+    assert!(!new.exists());
+    let r = run(json!("src"), json!("new.gpkg")).unwrap();
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(r["params"]["models"], text(&here.join("src")));
+    assert_eq!(r["params"]["out"], text(&here.join("new.gpkg")));
+    // A folder that isn't one: missing, a file, not text.
+    for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7)] {
+        assert!(run(models.clone(), Value::Null).unwrap_err().starts_with("Models: "), "{models}");
+    }
+    // A destination that can't be written: a folder, a missing folder, a trailing separator.
+    for out in [json!(text(&dir)), json!(text(&dir.join("missing/new.gpkg"))), json!(format!("{}/", text(&new))), json!(7)] {
+        assert!(run(Value::Null, out.clone()).unwrap_err().starts_with("Out: "), "{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------------------------
 // process plugins
 
@@ -1874,7 +1997,7 @@ fn an_exited_session_whose_output_keeps_flowing_is_ended() {
     let left = crate::call(&p, &mut host, &command("r"), false).unwrap();
     let pid = rustix::process::Pid::from_raw(left.as_i64().unwrap() as i32).unwrap();
     // Polled as frames would be, for a while at most: until it has exited there's nothing to
-    // count, and a poll with nothing new returns at once.
+    // count, and once it has exited each poll drains a batch directly from the channel.
     let mut ended = None;
     let t0 = std::time::Instant::now();
     while t0.elapsed() < std::time::Duration::from_secs(30) {
@@ -1882,7 +2005,9 @@ fn an_exited_session_whose_output_keeps_flowing_is_ended() {
             ended = Some(e);
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: legacy polling for the flowing session to end
+        if !crate::session::has_exited("sess-flow") {
+            std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: wait for the session leader to finish exiting
+        }
     }
     let ended = ended.expect("the session didn't end");
     assert!(ended.unread, "{ended:?}");

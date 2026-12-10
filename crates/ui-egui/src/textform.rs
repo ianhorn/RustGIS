@@ -7,9 +7,11 @@
 
 use egui::{Color32, Ui, vec2};
 use rustgis_engine::map::layout::{
-    FontFamily, MAX_LETTER_SPACING, MAX_LINE_SPACING, MIN_LETTER_SPACING, MIN_LINE_SPACING, TextAlign, TextCase, TextVAlign,
+    FontFamily, MAX_LETTER_SPACING, MAX_LINE_SPACING, MIN_LETTER_SPACING, MIN_LINE_SPACING, TextAlign, TextCase, TextHalo, TextVAlign,
 };
+use rustgis_engine::map::symbology::{HALO_WIDTH, auto_halo};
 use rustgis_engine::render::families;
+use serde_json::json;
 
 use crate::widgets::Dragged;
 
@@ -381,110 +383,166 @@ pub fn show(
         }
         if let Some(fam) = f.font {
             let mut no_name = None;
-            let name = f.font_name.unwrap_or(&mut no_name);
-            // The installed families (#762) once indexed, on a thread of their own; until then the
-            // two generic ones.
-            let installed = if f.named_fonts { families::installed_now() } else { None };
-            if f.named_fonts && installed.is_none() {
-                families::warm_up();
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-            }
-            let missing = name.as_deref().is_some_and(|n| installed.is_some() && families::find_ready(n).is_none());
-            let shown = match name.as_deref() {
-                Some(n) if missing => crate::i18n::fmt("{name} (not installed)", &[("name", n)]),
-                Some(n) => n.to_string(),
-                None => tl!(fam.label()).to_string(),
-            };
-            let input_label = ui.label(tl!("Font"));
-            let search_id = id.with("font_search");
-            let list = egui::ComboBox::from_id_salt(id.with("font"))
-                .selected_text(shown)
-                .height(320.0)
-                .close_behavior(crate::labelpane::SEARCHED_LIST_CLOSES)
-                .show_ui(ui, |ui| {
-                    // Sans-serif and Serif first, then the installed families, found by typing.
-                    let search =
-                        if installed.is_some() { crate::labelpane::list_search(ui, search_id, tl!("Search fonts")) } else { String::new() };
-                    for v in FontFamily::ALL {
-                        if ui.selectable_label(name.is_none() && *fam == v, tl!(v.label())).clicked() {
-                            if name.is_some() || *fam != v {
-                                (*fam, *name) = (v, None);
-                                out.font = true;
-                            }
-                            crate::labelpane::end_search(ui, search_id);
-                        }
-                    }
-                    let Some(installed) = installed else { return };
-                    ui.separator();
-                    // A family named as a generic one ("Serif") is the generic one: not listed again.
-                    let mut matching = installed.iter().filter(|f| {
-                        f.listed
-                            && FontFamily::from_name(&f.name).is_none()
-                            && (search.is_empty() || f.name.to_lowercase().contains(&search))
-                    });
-                    for v in matching.by_ref().take(MAX_FONTS_SHOWN) {
-                        let on = name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&v.name));
-                        if ui.selectable_label(on, &v.name).clicked() {
-                            if !on {
-                                // Its fallback, from its class, as `layout.update` gives it.
-                                (*fam, *name) = (if v.serif { FontFamily::Serif } else { FontFamily::Sans }, Some(v.name.clone()));
-                                out.font = true;
-                            }
-                            crate::labelpane::end_search(ui, search_id);
-                        }
-                    }
-                    let more = matching.count();
-                    if more > 0 {
-                        ui.weak(crate::i18n::fmt("{count} more: type part of a name", &[("count", &more.to_string())]));
-                    }
-                })
-                .response
-                .labelled_by(input_label.id);
-            // Named for assistive technology, as its label sits in the other column.
-            list.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, tl!("Font")));
-            ui.end_row();
-            // A named family is drawn in its fallback where it isn't installed (a project from
-            // another computer): which one, chosen here.
-            if name.is_some() {
-                let input_label = ui.label(tl!("Fallback"));
-                let list = egui::ComboBox::from_id_salt(id.with("fallback"))
-                    .selected_text(tl!(fam.label()))
-                    .show_ui(ui, |ui| {
-                        for v in FontFamily::ALL {
-                            if ui.selectable_label(*fam == v, tl!(v.label())).clicked() && *fam != v {
-                                *fam = v;
-                                out.font = true;
-                            }
-                        }
-                    })
-                    .response
-                    .labelled_by(input_label.id)
-                    .on_hover_text(tl!("Where the font isn't installed, the text is drawn in this family"));
-                list.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, tl!("Fallback")));
-                ui.end_row();
-            }
-            // A text not drawn as asked says so here, so the page never differs from what was
-            // asked unsaid: a family this computer hasn't, or a serif where none is installed.
-            let serif_drawn = *fam == FontFamily::Serif && rustgis_engine::render::fonts::serif_available();
-            let note = if missing {
-                Some(if serif_drawn {
-                    tl!("This font isn't installed here, so the text is drawn in the serif")
-                } else {
-                    tl!("This font isn't installed here, so the text is drawn in the sans-serif")
-                })
-            } else if name.is_none() && *fam == FontFamily::Serif && !serif_drawn {
-                Some(tl!("No serif font is installed, so this text is drawn in the sans-serif"))
-            } else {
-                None
-            };
-            if let Some(note) = note {
-                ui.label("");
-                ui.label(egui::RichText::new(note).weak().small());
-                ui.end_row();
-            }
+            out.font = font_rows(ui, id, fam, f.font_name.unwrap_or(&mut no_name), f.named_fonts);
         }
     });
     out
+}
+
+/// An element's halo rows (#3633): whether it has one and, with one, its colour (automatic: white
+/// or dark, whichever stands out from text of `ink`) and its width, each change given to `update`
+/// as `layout.update`'s keys.
+pub(crate) fn halo_rows(
+    app: &mut crate::RustGisApp,
+    ui: &mut Ui,
+    id: egui::Id,
+    halo: &TextHalo,
+    ink: rustgis_engine::map::Rgba,
+    update: &dyn Fn(&mut crate::RustGisApp, serde_json::Value),
+) {
+    let input_label = ui.label(tl!("Halo"));
+    let mut on = halo.on;
+    if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
+        update(app, json!({"halo": on}));
+    }
+    ui.end_row();
+    if !halo.on {
+        return;
+    }
+    let shown = halo.color.unwrap_or_else(|| auto_halo(ink));
+    ui.label(tl!("Halo color"));
+    ui.horizontal(|ui| {
+        let mut auto = halo.color.is_none();
+        if ui.checkbox(&mut auto, tl!("Automatic")).on_hover_text(tl!("White behind dark text, dark behind light.")).changed() {
+            update(app, json!({"haloColor": if auto { String::new() } else { shown.hex() }}));
+        }
+        if !auto {
+            let mut c = crate::theme::c32(shown);
+            let r = crate::widgets::color_button(ui, &mut c);
+            if r.changed() {
+                crate::widgets::one_step_per_press(app, &r);
+                update(app, json!({"haloColor": crate::theme::rgba(c).hex()}));
+            }
+        }
+    });
+    ui.end_row();
+    let input_label = ui.label(tl!("Halo width"));
+    let mut width = halo.width;
+    let drag = crate::widgets::Dragged::lend(ui, id.with("halo_width"), &mut width);
+    let r = ui
+        .add(egui::DragValue::new(&mut width).update_while_editing(false).range(HALO_WIDTH).speed(0.05).suffix(" pt"))
+        .labelled_by(input_label.id);
+    if drag.settled(ui, &r, &mut width) && (width - halo.width).abs() > 1e-6 {
+        update(app, json!({"haloWidth": width}));
+    }
+    ui.end_row();
+}
+
+/// A grid's Font row, its Fallback row for a named family, and the note when the family isn't drawn
+/// as asked. Whether the choice changed.
+pub(crate) fn font_rows(ui: &mut Ui, id: egui::Id, fam: &mut FontFamily, name: &mut Option<String>, named_fonts: bool) -> bool {
+    let mut changed = false;
+    // The installed families (#762) once indexed, on a thread of their own; until then the
+    // two generic ones.
+    let installed = if named_fonts { families::installed_now() } else { None };
+    if named_fonts && installed.is_none() {
+        families::warm_up();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    let missing = name.as_deref().is_some_and(|n| installed.is_some() && families::find_ready(n).is_none());
+    let shown = match name.as_deref() {
+        Some(n) if missing => crate::i18n::fmt("{name} (not installed)", &[("name", n)]),
+        Some(n) => n.to_string(),
+        None => tl!(fam.label()).to_string(),
+    };
+    let input_label = ui.label(tl!("Font"));
+    let search_id = id.with("font_search");
+    let list = egui::ComboBox::from_id_salt(id.with("font"))
+        .selected_text(shown)
+        // A long family's name is cut with an ellipsis rather than widen a narrow pane.
+        .truncate()
+        .height(320.0)
+        .close_behavior(crate::labelpane::SEARCHED_LIST_CLOSES)
+        .show_ui(ui, |ui| {
+            // Sans-serif and Serif first, then the installed families, found by typing.
+            let search =
+                if installed.is_some() { crate::labelpane::list_search(ui, search_id, tl!("Search fonts")) } else { String::new() };
+            for v in FontFamily::ALL {
+                if ui.selectable_label(name.is_none() && *fam == v, tl!(v.label())).clicked() {
+                    if name.is_some() || *fam != v {
+                        (*fam, *name) = (v, None);
+                        changed = true;
+                    }
+                    crate::labelpane::end_search(ui, search_id);
+                }
+            }
+            let Some(installed) = installed else { return };
+            ui.separator();
+            // A family named as a generic one ("Serif") is the generic one: not listed again.
+            let mut matching = installed.iter().filter(|f| {
+                f.listed && FontFamily::from_name(&f.name).is_none() && (search.is_empty() || f.name.to_lowercase().contains(&search))
+            });
+            for v in matching.by_ref().take(MAX_FONTS_SHOWN) {
+                let on = name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&v.name));
+                if ui.selectable_label(on, &v.name).clicked() {
+                    if !on {
+                        // Its fallback, from its class, as `layout.update` gives it.
+                        (*fam, *name) = (if v.serif { FontFamily::Serif } else { FontFamily::Sans }, Some(v.name.clone()));
+                        changed = true;
+                    }
+                    crate::labelpane::end_search(ui, search_id);
+                }
+            }
+            let more = matching.count();
+            if more > 0 {
+                ui.weak(crate::i18n::fmt("{count} more: type part of a name", &[("count", &more.to_string())]));
+            }
+        })
+        .response
+        .labelled_by(input_label.id);
+    // Named for assistive technology, as its label sits in the other column.
+    list.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, tl!("Font")));
+    ui.end_row();
+    // A named family is drawn in its fallback where it isn't installed (a project from
+    // another computer): which one, chosen here.
+    if name.is_some() {
+        let input_label = ui.label(tl!("Fallback"));
+        let list = egui::ComboBox::from_id_salt(id.with("fallback"))
+            .selected_text(tl!(fam.label()))
+            .show_ui(ui, |ui| {
+                for v in FontFamily::ALL {
+                    if ui.selectable_label(*fam == v, tl!(v.label())).clicked() && *fam != v {
+                        *fam = v;
+                        changed = true;
+                    }
+                }
+            })
+            .response
+            .labelled_by(input_label.id)
+            .on_hover_text(tl!("Where the font isn't installed, the text is drawn in this family"));
+        list.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, tl!("Fallback")));
+        ui.end_row();
+    }
+    // A text not drawn as asked says so here, so the page never differs from what was
+    // asked unsaid: a family this computer hasn't, or a serif where none is installed.
+    let serif_drawn = *fam == FontFamily::Serif && rustgis_engine::render::fonts::serif_available();
+    let note = if missing {
+        Some(if serif_drawn {
+            tl!("This font isn't installed here, so the text is drawn in the serif")
+        } else {
+            tl!("This font isn't installed here, so the text is drawn in the sans-serif")
+        })
+    } else if name.is_none() && *fam == FontFamily::Serif && !serif_drawn {
+        Some(tl!("No serif font is installed, so this text is drawn in the sans-serif"))
+    } else {
+        None
+    };
+    if let Some(note) = note {
+        ui.label("");
+        ui.add(egui::Label::new(egui::RichText::new(note).weak().small()).wrap());
+        ui.end_row();
+    }
+    changed
 }
 
 #[cfg(test)]

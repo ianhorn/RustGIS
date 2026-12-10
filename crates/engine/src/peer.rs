@@ -170,6 +170,8 @@ fn source_choice(layer: Option<&rustgis_map::Layer>) -> Result<Option<String>, (
             &s.file_name,
             &s.table,
             &s.shapefile_crs,
+            &s.lidar_crs,
+            &s.dbf_encoding,
             s.embedded.as_deref(),
             s.gdal.as_ref().map(|g| (public(&g.path), &g.layer, g.family, &g.crs)),
             s.duckdb.as_ref().map(|d| {
@@ -190,6 +192,7 @@ fn source_choice(layer: Option<&rustgis_map::Layer>) -> Result<Option<String>, (
             &r.crs,
             r.placement,
             r.time_zarr.as_ref().map(|z| (public(&z.store), &z.variable, &z.index, &z.dim, z.offset, &z.dates, &z.crs)),
+            r.rows.as_ref().map(|g| (public(&g.url), g.bytes, g.bbox)),
         )
     });
     let edit = layer.postgis.as_ref().map(|p| {
@@ -384,13 +387,17 @@ fn reopen(p: &mut Project, at: &At) -> Vec<(&'static str, String)> {
         | rustgis_map::LayerRole::GdalPath => {
             if let Some(source) = &mut layer.source {
                 source.allow_reconnect();
-                if let Err(e) = source.reopen() {
+                if let Err(e) = source.reopen(&layer.dataset.fields) {
                     source.error = Some(rustgis_data::diagnostics::Redacted::new(&e).into_string());
                 }
                 return crate::cmd::connections::layer_keys(source);
             }
         }
         rustgis_map::LayerRole::Raster => {
+            let anonymous = layer.anonymous;
+            if let Some(raster) = &mut layer.raster {
+                raster.anonymous |= anonymous;
+            }
             if let Some(raster) = &mut layer.raster
                 && let Err(e) = raster.reload()
             {
@@ -484,7 +491,7 @@ impl Session {
             }
         }
         crate::cmd::connections::clear_active();
-        let repair_notices = p.normalize_opened();
+        let repair_notices = p.normalize_opened(crate::cmd::project::defer_point_clouds(self));
         p.read_notices.extend(repair_notices);
         let mut report = Report::default();
 
@@ -515,7 +522,7 @@ impl Session {
             .unwrap_or(u32::MAX);
         drop(incoming);
         report.executable_changes = durable::changed_executables(&mut self.project, &mut p)?;
-        crate::cmd::project::reset_to(self, p);
+        crate::cmd::project::reset_to(self, p)?;
         self.path = None;
         crate::cmd::connections::resolve_project(self);
         if peer != Peer::Bridge {
@@ -539,6 +546,39 @@ fn text(p: &Project) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local files open during peer normalization. The retained-source helper also has to
+    /// respect the owning layer's current schema when explicitly asked to reopen that reader.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn peer_geojson_replacement_uses_current_layer_fields() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/fixtures/linked_geojson_order.rgis");
+        let mut s = Session::new(Project::load(&fixture).unwrap());
+        let (public, _) = s.peer_text(Peer::Bridge).unwrap();
+        let raw = Project::from_peer_raw(&public).unwrap();
+        assert!(s.exchange.as_ref().unwrap().incoming(&raw).is_empty());
+        s.open_peer_text(Peer::Bridge, &public).unwrap();
+        let check = |p: &Project, order: &[&str], stage: &str| {
+            let ds = p.map().layers[0].load_all().unwrap_or_else(|error| panic!("{stage}: {error}"));
+            assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), order, "{stage}");
+            for (name, value) in [("a", 10), ("b", 20), ("c", 30)] {
+                assert_eq!(ds.value(0, ds.field_index(name).unwrap()), &rustgis_data::Value::Int(value), "{stage}: {name}");
+            }
+        };
+        check(&s.project, &["b", "a", "c"], "peer round trip");
+
+        let at = At {
+            owners: vec![Owner::Map(0)],
+            leaf: Leaf::Map(rustgis_map::SlotPos::Layer { layer: 0, role: rustgis_map::LayerRole::Streamed }),
+        };
+        let mut copy = s.project.clone();
+        reopen(&mut copy, &at);
+        check(&copy, &["b", "a", "c"], "source reopened");
+
+        copy.map_mut().layers[0].dataset.fields.swap(0, 2);
+        reopen(&mut copy, &at);
+        check(&copy, &["c", "a", "b"], "cloned source reopened after schema order changed");
+    }
 
     /// Table/family/CRS are part of a retained reader, even before normalization opens it.
     #[test]

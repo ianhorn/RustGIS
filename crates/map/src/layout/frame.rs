@@ -9,6 +9,9 @@ pub const MIN_FRAME_SCALE: f64 = 0.5;
 /// The smallest: the whole world many times over.
 pub const MAX_FRAME_SCALE: f64 = 1e10;
 
+/// The spare [`fit_scale`] leaves around what it fits: a tenth more ground than the extent's.
+pub const FIT_MARGIN: f64 = 1.1;
+
 /// The outline of a map frame.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum FrameShape {
@@ -42,6 +45,19 @@ pub const INDICATOR_WIDTH: f64 = 2.0;
 /// The narrowest and widest an extent indicator's outline may be (points); to hide it, remove it.
 pub const MIN_INDICATOR_WIDTH: f64 = 0.1;
 pub const MAX_INDICATOR_WIDTH: f64 = 20.0;
+/// The most frames one map frame outlines (#3394).
+pub const MAX_EXTENT_INDICATORS: usize = 16;
+
+/// The outline of another frame's extent in a map frame: which frame, and its colour and width
+/// (points).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtentIndicator {
+    pub of: u32,
+    #[serde(default = "indicator_color", skip_serializing_if = "is_indicator_color")]
+    pub color: Rgba,
+    #[serde(default = "indicator_width", skip_serializing_if = "is_indicator_width")]
+    pub width: f64,
+}
 
 /// A map frame's border until it is set (#2557): dark grey, 0.8 points.
 pub const FRAME_BORDER_COLOR: Rgba = Rgba::rgb(0x30, 0x30, 0x30);
@@ -99,7 +115,15 @@ pub fn frame_camera(map: &Map, center: Coord, scale: f64, bearing: f64, pitch: f
     }
     let per = map.ground_per_unit(cam.center).max(1e-9);
     cam.res = scale * PAPER_M_PER_PT / per;
+    let res = cam.res;
     cam.clamp();
+    // A frame draws at the scale it has: [`crate::camera::MAX_RES`] is how far the map view zooms
+    // out, and a small frame of a wide area needs coarser (#3362). Cutting the frame's scale to it
+    // showed less than the frame was fitted to; limiting the fit instead would keep such a frame
+    // from ever holding the area.
+    if res.is_finite() {
+        cam.res = res.max(crate::camera::MIN_RES);
+    }
     cam
 }
 
@@ -140,7 +164,7 @@ pub fn fit_scale_plane(map: &Map, ext: &rustgis_geom::Extent, w_mm: f64, h_mm: f
     // A lone point gets a metre around it; anything larger fits as it is, down to a find a
     // millimetre across (#902). Ground metres, whatever the projection's units.
     let floor_m = if ext.width() > 0.0 || ext.height() > 0.0 { 1e-3 } else { 1.0 };
-    let (gw, gh) = ((ext.width() * per).max(floor_m) * 1.1, (ext.height() * per).max(floor_m) * 1.1);
+    let (gw, gh) = ((ext.width() * per).max(floor_m) * FIT_MARGIN, (ext.height() * per).max(floor_m) * FIT_MARGIN);
     let scale = (gw / (w_mm / 1000.0)).max(gh / (h_mm / 1000.0));
     Some((center, scale.clamp(MIN_FRAME_SCALE, MAX_FRAME_SCALE)))
 }

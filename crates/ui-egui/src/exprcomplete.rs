@@ -289,7 +289,7 @@ struct State {
     /// The rows [`worked`](Self::worked) read the values from, held: an edit then moves them
     /// (`Arc::make_mut` doesn't change rows in place while one is held), as do a streamed
     /// layer's view read and another layer, and the values offered are read again.
-    rows: Option<std::sync::Weak<Vec<rustgis_engine::data::Feature>>>,
+    rows: Option<std::sync::Weak<rustgis_engine::data::Table>>,
 }
 
 fn load(ui: &Ui, id: Id) -> State {
@@ -403,7 +403,7 @@ pub(crate) fn expr_edit_lines(
     let at = cursor.filter(|_| !state.list.is_open());
     // Kept by its `(`, and anchored there; over the line, as under the box are its error and help.
     let about = call.map(|c| (c.open, c.open));
-    state.tip.show(ui, id.with("expr_tip"), &out, visible, at, about, TIP_ROWS, Side::Above, |ui, width| {
+    state.tip.show(ui, id.with("expr_tip"), &out, visible, at, about, TIP_ROWS, Side::Above, None, false, None, |ui, width, _| {
         if let Some(call) = &call {
             draw_call(ui, call, width);
         }

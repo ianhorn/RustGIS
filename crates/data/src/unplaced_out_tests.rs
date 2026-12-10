@@ -150,8 +150,9 @@ fn an_infinite_coordinate_stays_as_it_is_and_isnt_placed() {
 }
 
 /// A Shapefile whose `.prj` gives a shape no place in longitude/latitude keeps it as the file holds
-/// it, says so, and leaves the layer whole (#2032 C2f-4b): nothing is lost, so Define Projection
-/// stays open. When no shape has one, its system is said not to fit.
+/// it, says so, and leaves the layer whole (#2032 C2f-4b): the data is unchanged, so Define
+/// Projection stays open, but it doesn't draw, so it is reported as `dropped.geometry`. When no
+/// shape has one, its system is said not to fit.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_shapefile_keeps_a_shape_with_no_longitude_latitude_place() {
@@ -168,7 +169,7 @@ fn a_shapefile_keeps_a_shape_with_no_longitude_latitude_place() {
         let (ds, report) = crate::io::read_path(&path).unwrap();
         assert_eq!(ds.coord_crs(), utm31());
         assert!(!ds.crs_incomplete);
-        let far = ds.features.rows().last().and_then(|r| r.geometry().cloned());
+        let far = ds.features.rows().next_back().and_then(|r| r.geometry().cloned());
         assert_eq!(far, Some(Geometry::Point(Coord::new(1e12, 1e12))), "kept as the file holds it");
         let said: Vec<&str> = report.messages.texts().collect();
         let expected = if far_only {
@@ -189,7 +190,7 @@ fn a_csv_keeps_a_row_with_no_longitude_latitude_place() {
     let opts = crate::io::CsvOptions { x: Some("x".into()), y: Some("y".into()), crs: Some(utm31()), ..Default::default() };
     let (ds, report) = crate::io::read_csv_with(text, "pts", &opts).unwrap();
     assert_eq!(ds.features.len(), 2);
-    assert_eq!(ds.features.rows().last().and_then(|r| r.geometry().cloned()), Some(Geometry::Point(Coord::new(1e12, 1e12))));
+    assert_eq!(ds.features.rows().next_back().and_then(|r| r.geometry().cloned()), Some(Geometry::Point(Coord::new(1e12, 1e12))));
     let said: Vec<&str> = report.messages.texts().collect();
     assert!(
         said.iter().any(|m| m.contains("one of the rows has a place in EPSG:32631") && m.contains("kept as the file holds it")),

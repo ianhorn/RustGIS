@@ -29,6 +29,7 @@ pub mod framing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 pub mod mcp;
+pub mod mentions;
 pub mod provider;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod relay;
@@ -37,5 +38,6 @@ pub mod skills;
 mod tests;
 pub mod tools;
 
-pub use agent::{Agent, Asking, Entry, Step};
+pub use agent::{Agent, Asking, DECLINED, Entry, Step};
 pub use provider::{Api, Config, HttpRequest, HttpResponse, Note, PRESETS, Preset};
+pub use rustgis_engine::policy::AssistantAccess;

@@ -130,16 +130,33 @@ fn a_saved_layout_file_requires_what_its_elements_use_and_reads_back_the_same() 
         ("stack", include_str!("../../../../schema/fixtures/layout_chart_stack.rgis")),
         ("facing", include_str!("../../../../schema/fixtures/layout_chart_facing.rgis")),
         ("outline", include_str!("../../../../schema/fixtures/layout_chart_outline.rgis")),
+        ("treemap", include_str!("../../../../schema/fixtures/layout_chart_treemap.rgis")),
+        ("percent", include_str!("../../../../schema/fixtures/layout_chart_percent.rgis")),
         ("border", include_str!("../../../../schema/fixtures/layout_frame_border.rgis")),
         ("section", include_str!("../../../../schema/fixtures/layout_section.rgis")),
         ("profile", include_str!("../../../../schema/fixtures/layout_profile.rgis")),
         ("legend-text", include_str!("../../../../schema/fixtures/layout_legend_text.rgis")),
         ("legend-fit", include_str!("../../../../schema/fixtures/layout_legend_fit.rgis")),
         ("legend-class-labels", include_str!("../../../../schema/fixtures/layout_legend_class_labels.rgis")),
+        ("legend-hidden-classes", include_str!("../../../../schema/fixtures/layout_legend_hidden_classes.rgis")),
         ("legend-counts", include_str!("../../../../schema/fixtures/layout_legend_counts.rgis")),
         ("legend-subtitle", include_str!("../../../../schema/fixtures/layout_legend_subtitle.rgis")),
+        ("legend-patch-size", include_str!("../../../../schema/fixtures/layout_legend_patch_size.rgis")),
+        ("legend-patch-shape", include_str!("../../../../schema/fixtures/layout_legend_patch_shape.rgis")),
+        ("legend-wrap", include_str!("../../../../schema/fixtures/layout_legend_wrap.rgis")),
+        ("legend-font", include_str!("../../../../schema/fixtures/layout_legend_font.rgis")),
+        ("legend-level-style", include_str!("../../../../schema/fixtures/layout_legend_level_style.rgis")),
+        ("legend-halo", include_str!("../../../../schema/fixtures/layout_legend_halo.rgis")),
+        ("grid-halo", include_str!("../../../../schema/fixtures/layout_grid_halo.rgis")),
+        ("grid-labels-outside", include_str!("../../../../schema/fixtures/layout_grid_labels_outside.rgis")),
+        ("grid-step-y", include_str!("../../../../schema/fixtures/layout_grid_step_y.rgis")),
+        ("legend-level-size", include_str!("../../../../schema/fixtures/layout_legend_level_size.rgis")),
         ("legend-nested-sizes", include_str!("../../../../schema/fixtures/layout_legend_nested_sizes.rgis")),
+        ("extent-indicators", include_str!("../../../../schema/fixtures/layout_extent_indicators.rgis")),
+        ("extent-numbers", include_str!("../../../../schema/fixtures/layout_extent_numbers.rgis")),
         ("legend-order", include_str!("../../../../schema/fixtures/layout_legend_order.rgis")),
+        ("legend-column-breaks", include_str!("../../../../schema/fixtures/layout_legend_column_breaks.rgis")),
+        ("legend-one-row", include_str!("../../../../schema/fixtures/layout_legend_one_row.rgis")),
         ("picture-source", include_str!("../../../../schema/fixtures/layout_picture_source.rgis")),
         ("scale-grid-text", include_str!("../../../../schema/fixtures/layout_scale_grid_text.rgis")),
         ("page-color", include_str!("../../../../schema/fixtures/layout_page_color.rgis")),
@@ -172,6 +189,8 @@ fn a_layout_file_requires_nothing_for_other_layouts_or_saved_commands() {
     document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Wrap", "command": "layout.addElement", "params": {"kind": "text", "text": "A", "wrap": true}}]}]);
     let mut s = Session::new(Project::from_json(&document.to_string()).unwrap());
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
+    // On the map view: an open layout is the project's own requirement (#3446).
+    s.run("layout.close", &Value::Null).unwrap();
     let project = serde_json::to_value(&s.project).unwrap();
     assert_eq!(project["requires"], json!(["layout-element-wrap", "layout-element-background"]));
     let (_, background) = saved_file(&mut s, 0, "other-background");

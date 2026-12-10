@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(not(target_arch = "wasm32"))]
 use rustgis_data::loss::{LossCode, Note};
 use rustgis_data::{Geometry, GeometryType, raster};
 use rustgis_map::raster::RasterLayer;
@@ -36,11 +35,14 @@ pub fn commands() -> Vec<C> {
         C::new("embeddings.addCube", "Add Satellite Embeddings over Time", "Home › Add › Web Data", add_cube).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
             r#"{"dataset": "alphaearth", "bbox"?: [west, south, east, north] | "view" (the area searched, default the map's extent), "start"?: year (default 2017), "end"?: year (default 2025), "bands"?: [red, green, blue] (bands from 1, default [2, 17, 10]), "stretch"?: number (dequantised values shown over ±stretch, default 0.3), "name"?: text, "found"?: (internal: the tiles the app found, each {years: {year: address}}), "complete"?: (internal: false when the app's search read only part of the index), "unusable"?: (internal: the rows of the index the app's search left out, as they can't be read)} → a tile layer per AlphaEarth tile, a file per year, following the time slider (turned on over the years when it is off)"#,
         ),
-        // Each makes a raster; on another thread from the app (workflows::IN_BACKGROUND).
-        C::new("embeddings.similarity", "Satellite Embedding Similarity", "Home › Add › Web Data", similarity).inputs(similarity_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
+        C::new("embeddings.similarity", "Satellite Embedding Similarity", "Home › Add › Web Data", similarity).inputs(similarity_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
+            .raster("Satellite Embedding Similarity", similarity_work)
+            .params(
             r#"{"dataset": "alphaearth", "point"?: [longitude, latitude] (the reference: the embedding of the cell there), "points"?: [[longitude, latitude], …] | a point layer's name or id (the reference: the mean of their cells' embeddings, at most 1000 points; of a layer, its selected features, or all of them when none is selected, that its definition query keeps, each point of a multipoint; give point or points, inside the area), "year"?: number (2017–2025, default 2024), "bbox"?: [west, south, east, north] | "view" (the area read, default the map's extent; at most about 1000 × 1000 cells), "cellSize"?: metres (an overview with cells at most this size, for a larger area), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster of each cell's cosine similarity to the reference's embedding, from −1 to 1, in the tile's coordinate system (UTM)"#,
         ),
-        C::new("embeddings.change", "Satellite Embedding Change", "Home › Add › Web Data", change).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
+        C::new("embeddings.change", "Satellite Embedding Change", "Home › Add › Web Data", change).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
+            .raster("Satellite Embedding Change", change_work)
+            .params(
             r#"{"dataset": "alphaearth", "from"?: year (default 2017), "to"?: year after from (default 2025), "bbox"?: [west, south, east, north] | "view" (the area read, default the map's extent; at most about 1000 × 1000 cells), "cellSize"?: metres (an overview with cells at most this size, for a larger area), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster of how far each cell's embedding moved between the two years, 1 − their cosine, from 0 (the same) to 2 (opposite), in the tile's coordinate system (UTM)"#,
         ),
     ]
@@ -498,7 +500,7 @@ pub(crate) fn style_points(s: &mut Session, id: u32) {
     use rustgis_map::{Marker, Renderer, Rgba, Symbol};
     let Some(l) = s.map_mut().layer_mut(id) else { return };
     let Some(fi) = l.dataset.field_index("color") else { return };
-    let mut colors: Vec<String> = l.dataset.features.iter().filter_map(|f| f.attrs.get(fi)).map(|v| v.to_string()).collect();
+    let mut colors: Vec<String> = l.dataset.features.rows().filter_map(|f| f.values().nth(fi)).map(|v| v.to_string()).collect();
     colors.sort();
     colors.dedup();
     let symbol = |c: Rgba| Symbol { fill: c, stroke: c, stroke_width: 0.0, size: 5.0, marker: Marker::Square };
@@ -517,6 +519,8 @@ pub(crate) fn style_points(s: &mut Session, id: u32) {
         other_fills: Vec::new(),
         expression: None,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     };
 }
 
@@ -592,8 +596,7 @@ const AEF_BANDS: usize = 64;
 /// and Python have no window to hold, and the app's workflows start it on a thread
 /// ([`super::workflows::raster_start`]) and add what it made with `ran`. The app's assistant runs
 /// its tools on the frame, as it needs a command's answer before its next one, so there the window
-/// waits, without Cancel, as it does for `raster.change` and the other commands of
-/// [`super::workflows::IN_BACKGROUND`]: for the network, and for a point layer's reference
+/// waits without Cancel for raster work: here it waits for the network and for a point layer's reference
 /// ([`layer_points`]), whose definition query reads every feature, and whose points end at the
 /// limit. A plugin's command in the app is refused ([`analysis`]).
 fn similarity(s: &mut Session, p: &Value) -> CmdResult {
@@ -660,7 +663,7 @@ fn similarity_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super
 
 /// The points of a similarity's reference (longitude, latitude), what its answer says of the
 /// layer they are from, and what to say of it.
-type Taken = (Vec<(f64, f64)>, Option<Value>, Vec<String>);
+type Taken = (Vec<(f64, f64)>, Option<Value>, Vec<Note>);
 
 /// `embeddings.similarity`'s reference: `point`, or the `points` whose embeddings are averaged (a
 /// list, or a layer's). What it reads of the session is read now; a layer's points are taken
@@ -697,8 +700,8 @@ fn reference_points(s: &Session, p: &Value) -> Result<Box<dyn FnOnce() -> Result
 }
 
 /// `error`, with what a reference layer had to say (`notes`): it may be why.
-fn with_notes(error: String, notes: &[String]) -> String {
-    if notes.is_empty() { error } else { format!("{error} ({})", notes.join("; ")) }
+fn with_notes(error: String, notes: &[Note]) -> String {
+    if notes.is_empty() { error } else { format!("{error} ({})", notes.iter().map(Note::as_str).collect::<Vec<_>>().join("; ")) }
 }
 
 /// The point layer `p` names, for [`layer_points`]: what that reads of it (its rows shared, not
@@ -740,9 +743,10 @@ fn layer_points(mut l: rustgis_map::Layer) -> Result<Taken, String> {
     }
     let resolved = l.resolve_rows(ds, Policy::SelectionAndQuery, None)?;
     let filtered = resolved.query_error.is_none() && l.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty());
-    let mut notes = Vec::new();
+    let mut notes: Vec<Note> = Vec::new();
     if let Some(e) = resolved.query_error {
-        notes.push(format!("{name}: its definition query can't be read, so it isn't applied: {e}"));
+        // Read without the query: a loss, coded as the commands that say the same do.
+        notes.push(Note::loss(LossCode::AssumedNoQuery, format!("{name}: its definition query can't be read, so it isn't applied: {e}")));
     }
     let (rows, taken): (Box<dyn Iterator<Item = usize>>, usize) = match resolved.rows {
         Rows::All => (Box::new(0..total), total),
@@ -762,7 +766,7 @@ fn layer_points(mut l: rustgis_map::Layer) -> Result<Taken, String> {
             (false, _) => "its definition query",
         };
         let of = if ds.windowed { "features read for the view" } else { "features" };
-        notes.push(format!("{name}: reference points taken from {taken} of its {total} {of} ({how})"));
+        notes.push(Note::plain(format!("{name}: reference points taken from {taken} of its {total} {of} ({how})")));
     }
     let to = ds.lonlat_conversion().map_err(|e| format!("{name}: {e}"))?;
     let (mut points, mut used) = (Vec::new(), 0usize);
@@ -805,7 +809,9 @@ fn layer_points(mut l: rustgis_map::Layer) -> Result<Taken, String> {
         (others, "features that aren't points"),
         (unplaced, "points that can't be given in longitude/latitude"),
     ];
-    notes.extend(left_out.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{name}: {what}, left out of the reference: {n}")));
+    notes.extend(
+        left_out.iter().filter(|(n, _)| *n > 0).map(|(n, what)| Note::plain(format!("{name}: {what}, left out of the reference: {n}"))),
+    );
     if points.is_empty() {
         return Err(with_notes(format!("{name} has no reference points"), &notes));
     }
@@ -824,6 +830,10 @@ pub(crate) fn similarity_work(s: &Session, p: &Value) -> Result<super::workflows
         let _ = (area, cell, name, year, points);
         Err(IN_THE_BROWSER.into())
     }
+    // Taken now: the files are read later, off the session, without its saved logins when it
+    // runs anonymously (a plugin's command).
+    #[cfg(not(target_arch = "wasm32"))]
+    let anonymous = s.web_logins.is_anonymous();
     #[cfg(not(target_arch = "wasm32"))]
     Ok(Box::new(move || {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -832,12 +842,12 @@ pub(crate) fn similarity_work(s: &Session, p: &Value) -> Result<super::workflows
         let (files, place, searched) = tile_files(area, &[year])?;
         let mut notes: Vec<Note> = searched.into_iter().map(Note::plain).collect();
         let file = files.first().ok_or("AlphaEarth has no file there")?;
-        let w = read_window(file, area, cell)?;
+        let w = read_window(file, area, cell, anonymous)?;
         notes.extend(w.notes());
         let r = &w.raster;
         // A reference with no embedding fails with what its layer said.
         let (reference, missed) = reference(r, &points).map_err(|e| with_notes(e, &taken))?;
-        notes.extend(taken.into_iter().map(Note::plain));
+        notes.extend(taken);
         notes.extend(missed_points(missed, points.len()));
         let band = similarity_band(r, &reference)?;
         let name = name.unwrap_or_else(|| format!("AlphaEarth {year} similarity"));
@@ -846,7 +856,7 @@ pub(crate) fn similarity_work(s: &Session, p: &Value) -> Result<super::workflows
         if let Some(from) = from {
             answer["reference"] = from;
         }
-        made_saying(raster, notes, answer)
+        super::workflows::made_noted(raster, notes, answer, |_| {})
     }))
 }
 
@@ -864,43 +874,29 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         let _ = (area, cell, name, from, to);
         Err(IN_THE_BROWSER.into())
     }
+    // Taken now: the files are read later, off the session, without its saved logins when it
+    // runs anonymously (a plugin's command).
+    #[cfg(not(target_arch = "wasm32"))]
+    let anonymous = s.web_logins.is_anonymous();
     #[cfg(not(target_arch = "wasm32"))]
     Ok(Box::new(move || {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let (files, place, searched) = tile_files(area, &[from, to])?;
         let mut notes: Vec<Note> = searched.into_iter().map(Note::plain).collect();
         let (Some(a), Some(b)) = (files.first(), files.get(1)) else { return Err("AlphaEarth has no files there".into()) };
-        let a = read_window(a, area, cell)?;
-        let b = read_window(b, area, cell)?;
+        let a = read_window(a, area, cell, anonymous)?;
+        let b = read_window(b, area, cell, anonymous)?;
         notes.extend(two_years_notes(&a, &b, (from, to)));
         let band = change_band(&a.raster, &b.raster)?;
         let name = name.unwrap_or_else(|| format!("AlphaEarth change {from}–{to}"));
         let raster = rustgis_analysis::rasterops::derive(&a.raster, &name, vec![band])?;
-        made_saying(raster, notes, json!({"from": from, "to": to, "tile": place}))
+        super::workflows::made_noted(raster, notes, json!({"from": from, "to": to, "tile": place}), |_| {})
     }))
 }
 
 /// Similarity and change aren't worked out in the web app yet: nothing there may wait for files.
 #[cfg(target_arch = "wasm32")]
 const IN_THE_BROWSER: &str = "AlphaEarth's similarity and change are worked out on the desktop and the command line for now";
-
-/// The made raster, kept as a GeoTIFF, with what to say of it once it is added (by its name on
-/// the map) and what the command answers besides.
-#[cfg(not(target_arch = "wasm32"))]
-fn made_saying(r: rustgis_data::raster::Raster, notes: Vec<Note>, extra: Value) -> Result<super::workflows::Made, String> {
-    let bytes = raster::geotiff::write_all(&r).map_err(|e| e.to_string())?;
-    let name = r.name.clone();
-    let layer = RasterLayer::from_written(r, format!("{name}.tif"), bytes);
-    let said = name.clone();
-    let then: super::workflows::Then = Box::new(move |s: &mut Session, v: &mut Value| {
-        let id = v.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok());
-        let added = id.and_then(|id| s.map().layer(id)).map_or(said, |l| l.name.clone());
-        for note in notes {
-            s.say(note.prefixed(&added));
-        }
-    });
-    Ok(super::workflows::made_layer(name, layer, Some(extra), Some(then)))
-}
 
 /// AlphaEarth's files of `years` (in their order) for the tile nearest the centre of `area` that
 /// has them all, from one read of the index (a wait that doesn't look at Cancel); the tile's
@@ -1001,9 +997,10 @@ fn missed_points(missed: usize, of: usize) -> Option<Note> {
 /// this one looks at the run's Cancel and stops the read once it is set. A thread the system
 /// refuses costs only that: the read runs here, Cancel looked at once it is in.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_window(url: &str, area: [f64; 4], cell: Option<f64>) -> Result<super::layer::WindowRaster, String> {
+/// `anonymous`: read without any saved login or implicit credentials (a plugin's command).
+fn read_window(url: &str, area: [f64; 4], cell: Option<f64>, anonymous: bool) -> Result<super::layer::WindowRaster, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let asked = super::layer::WindowAsked::of(url, area, cell, AEF_BANDS);
+    let asked = super::layer::WindowAsked::of(&crate::service_logins::fetch_url(anonymous, url), area, cell, AEF_BANDS);
     let stop = AtomicBool::new(false);
     // The reader carries the request context on (a plugin's command reaches only the internet).
     let still = crate::render::rustgis_tiles::cache::current_still();
@@ -1549,7 +1546,7 @@ mod tests {
         let r = quantised([[1.0; 3]; 4]);
         let made = |name: &str, notes: Vec<Note>| {
             let raster = rustgis_analysis::rasterops::derive(&r, name, vec![vec![0.5; 4]]).unwrap();
-            made_saying(raster, notes, json!({"year": 2024})).unwrap()
+            super::super::workflows::made_noted(raster, notes, json!({"year": 2024}), |_| {}).unwrap()
         };
         let mark = s.notice_mark();
         let mut with_loss: Vec<Note> = notes.iter().map(Note::from).collect();
@@ -1627,18 +1624,22 @@ mod tests {
             l.selection = selection.to_vec();
             taken(&s).map(|(points, from, notes)| (points.iter().map(|p| p.0).collect::<Vec<_>>(), from.unwrap(), notes))
         };
+        let texts = |notes: &[Note]| notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
         // A selection as it is clicked, a feature twice: each once.
         let (lon, from, notes) = with(None, &[3, 1, 3]).unwrap();
         assert_eq!(lon, [10.2, 10.4]);
         assert_eq!(from, json!({"layer": "Samples", "features": 2, "selected": true, "filtered": false}));
-        assert_eq!(notes, ["Samples: reference points taken from 2 of its 4 features (its selection)"]);
+        assert_eq!(texts(&notes), ["Samples: reference points taken from 2 of its 4 features (its selection)"]);
         let (lon, from, notes) = with(Some("n > 1"), &[]).unwrap();
         assert_eq!(lon, [10.2, 10.3, 10.4]);
         assert_eq!(from, json!({"layer": "Samples", "features": 3, "selected": false, "filtered": true}));
-        assert_eq!(notes, ["Samples: reference points taken from 3 of its 4 features (its definition query)"]);
+        assert_eq!(texts(&notes), ["Samples: reference points taken from 3 of its 4 features (its definition query)"]);
         let (lon, _, notes) = with(Some("n > 1"), &[0, 1]).unwrap();
         assert_eq!(lon, [10.2]);
-        assert_eq!(notes, ["Samples: reference points taken from 1 of its 4 features (its selection, within its definition query)"]);
+        assert_eq!(
+            texts(&notes),
+            ["Samples: reference points taken from 1 of its 4 features (its selection, within its definition query)"]
+        );
         // A query that hides none leaves none out; one that hides all is refused.
         assert!(with(Some("n > 0"), &[]).unwrap().2.is_empty());
         assert_eq!(
@@ -1650,9 +1651,12 @@ mod tests {
         let (lon, from, notes) = with(Some("n = = 1"), &[]).unwrap();
         assert_eq!((lon.len(), from["filtered"].as_bool()), (4, Some(false)));
         assert!(
-            notes.len() == 1 && notes[0].starts_with("Samples: its definition query can't be read, so it isn't applied: "),
+            notes.len() == 1 && notes[0].text.starts_with("Samples: its definition query can't be read, so it isn't applied: "),
             "{notes:?}"
         );
+        // Read without the query: a loss with its code; what narrowing says is none.
+        assert_eq!(notes[0].loss, Some(LossCode::AssumedNoQuery));
+        assert!(with(Some("n > 1"), &[]).unwrap().2.iter().all(|n| n.loss.is_none()));
     }
 
     #[test]
@@ -1672,7 +1676,7 @@ mod tests {
         assert_eq!(points, [(10.1, 45.0), (10.2, 45.0)]);
         assert_eq!(from.unwrap()["features"], 2);
         assert_eq!(
-            notes,
+            notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
             [
                 "Samples: features without geometry, left out of the reference: 3",
                 "Samples: features that aren't points, left out of the reference: 1",
@@ -1708,7 +1712,8 @@ mod tests {
         s.map_mut().add_dataset(lines);
         let grid = quantised([[1.0; 3]; 4]);
         let raster = rustgis_analysis::rasterops::derive(&grid, "Grid", vec![vec![0.5; 4]]).unwrap();
-        super::super::workflows::add_made(&mut s, made_saying(raster, Vec::new(), json!({})).unwrap()).unwrap();
+        super::super::workflows::add_made(&mut s, super::super::workflows::made_noted(raster, Vec::new(), json!({}), |_| {}).unwrap())
+            .unwrap();
         let mut refused = |points: Value| {
             let before = s.map().layers.len();
             let e = s.run("embeddings.similarity", &json!({"dataset": "alphaearth", "points": points, "bbox": area})).unwrap_err();

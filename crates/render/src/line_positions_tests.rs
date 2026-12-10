@@ -14,8 +14,13 @@ fn curved(line: &[(f32, f32)]) -> Candidate {
         priority: 1.0,
         row: 0,
         remove_duplicates: None,
+        marks_point: false,
         key: (1, 0, 0, 0),
         alternatives: Vec::new(),
+        way: None,
+        forms: Default::default(),
+        lock_form: 0,
+        fits: EVERY_FORM,
         line: Some(LinePlaces::default()),
         curves: Some(label_places::Curves::new(
             Arc::new(label_places::CurveSpec {
@@ -311,8 +316,9 @@ fn terrain_lifts_line_places_at_their_own_height() {
 fn a_rendered_curved_label_can_leave_a_sharp_middle_bend() {
     let (mut map, id, view) = map_with_line(false);
     let layer = map.layer_mut(id).unwrap();
-    layer.dataset.features[0].geometry =
-        Some(Geometry::Line(vec![vec![Coord::new(-1.0, -1.0), Coord::new(1.0, -1.0), Coord::new(1.0, 1.0)]]));
+    layer.dataset.features.edit_rows(|rows| {
+        rows[0].geometry = Some(Geometry::Line(vec![vec![Coord::new(-1.0, -1.0), Coord::new(1.0, -1.0), Coord::new(1.0, 1.0)]]));
+    });
     layer.touch_geometry();
     layer.labels.default.placement = LabelPlacement::Curved;
     assert!(render(&mut map, &view).unwrap().labels.is_empty());
@@ -352,11 +358,11 @@ fn a_nearer_bands_unlayoutable_curve_does_not_claim_the_feature_key() {
     assert!(p.unplaced.is_empty(), "a successful later band replaces the failed preview");
     // Every physical camera band remains available, with a hard bound on excess siblings.
     let max = rustgis_map::camera::MAX_TILT_BANDS;
-    let candidates = std::iter::repeat_n(bad.clone(), max - 1).chain(std::iter::once(good.clone())).collect();
+    let candidates: Vec<_> = std::iter::repeat_n(bad.clone(), max - 1).chain(std::iter::once(good.clone())).collect();
     let p = place_tilted_labels(&map, &view, candidates, None);
     assert_eq!(p.labels.len(), 1);
     label_places::LAYOUTS.with(|n| n.set(0));
-    let candidates = std::iter::repeat_n(bad, 20_000).chain(std::iter::once(good)).collect();
+    let candidates: Vec<_> = std::iter::repeat_n(bad, 20_000).chain(std::iter::once(good)).collect();
     let p = place_tilted_labels(&map, &view, candidates, None);
     assert!(p.labels.is_empty());
     assert_eq!(p.unplaced.len(), 1);
@@ -368,7 +374,7 @@ fn locked_line_anchors_survive_changes_to_the_visible_stretch() {
     for placement in [LabelPlacement::Parallel, LabelPlacement::Curved] {
         let (mut map, id, view) = map_with_line(true);
         let layer = map.layer_mut(id).unwrap();
-        layer.dataset.features[0].geometry = Some(Geometry::Line(vec![vec![Coord::new(-3.0, 0.0), Coord::new(3.0, 0.0)]]));
+        layer.dataset.features.set_geometry(0, Some(Geometry::Line(vec![vec![Coord::new(-3.0, 0.0), Coord::new(3.0, 0.0)]])));
         layer.touch_geometry();
         layer.labels.default.placement = placement;
         layer.labels.default.other_positions = true;
@@ -455,6 +461,7 @@ fn locked_multipart_lines_do_not_follow_a_distant_parts_extension() {
         ppp: 1.0,
         wireframe: false,
         cull: Extent::EMPTY,
+        past: 0.0,
         globe: None,
         sprites: Default::default(),
         bursts: Default::default(),
@@ -541,8 +548,8 @@ fn hidden_unplaced_previews_do_not_change_placement() {
     let candidates: Vec<_> =
         (0..3000).map(|i| Candidate::from((PlacedLabel { y: 100.0, ..label("road", 100.0, None, 0.0) }, 1.0, (1, i, 0, 0)))).collect();
     let blocker = PlacedLabel { y: 100.0, ..label("BLOCKER", 100.0, None, 0.0) };
-    let shown = place_labels_with_previews(candidates.clone(), vec![blocker.clone()], 400.0, 200.0, false, true);
-    let hidden = place_labels_with_previews(candidates, vec![blocker], 400.0, 200.0, false, false);
+    let shown = place_labels_with_previews(candidates.clone(), vec![blocker.clone()], Vec::new(), 400.0, 200.0, false, true);
+    let hidden = place_labels_with_previews(candidates, vec![blocker], Vec::new(), 400.0, 200.0, false, false);
     assert_eq!(shown.unplaced.len(), 2000);
     assert!(hidden.unplaced.is_empty());
     assert_eq!(shown.labels, hidden.labels);
@@ -713,8 +720,8 @@ fn an_unplaced_curved_label_sits_off_its_line() {
     map.label_display.show_unplaced = true;
     let layer = map.layer_mut(id).unwrap();
     // A line far shorter than its text: no place along it can take the curve.
-    layer.dataset.features[0].geometry = Some(Geometry::Line(vec![vec![Coord::new(-0.01, 0.0), Coord::new(0.01, 0.0)]]));
-    layer.dataset.features[0].attrs[0] = Value::Text("a river named at great length".into());
+    layer.dataset.features.set_geometry(0, Some(Geometry::Line(vec![vec![Coord::new(-0.01, 0.0), Coord::new(0.01, 0.0)]])));
+    layer.dataset.features.set_value(0, 0, Value::Text("a river named at great length".into()));
     layer.touch_geometry();
     layer.labels.default.placement = LabelPlacement::Curved;
     layer.labels.default.other_positions = true;
@@ -845,7 +852,7 @@ fn a_fitted_label_tries_the_other_side_of_its_straightest_stretch() {
     let fitted = |off| {
         let (mut map, id, view) = off_line_map(LabelPlacement::Curved, off);
         let layer = map.layer_mut(id).unwrap();
-        layer.dataset.features[0].attrs[0] = Value::Text(NAME.into());
+        layer.dataset.features.set_value(0, 0, Value::Text(NAME.into()));
         layer.touch_geometry();
         layer.labels.default.fit = rustgis_map::symbology::LabelFit::Auto;
         (map, view)

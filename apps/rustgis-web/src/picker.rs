@@ -1,7 +1,86 @@
-//! Browser file-picker extension filters, shared with `ui-egui` so desktop and browser filters
-//! cannot drift.
+//! Browser file selection filters and checks shared by the picker and drop handlers.
 
+use std::collections::HashSet;
+
+use rustgis_engine::{
+    cmd::raster::MAX_BROWSER_UPLOAD_BYTES,
+    data::{formats, io::file_size_error},
+};
 use rustgis_ui_egui::{GEOLIBRE_EXTS, ITEM_EXTS, PROJECT_EXTS};
+
+/// The Add Data upload refusal, based on browser file metadata before reading any bytes.
+/// Larger GeoTIFFs use the partial reader and are capped on the bytes they read.
+fn upload_size_error(mark: &str, name: &str, size: f64) -> Option<String> {
+    use rustgis_ui_egui::{DELIMITED_REQUEST_PICK, DXF_PICK, SHAPEFILE_PICK};
+
+    if size <= MAX_BROWSER_UPLOAD_BYTES as f64 {
+        return None;
+    }
+    let data = match mark {
+        "" => rustgis_ui_egui::adds_layers(name),
+        SHAPEFILE_PICK => true,
+        _ => mark.starts_with(DXF_PICK) || mark.starts_with(DELIMITED_REQUEST_PICK),
+    };
+    (data && !slices_geotiff(name, size)).then(|| file_size_error(name, MAX_BROWSER_UPLOAD_BYTES as u64))
+}
+
+/// Flags uploads to refuse before any bytes are read. If one loose Shapefile part exceeds
+/// the limit, all its picked companions stay out of the batch so they can't open separately.
+pub(crate) fn refused_uploads(mark: &str, files: &[(String, f64)], markers: &HashSet<String>) -> (Vec<bool>, Vec<String>) {
+    use rustgis_ui_egui::SHAPEFILE_PICK;
+
+    let names: Vec<_> = files.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+    let shapes: HashSet<_> = names.iter().filter_map(|name| name.strip_suffix(".shp")).collect();
+    let companions = formats::by_extension("shp").map_or(&[][..], |format| format.companions);
+    let group = |name: &str| {
+        let (stem, ext) = name.rsplit_once('.')?;
+        shapes.get(stem).copied().filter(|_| matches!(mark, "" | SHAPEFILE_PICK) && (ext == "shp" || companions.contains(&ext)))
+    };
+    let mut refused_shapes = HashSet::new();
+    let mut errors = Vec::new();
+    let mut refused: Vec<_> = files
+        .iter()
+        .zip(&names)
+        .map(|((name, size), lower)| {
+            let stem = group(lower);
+            let purpose = if stem.is_some() { SHAPEFILE_PICK } else { mark };
+            if !markers.contains(lower)
+                && let Some(error) = upload_size_error(purpose, name, *size)
+            {
+                refused_shapes.extend(stem);
+                errors.push(error);
+                true
+            } else {
+                false
+            }
+        })
+        .collect();
+    for (refused, name) in refused.iter_mut().zip(&names) {
+        *refused |= group(name).is_some_and(|stem| refused_shapes.contains(stem));
+    }
+    (refused, errors)
+}
+
+/// Whether a picked or dropped GeoTIFF uses the partial reader.
+pub(crate) fn slices_geotiff(name: &str, size: f64) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".tif") || lower.ends_with(".tiff")) && size > MAX_BROWSER_UPLOAD_BYTES as f64
+}
+
+/// Names whose CST contents can be replaced by a presence marker during a data pick.
+pub(crate) fn cst_markers(names: impl Iterator<Item = String>) -> std::collections::HashSet<String> {
+    let names: std::collections::HashSet<_> = names.map(|name| name.to_ascii_lowercase()).collect();
+    names.iter().filter(|name| name.strip_suffix(".cst").is_some_and(|stem| names.contains(&format!("{stem}.dbf")))).cloned().collect()
+}
+
+/// Discards synthetic markers whose DBF failed to read; original picker payloads stay intact.
+pub(crate) fn discard_failed_cst_markers(read: &mut Vec<(String, Vec<u8>)>, markers: &std::collections::HashSet<String>) {
+    let usable = cst_markers(read.iter().map(|(name, _)| name.clone()));
+    read.retain(|(name, _)| {
+        let lower = name.to_ascii_lowercase();
+        !markers.contains(&lower) || usable.contains(&lower)
+    });
+}
 
 /// Returns the static extension filter list for a named picker `purpose`, when it uses one.
 pub(crate) fn filter_extensions(purpose: &str) -> Option<&'static [&'static str]> {
@@ -17,6 +96,53 @@ pub(crate) fn filter_extensions(purpose: &str) -> Option<&'static [&'static str]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_upload_limit_allows_the_boundary_and_refuses_the_next_byte() {
+        let limit = MAX_BROWSER_UPLOAD_BYTES as f64;
+        assert_eq!(upload_size_error("", "buildings.gpkg", limit), None);
+        let expected =
+            "buildings.gpkg is too large to open (limit 256 MiB). Split the data into smaller files and import each one separately.";
+        assert_eq!(upload_size_error("", "buildings.gpkg", limit + 1.0).as_deref(), Some(expected));
+        assert_eq!(upload_size_error("", "overview.TIFF", limit + 1.0), None);
+        assert_eq!(upload_size_error("", "project.rgis", limit + 1.0), None);
+    }
+
+    #[test]
+    fn refusing_oversized_shapefile_parts_keeps_other_uploads() {
+        let mixed = [
+            ("roads.shp".into(), MAX_BROWSER_UPLOAD_BYTES as f64 + 1.0),
+            ("ROADS.dbf".into(), 68.0),
+            ("roads.prj".into(), 24.0),
+            ("roads.csv".into(), 24.0),
+            ("other.dbf".into(), 68.0),
+        ];
+        for mark in ["", rustgis_ui_egui::SHAPEFILE_PICK] {
+            let (refused, errors) = refused_uploads(mark, &mixed, &HashSet::new());
+            assert_eq!(refused, [true, true, true, false, false]);
+            assert_eq!(errors, [file_size_error("roads.shp", MAX_BROWSER_UPLOAD_BYTES as u64)]);
+        }
+    }
+
+    #[test]
+    fn failed_dbf_reads_retire_only_their_synthetic_cst_markers() {
+        let markers = ["roads.cst".to_string()].into_iter().collect();
+        let mut read = vec![("roads.CST".into(), vec![]), ("empty.cst".into(), vec![]), ("notes.cst".into(), b"keep".to_vec())];
+        discard_failed_cst_markers(&mut read, &markers);
+        assert_eq!(read, vec![("empty.cst".into(), vec![]), ("notes.cst".into(), b"keep".to_vec())]);
+        let mut read = vec![("roads.DBF".into(), b"table".to_vec()), ("roads.CST".into(), vec![])];
+        discard_failed_cst_markers(&mut read, &markers);
+        assert_eq!(read.len(), 2);
+    }
+
+    /// Unrelated CST files keep their payload; matched DBF companions need only their names.
+    #[test]
+    fn cst_markers_require_a_matching_table() {
+        let names = ["roads.SHP", "ROADS.dbf", "Roads.CsT", "notes.cst", "lone.shp", "lone.cst", "table.DBF", "table.cst"];
+        let markers = cst_markers(names.into_iter().map(str::to_string));
+        assert_eq!(markers, ["roads.cst".to_string(), "table.cst".to_string()].into_iter().collect());
+        assert!(cst_markers(["notes.cst".to_string()].into_iter()).is_empty());
+    }
 
     /// The browser picker re-exports `ui-egui`'s canonical project and item extension slices.
     #[test]

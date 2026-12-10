@@ -38,6 +38,8 @@ enum Level {
         /// catalogue's record links to reaches no further than where that catalogue was read.
         reach: address::Reach,
     },
+    /// An XYZ tiles connection: its tiles, from its own address, without a request.
+    Tiles,
     Catalogue,
     StacRoot {
         api: String,
@@ -68,6 +70,9 @@ const SERVICE_TYPES: [&str; 7] = ["auto", "wms", "wmts", "wfs", "wcs", "ogcapi",
 fn level(c: &Connection, node: &str, observed: Option<&address::Origin>) -> Result<Level, String> {
     let kind = c.kind.as_str();
     let not_a_node = || format!("'{node}' isn't a node of {}", c.name);
+    if node.is_empty() && crate::connections::is_xyz(c) {
+        return Ok(Level::Tiles);
+    }
     if node.is_empty() {
         return Ok(match kind {
             "postgres" | "mysql" | "sqlserver" => {
@@ -177,7 +182,7 @@ fn s3_login(s: &mut Session, c: &Connection, level: &Level) -> Result<Option<s3:
 /// The address a level reads (`None`: nothing is fetched, or the database driver reads it).
 fn fetch_url(s: &Session, c: &Connection, level: &Level, conn: Option<&s3::Connection>) -> Result<Option<String>, String> {
     Ok(match level {
-        Level::Database | Level::DatabaseSchema { .. } | Level::DatabaseDataset { .. } => None,
+        Level::Database | Level::DatabaseSchema { .. } | Level::DatabaseDataset { .. } | Level::Tiles => None,
         Level::Service { url, kind, .. } => Some(rustgis_data::ogc::capabilities_url(url, kind.as_deref())),
         Level::Catalogue => Some(super::super::service::records_request(s, &json!({"url": c.address}))?),
         Level::StacRoot { api } => Some(if stac::catalog::is_static(api) { api.clone() } else { stac::collections_url(api) }),
@@ -288,6 +293,7 @@ pub(super) fn browse(s: &mut Session, p: &Value) -> CmdResult {
             };
             service(s, p, &mut out, &c, url, kind.as_deref(), read)?
         }
+        Level::Tiles => tiles(&c),
         Level::S3Root if url.is_none() => {
             buckets(c.options.get("buckets").map(String::as_str).unwrap_or("").split(',').map(str::to_string))
         }
@@ -319,7 +325,9 @@ pub(super) fn browse(s: &mut Session, p: &Value) -> CmdResult {
                     let binding = conn.as_ref().and_then(|conn| super::saved_binding(s, &c, conn));
                     objects(bytes, bucket, prefix, binding.as_deref())?
                 }
-                Level::Database | Level::DatabaseSchema { .. } | Level::DatabaseDataset { .. } | Level::Service { .. } => Found::default(),
+                Level::Database | Level::DatabaseSchema { .. } | Level::DatabaseDataset { .. } | Level::Service { .. } | Level::Tiles => {
+                    Found::default()
+                }
             };
             let catalog =
                 matches!(&level, Level::StacCatalog { .. }) || matches!(&level, Level::StacRoot { api } if stac::catalog::is_static(api));
@@ -975,6 +983,12 @@ fn assets_of(item: &stac::Item) -> AssetListing {
             "fromDocument": item.origin_reach == address::Reach::Public,
             "add": {"command": "stac.addAsset", "params": params},
         }));
+        // Said only when true: the connection tree signs an unsigned Azure asset of such an item.
+        if item.signs_with_planetary_computer()
+            && let Some(child) = listing.children.last_mut()
+        {
+            child["planetaryComputer"] = json!(true);
+        }
     }
     listing
 }
@@ -1027,6 +1041,19 @@ fn items(s: &mut Session, bytes: &[u8], origin: &address::Origin) -> Result<Foun
     }
     let truncated = next.is_some() || next_refused || matched.is_some_and(|m| m > list.len() as u64) || !losses.is_empty();
     Ok(Found { children, truncated, matched })
+}
+
+/// An XYZ tiles connection's one child: its tiles, added over the map's layers as a service's are
+/// (the connection is named in the add command by [`name_connection`], so its login reads them).
+fn tiles(c: &Connection) -> Found {
+    let vector = rustgis_map::tiles::TileKind::guess(&c.address) == rustgis_map::tiles::TileKind::Vector;
+    let params = json!({"url": c.address, "name": c.name, "overlay": true});
+    Found::new(vec![json!({
+        "key": "tiles",
+        "name": c.name,
+        "what": if vector { "vectorTiles" } else { "map" },
+        "add": {"command": "map.addTiles", "params": params},
+    })])
 }
 
 /// Buckets to browse, each a node.
@@ -1566,6 +1593,24 @@ mod tests {
             let found = super::item_file(&mut session, body.as_bytes(), &origin).unwrap();
             assert_eq!(found.children[0]["href"], href);
             assert_eq!(found.children[0]["fromDocument"], public);
+        }
+    }
+
+    /// Only an item read from the Planetary Computer's API is marked for the tree to sign (#3752).
+    #[test]
+    fn listed_assets_of_the_planetary_computers_items_are_marked_for_signing() {
+        use crate::render::rustgis_tiles::address::Origin;
+        let mut session = crate::Session::new(crate::Project::default());
+        let body = json!({"type":"Feature","id":"scene","geometry":null,"properties":{},
+            "assets":{"data":{"href":"https://acct.blob.core.windows.net/c/a.tif","roles":["data"]}},"links":[]})
+        .to_string();
+        for (requested, marked) in [
+            ("https://planetarycomputer.microsoft.com/api/stac/v1/collections/c/items/scene", true),
+            ("https://stac.overturemaps.org/item.json", false),
+        ] {
+            let origin = Origin::connected(requested, "93.184.216.34".parse().unwrap()).unwrap();
+            let found = super::item_file(&mut session, body.as_bytes(), &origin).unwrap();
+            assert_eq!(found.children[0].get("planetaryComputer"), marked.then_some(&json!(true)), "{requested}");
         }
     }
 

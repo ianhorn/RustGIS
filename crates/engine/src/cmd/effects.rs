@@ -1,8 +1,11 @@
 //! Style tab effects: blending, masking, swipe, raster rotation, display
-//! filters, point aggregation, and extrusion with face culling, lighting and shadows.
+//! filters, point aggregation (bins or a heat map), and extrusion with face culling, lighting and
+//! shadows.
 
 use rustgis_data::GeometryType;
-use rustgis_map::effects::{Aggregation, Blend, DisplayFilter, Extrusion, ValueMask};
+use rustgis_map::effects::{
+    Aggregation, Blend, Cluster, Displacement, DisplayFilter, DropShadow, Extrusion, HeatMap, OuterGlow, Placement, ValueMask,
+};
 use serde_json::{Value, json};
 
 use super::layer::with;
@@ -26,6 +29,372 @@ fn need_polygons(s: &Session) -> Option<&'static str> {
     }
 }
 
+/// The most rows [`weighs_nothing`] reads a field for: about 20 ms on the window's thread at
+/// most (measured: 17 ms for a million failed number parses), where it runs with
+/// `layer.aggregation`, a project's opening and a service refresh.
+pub(crate) const WEIGHT_ROWS_READ: usize = 1_000_000;
+
+/// The most rows an expression weight is worked out for by [`weighs_nothing`]: an expression
+/// costs more a row than reading a field.
+pub(crate) const WEIGHT_EXPRESSION_ROWS: usize = 100_000;
+
+/// What [`weighs_nothing`] finds of a heat map's weight; a weight is named quoted, for a message.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Weighing {
+    /// A row gives a number, or the weight isn't judged (a numeric field, an empty or new layer,
+    /// a layer read in place, a value only drawing gives).
+    Weighs,
+    /// No row gives a number: every point would weigh nothing and the map stay blank.
+    Nothing(String),
+    /// The weight, quoted, and the rows read: none of those gives a number, but the layer has
+    /// more ([`WEIGHT_ROWS_READ`] read for a field, [`WEIGHT_EXPRESSION_ROWS`] for an
+    /// expression), and a later row might, so it is said rather than refused.
+    Unchecked(String, usize),
+}
+
+/// What a heat map's weight `text` (parsed as `e`) gives on the layer `ds`.
+///
+/// - A bare field that isn't numeric is read: a text field of names or a date field weighs
+///   nothing; a text field holding numbers ("12") weighs; one whose values are all empty (a new
+///   field) isn't judged.
+/// - An expression is worked out row by row and weighs nothing when no row gives a number, null
+///   on every row included (`upper(label)` of a field of names), unless every field it reads is
+///   empty (new fields). One reading a value only drawing gives (`$scale`, `@row_number`, a
+///   series page's) isn't judged.
+///
+/// A layer read in place (the rows in view) isn't judged. The scan stops at the first number; on
+/// a layer with more rows than it reads, finding none is [`Weighing::Unchecked`].
+pub(crate) fn weighs_nothing(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset) -> Weighing {
+    judge_weight(text, e, ds, false)
+}
+
+/// As [`weighs_nothing`], for a service refresh: there a field whose values have all gone empty,
+/// or a layer left with no rows, weighs nothing too, where a field not filled in yet is left alone
+/// when a weight is set.
+pub(crate) fn weighs_nothing_after_refresh(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset) -> Weighing {
+    judge_weight(text, e, ds, true)
+}
+
+/// What is said of a weight [`Weighing::Unchecked`] names.
+pub(crate) fn unchecked_weight_note(layer: &str, named: &str, read: usize) -> crate::notice_text::NoticeText {
+    crate::notice_text::NoticeText::format(
+        "{layer}: heat map weight {weight} gives no number for the first {count} points (the rest of the layer isn't read for this), so the map may draw nothing; weigh by a numeric field or an expression of one",
+        [("layer", layer.to_string().into()), ("weight", named.to_string().into()), ("count", read.to_string().into())],
+    )
+}
+
+fn judge_weight(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset, empty_weighs_nothing: bool) -> Weighing {
+    use rustgis_data::query::Expr;
+    let rows = ds.features.len();
+    let quoted = |name: &str| format!("'{}'", name.trim());
+    let nothing = |named: String, limit: usize| if rows > limit { Weighing::Unchecked(named, limit) } else { Weighing::Nothing(named) };
+    if ds.windowed {
+        return Weighing::Weighs;
+    }
+    if rows == 0 {
+        return if empty_weighs_nothing { Weighing::Nothing(quoted(text)) } else { Weighing::Weighs };
+    }
+    if let Expr::Field(i) = *e {
+        let Some(f) = ds.fields.get(i).filter(|f| empty_weighs_nothing || !f.ty.is_numeric()) else { return Weighing::Weighs };
+        let mut values = ds.features.rows().take(WEIGHT_ROWS_READ).map(|r| r.value(i)).filter(|v| !v.is_null()).peekable();
+        // An empty field is taken as new, when the whole layer was read.
+        if values.peek().is_none() && !empty_weighs_nothing && rows <= WEIGHT_ROWS_READ {
+            return Weighing::Weighs;
+        }
+        return if values.any(|v| v.as_f64().is_some()) { Weighing::Weighs } else { nothing(quoted(&f.name), WEIGHT_ROWS_READ) };
+    }
+    if rustgis_data::query::reads_drawing_context(text) {
+        return Weighing::Weighs;
+    }
+    let env = rustgis_data::query::Env::default();
+    let mut any = false;
+    for row in 0..rows.min(WEIGHT_EXPRESSION_ROWS) {
+        let v = rustgis_data::query::value(e, ds, row, &env);
+        if v.as_f64().is_some() {
+            return Weighing::Weighs;
+        }
+        any |= !v.is_null();
+    }
+    // Null on every row is judged only when a field it reads holds a value: one reading new,
+    // empty fields isn't, as an empty field isn't.
+    let read: Vec<usize> = (0..ds.fields.len()).filter(|&i| rustgis_data::query::reads_field(e, i)).collect();
+    // Within the rows worked out: a field empty throughout them is taken as new, as an empty field is.
+    let filled = || {
+        empty_weighs_nothing
+            || read.is_empty()
+            || ds.features.rows().take(WEIGHT_EXPRESSION_ROWS).any(|r| read.iter().any(|&i| !r.value(i).is_null()))
+    };
+    // Past the rows worked out, fields empty throughout them aren't taken as new: said, unchecked.
+    if any || rows > WEIGHT_EXPRESSION_ROWS || filled() { nothing(quoted(text), WEIGHT_EXPRESSION_ROWS) } else { Weighing::Weighs }
+}
+
+/// A cluster setting from `layer.aggregation`'s keys, each left out keeping `c`'s (#882 piece 8c).
+fn cluster(p: &Value, mut c: Cluster) -> Result<Cluster, String> {
+    // Opened out of range (edited by hand): it starts from what it draws with.
+    (c.distance, c.size) = c.drawn();
+    let number = |k: &str| p.get(k).filter(|v| !v.is_null()).map(|v| v.as_f64().ok_or(format!("{k} is a number of points")));
+    if let Some(d) = number("distance") {
+        c.distance = d?;
+    }
+    if let Some(d) = number("symbolSize") {
+        c.size = d?;
+    }
+    let colour = |k: &str, v: &Value| v.as_str().and_then(rustgis_map::Rgba::from_hex).ok_or(format!("{k} must be #RRGGBB or #RRGGBBAA"));
+    match p.get("fill") {
+        None => {}
+        Some(Value::Null) => c.fill = None,
+        Some(v) => c.fill = Some(colour("fill", v)?),
+    }
+    match p.get("outline") {
+        None | Some(Value::Null) => {}
+        Some(v) => c.outline = colour("outline", v)?,
+    }
+    match p.get("count") {
+        None => {}
+        Some(Value::Null | Value::Bool(false)) => c.count = None,
+        Some(Value::Bool(true)) => c.count = c.count.or(Cluster::default().count),
+        Some(v) => {
+            c.count = Some(
+                colour("count", v).map_err(|_| "count is a colour (#RRGGBB or #RRGGBBAA), true, or false or null for none".to_string())?,
+            )
+        }
+    }
+    c.check()?;
+    Ok(c)
+}
+
+/// A displacement setting from `layer.aggregation`'s keys, each left out keeping `d`'s (#882
+/// piece 8c).
+fn displacement(p: &Value, mut d: Displacement) -> Result<Displacement, String> {
+    // Opened out of range (edited by hand): it starts from what it draws with.
+    (d.distance, d.ring_width, d.gap, d.centre_size) = d.drawn();
+    let number = |k: &str| p.get(k).filter(|v| !v.is_null()).map(|v| v.as_f64().ok_or(format!("{k} is a number of points")));
+    if let Some(v) = number("distance") {
+        d.distance = v?;
+    }
+    if let Some(v) = number("ringWidth") {
+        d.ring_width = v?;
+    }
+    if let Some(v) = number("gap") {
+        d.gap = v?;
+    }
+    if let Some(v) = number("centerSize") {
+        d.centre_size = v?;
+    }
+    match p.get("placement").filter(|v| !v.is_null()) {
+        None => {}
+        Some(v) => {
+            d.placement = match v.as_str() {
+                Some("ring") => Placement::Ring,
+                Some("rings") => Placement::Rings,
+                Some("grid") => Placement::Grid,
+                _ => return Err("placement is \"ring\", \"rings\" or \"grid\"".into()),
+            }
+        }
+    }
+    // A colour, true for the default's, or false or null for none.
+    let colour = |k: &str, v: &Value, default: Option<rustgis_map::Rgba>, current: Option<rustgis_map::Rgba>| match v {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(current.or(default)),
+        v => v
+            .as_str()
+            .and_then(rustgis_map::Rgba::from_hex)
+            .map(Some)
+            .ok_or(format!("{k} is a colour (#RRGGBB or #RRGGBBAA), true, or false or null for none")),
+    };
+    let start = Displacement::default();
+    if let Some(v) = p.get("ring") {
+        d.ring = colour("ring", v, start.ring, d.ring)?;
+    }
+    if let Some(v) = p.get("center") {
+        d.centre = colour("center", v, start.centre, d.centre)?;
+    }
+    if let Some(v) = p.get("centerOutline") {
+        d.centre_outline = colour("centerOutline", v, start.centre_outline, d.centre_outline)?;
+    }
+    d.check()?;
+    Ok(d)
+}
+
+/// The heat map `layer.aggregation` sets on layer `id`: `heat` (the layer's current one, else
+/// the default) with the keys `p` gives; and the weight, quoted, when it couldn't be checked
+/// against the whole layer ([`Weighing::Unchecked`]).
+fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<(HeatMap, Option<(String, usize)>), String> {
+    let mut unchecked = None;
+    // A heat map opened out of range (edited by hand) starts from what it draws with, so changing
+    // only its colours works and keeps those values.
+    (heat.radius, heat.max) = (heat.drawn_radius(), heat.drawn_max());
+    let was_metres = heat.metres;
+    match p.get("radiusUnit") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(u)) => match u.as_str() {
+            "points" => heat.metres = false,
+            "metres" | "meters" => heat.metres = true,
+            o => return Err(format!("unknown radiusUnit '{o}': points or metres")),
+        },
+        Some(_) => return Err("radiusUnit is \"points\" or \"metres\"".into()),
+    }
+    if let Some(v) = p.get("radius").filter(|v| !v.is_null()) {
+        heat.radius = v.as_f64().ok_or("radius is a number")?;
+    } else if heat.metres != was_metres {
+        // A new unit given alone: the default radius in that unit, not the old number in a new
+        // unit. The unit the heat map already has keeps its radius.
+        heat.radius = if heat.metres { 1000.0 } else { HeatMap::default().radius };
+    }
+    match p.get("weight") {
+        None => {}
+        Some(Value::Null) => heat.weight = None,
+        Some(Value::String(t)) if t.trim().is_empty() => heat.weight = None,
+        Some(Value::String(t)) => {
+            let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
+            let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
+            // A field it reads whose name another field shares ignoring case is refused, as other
+            // settings kept by a field's name are (#1955).
+            for (i, f) in ds.fields.iter().enumerate() {
+                if rustgis_data::query::reads_field(&e, i) {
+                    super::edit::kept_field(ds, &f.name, "a heat map's weight")?;
+                }
+            }
+            match weighs_nothing(t, &e, ds) {
+                Weighing::Weighs => {}
+                Weighing::Unchecked(named, read) => unchecked = Some((named, read)),
+                Weighing::Nothing(named) => {
+                    return Err(format!(
+                        "weight: {named} gives no number for any of the layer's {} points, so every point would weigh nothing; weigh by a numeric field or an expression of one",
+                        ds.features.len()
+                    ));
+                }
+            }
+            heat.weight = Some(t.trim().to_string());
+        }
+        Some(_) => return Err("weight is a numeric field's name or an expression, or null".into()),
+    }
+    match p.get("max") {
+        None => {}
+        Some(Value::Null) => heat.max = None,
+        Some(v) => heat.max = Some(v.as_f64().ok_or("max is a number above 0, or null")?),
+    }
+    match p.get("ramp") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(name)) => heat.ramp = s.ramp(name)?,
+        Some(_) => return Err("ramp is a colour ramp's name".into()),
+    }
+    heat.check()?;
+    Ok((heat, unchecked))
+}
+
+/// A vector layer's drop shadow or outer glow (#3734), as `layer.shadow` and `layer.glow` set it.
+trait Beneath: Copy + Default + PartialEq {
+    /// What a message calls it (with its article), and the key the command answers with.
+    const NAME: &'static str;
+    const KEY: &'static str;
+    /// The keys that set it, as `layer.shadow` and `layer.glow` list them.
+    const KEYS: &'static [&'static str];
+    fn of(l: &rustgis_map::Layer) -> Option<Self>;
+    fn put(l: &mut rustgis_map::Layer, v: Option<Self>);
+    /// Its numbers, by the keys that set them.
+    fn numbers(&mut self) -> Vec<(&'static str, &mut f64)>;
+    fn color(&mut self) -> &mut rustgis_map::Rgba;
+    fn drawn(&self) -> Self;
+    fn check(&self) -> Result<(), String>;
+    /// As the command takes it.
+    fn json(mut self) -> Value {
+        let mut v = json!({});
+        for (k, n) in self.numbers() {
+            v[k] = json!(*n);
+        }
+        v["color"] = json!(self.color().hex());
+        v
+    }
+}
+
+impl Beneath for DropShadow {
+    const NAME: &'static str = "a drop shadow";
+    const KEY: &'static str = "shadow";
+    const KEYS: &'static [&'static str] = &["dx", "dy", "blur", "color", "opacity"];
+    fn of(l: &rustgis_map::Layer) -> Option<Self> {
+        l.shadow
+    }
+    fn put(l: &mut rustgis_map::Layer, v: Option<Self>) {
+        l.shadow = v;
+    }
+    fn numbers(&mut self) -> Vec<(&'static str, &mut f64)> {
+        vec![("dx", &mut self.dx), ("dy", &mut self.dy), ("blur", &mut self.blur), ("opacity", &mut self.opacity)]
+    }
+    fn color(&mut self) -> &mut rustgis_map::Rgba {
+        &mut self.color
+    }
+    fn drawn(&self) -> Self {
+        DropShadow::drawn(self)
+    }
+    fn check(&self) -> Result<(), String> {
+        DropShadow::check(self)
+    }
+}
+
+impl Beneath for OuterGlow {
+    const NAME: &'static str = "an outer glow";
+    const KEY: &'static str = "glow";
+    const KEYS: &'static [&'static str] = &["spread", "blur", "color", "opacity"];
+    fn of(l: &rustgis_map::Layer) -> Option<Self> {
+        l.glow
+    }
+    fn put(l: &mut rustgis_map::Layer, v: Option<Self>) {
+        l.glow = v;
+    }
+    fn numbers(&mut self) -> Vec<(&'static str, &mut f64)> {
+        vec![("spread", &mut self.spread), ("blur", &mut self.blur), ("opacity", &mut self.opacity)]
+    }
+    fn color(&mut self) -> &mut rustgis_map::Rgba {
+        &mut self.color
+    }
+    fn drawn(&self) -> Self {
+        OuterGlow::drawn(self)
+    }
+    fn check(&self) -> Result<(), String> {
+        OuterGlow::check(self)
+    }
+}
+
+/// `layer.shadow` and `layer.glow` (#3734): sets, changes or removes a vector layer's drop shadow
+/// or outer glow. A key left out or null keeps the current value (the default when it has none).
+/// A value out of range or of the wrong type is refused, changing nothing. A raster layer takes
+/// only `"off": true`, which clears one saved with it (one it doesn't draw).
+fn set_beneath<E: Beneath>(s: &mut Session, p: &Value) -> CmdResult {
+    let id = s.layer_id(p)?;
+    let layer = s.map().layer(id).ok_or("no such layer")?;
+    let off = match p.get("off") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("off is true or false".into()),
+    };
+    if layer.is_raster() && !off {
+        return Err(format!("{} is cast by feature layers, not rasters (\"off\": true clears one saved with a raster)", E::NAME));
+    }
+    // A value opened out of range (edited by hand) starts from what it draws with.
+    let mut effect = E::of(layer).map(|d| d.drawn()).unwrap_or_default();
+    if off {
+        let given: Vec<&str> = E::KEYS.iter().copied().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).collect();
+        if !given.is_empty() {
+            return Err(format!("{} can't be given with \"off\": true", given.join(", ")));
+        }
+        with(s, p, |l| E::put(l, None))?;
+        return Ok(json!({E::KEY: null}));
+    }
+    for (key, value) in effect.numbers() {
+        match p.get(key) {
+            None | Some(Value::Null) => {}
+            Some(_) => *value = f(p, key).ok_or_else(|| format!("{key} is a number"))?,
+        }
+    }
+    if let Some(Some(c)) = super::opaque_color(p, "color")? {
+        *effect.color() = c;
+    }
+    effect.check()?;
+    with(s, p, |l| E::put(l, Some(effect)))?;
+    Ok(json!({E::KEY: effect.json()}))
+}
+
 pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.blend", "Layer Blend", "Style › Effects", |s, p| {
@@ -37,6 +406,20 @@ pub fn commands() -> Vec<C> {
         .effects(crate::policy::Effects::NONE)
         .when(need_layer)
         .params(r#"{"layer"?, "mode": "normal"|"multiply"|"screen"|"overlay"|"darken"|"lighten"|"difference"}"#),
+        C::new("layer.shadow", "Drop Shadow", "Style › Effects", set_beneath::<DropShadow>)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .when(need_layer)
+            .params(
+                r##"{"layer"?, "dx"?: points across, -100 to 100 (default 1), "dy"?: points down, -100 to 100 (default 1.5), "blur"?: points the edge spreads, 0 to 50 (default 2; 0: a hard edge), "color"?: "#RRGGBB" (default black), "opacity"?: 0 to 1 (default 0.5), "off"?: bool} (a soft shadow drawn under a vector layer, cast by its features, not its labels; a key left out or null keeps the layer's shadow's value, or the default when it has none; "off": true removes the shadow and takes no other key; a raster layer takes only that)"##,
+            ),
+        C::new("layer.glow", "Outer Glow", "Style › Effects", set_beneath::<OuterGlow>)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .when(need_layer)
+            .params(
+                r##"{"layer"?, "spread"?: points the features are widened by before the blur, 0 to 50 (default 1), "blur"?: points the edge spreads, 0 to 50 (default 3; 0: a hard edge), "color"?: "#RRGGBB" (default white), "opacity"?: 0 to 1 (default 0.9), "off"?: bool} (a soft glow drawn round a vector layer, under it and over its drop shadow, cast by its features, not its labels; a key left out or null keeps the layer's glow's value, or the default when it has none; "off": true removes the glow and takes no other key; a raster layer takes only that)"##,
+            ),
         C::new("layer.mask", "Masking", "Style › Drawing", |s, p| {
             let id = s.layer_id(p)?;
             let (mask, values) = mask_of(s, p, id)?;
@@ -89,14 +472,68 @@ pub fn commands() -> Vec<C> {
             if s.map().layer(id).map(|l| l.geometry_type()) != Some(GeometryType::Point) {
                 return Err("aggregation bins point layers".into());
             }
+            let current = s.map().layer(id).and_then(|l| l.aggregation.clone());
+            if p.get("shape").is_some_and(|v| !v.is_null() && !v.is_string()) {
+                return Err("shape is \"hexagon\", \"square\", \"heatmap\", \"cluster\", \"displacement\" or \"none\"".into());
+            }
+            // A key the chosen shape doesn't take is refused, changing nothing.
+            let given = |keys: &[&'static str]| keys.iter().copied().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).collect::<Vec<_>>();
+            const HEAT: [&str; 5] = ["radius", "radiusUnit", "weight", "max", "ramp"];
+            // Clusters' own keys, displacement's own, and the distance both take.
+            const CLUSTER: [&str; 4] = ["symbolSize", "fill", "outline", "count"];
+            const DISPLACE: [&str; 7] = ["placement", "ring", "ringWidth", "gap", "center", "centerSize", "centerOutline"];
+            const DISTANCE: [&str; 1] = ["distance"];
+            let (wrong, shape) = match ps(p, "shape") {
+                Some("heatmap") => (given(&[&["size"][..], &CLUSTER, &DISPLACE, &DISTANCE].concat()), "a heat map doesn't"),
+                Some("hexagon" | "square") => (given(&[&HEAT[..], &CLUSTER, &DISPLACE, &DISTANCE].concat()), "bins don't"),
+                Some("cluster") => (given(&[&["size"][..], &HEAT, &DISPLACE].concat()), "clusters don't"),
+                Some("displacement") => (given(&[&["size"][..], &HEAT, &CLUSTER].concat()), "displacement doesn't"),
+                // Aggregation off (or "shape" left out, which turns it off) takes no heat map,
+                // cluster or displacement key. `size` stays ignored there: the menu sent it with
+                // "none" before heat maps, so saved steps and scripts carry it.
+                Some("none") | None => (given(&[&HEAT[..], &CLUSTER, &DISPLACE, &DISTANCE].concat()), "no aggregation doesn't"),
+                _ => (Vec::new(), ""),
+            };
+            if !wrong.is_empty() {
+                let (is, it) = if wrong.len() == 1 { ("is", "it") } else { ("are", "them") };
+                return Err(format!("{} {is} for another shape: {shape} take {it}", wrong.join(", ")));
+            }
+            let mut unchecked = None;
             let agg = match ps(p, "shape") {
                 None | Some("none") => None,
-                Some(sh @ ("hexagon" | "square")) => {
-                    Some(Aggregation { hexagons: sh == "hexagon", size: f(p, "size").unwrap_or(24.0).clamp(4.0, 400.0) })
+                Some(sh @ ("hexagon" | "square")) => Some(Aggregation::bins(sh == "hexagon", f(p, "size").unwrap_or(24.0).clamp(4.0, 400.0))),
+                Some("heatmap") => {
+                    let heat;
+                    (heat, unchecked) = heat_map(s, p, id, current.as_ref().and_then(|a| a.heat.clone()).unwrap_or_default())?;
+                    let (hexagons, size) = current.as_ref().map_or((true, 24.0), |a| (a.hexagons, a.size));
+                    Some(Aggregation { heat: Some(heat), ..Aggregation::bins(hexagons, size) })
                 }
-                Some(o) => return Err(format!("unknown bin shape '{o}'")),
+                Some("cluster") => {
+                    // From the displaced points' distance when switching from them, as the other way.
+                    let from_displaced = |d: &Displacement| Cluster { distance: d.distance, ..Cluster::default() };
+                    let start = current.as_ref().and_then(|a| a.cluster.clone().or_else(|| a.displacement.as_ref().map(from_displaced)));
+                    let start = start.unwrap_or_default();
+                    let (hexagons, size) = current.as_ref().map_or((true, 24.0), |a| (a.hexagons, a.size));
+                    Some(Aggregation { cluster: Some(cluster(p, start)?), ..Aggregation::bins(hexagons, size) })
+                }
+                Some("displacement") => {
+                    // From the clusters' distance when switching from them, as QGIS keeps it.
+                    let start = current.as_ref().and_then(|a| {
+                        a.displacement
+                            .clone()
+                            .or_else(|| a.cluster.as_ref().map(|c| Displacement { distance: c.distance, ..Displacement::default() }))
+                    });
+                    let (hexagons, size) = current.as_ref().map_or((true, 24.0), |a| (a.hexagons, a.size));
+                    let next = displacement(p, start.unwrap_or_default())?;
+                    Some(Aggregation { displacement: Some(next), ..Aggregation::bins(hexagons, size) })
+                }
+                Some(o) => return Err(format!("unknown aggregation shape '{o}'")),
             };
             let r = with(s, p, |l| l.aggregation = agg)?;
+            if let Some((named, read)) = unchecked {
+                let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+                s.notify_text(unchecked_weight_note(&layer, &named, read), false);
+            }
             super::diagram::hidden_notice(s, id);
             super::layer::size_hidden_notice(s, id);
             Ok(r)
@@ -104,7 +541,9 @@ pub fn commands() -> Vec<C> {
         .roles(&[])
         .effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "shape": "hexagon"|"square"|"none", "size"?: points}"#),
+        .params(
+            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"cluster"|"displacement"|"none", "size"?: points (bins: 4 to 400, default 24), "distance"?: points (cluster and displacement: how near on the page a point must lie to a group's first point, across and down, to join it; 1 to 200, default 11.3, QGIS's 3 mm), "placement"?: "ring"|"rings"|"grid" (displacement: a group's points on one ring around its middle, on rings around its center symbol, or on a grid; default "ring"), "ring"?: colour|bool|null (displacement: the ring's, or a grid's lines', colour, default #7d7d7d; true: shown, in that colour when it was off; false or null: none), "ringWidth"?: points (displacement: 0 to 20, default 1.5, QGIS's 0.4 mm), "gap"?: points (displacement: more room between the middle and the ring, or between a grid's places; 0 to 100, default 0), "center"?: colour|bool|null (displacement: the center symbol's fill, a circle at the group's middle, default red; true: shown, in red when it was off; false or null: none), "centerSize"?: points (displacement: the center symbol's diameter, 0 to 100, default 7.6, QGIS's 2 mm), "centerOutline"?: colour|bool|null (displacement: the center symbol's outline, default #232323; true: shown, dark grey when it was off; false or null: none, and a center clear with none draws nothing but keeps its room), "symbolSize"?: points (cluster: its circle's diameter; 4 to 100, default 15.1, QGIS's 4 mm), "fill"?: colour|null (cluster: its circle's fill; null: its points' own colour where they all have one, else the layer's first symbol's), "outline"?: colour (cluster: its circle's outline, default #232323), "count"?: colour|bool|null (cluster: the colour the number of its points is written in, default white; false or null: none), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a weight that gives no number for any point is refused (said instead on a layer too large to read whole); a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap, cluster and displacement: a key left out keeps the layer's current setting (displacement switched to from clusters starts from their distance), except that "radiusUnit" given without "radius" and changing the unit takes that unit's default radius (20 points or 1000 metres), and a stored value out of range (a file edited by hand) is saved as drawn: a radius, distance, symbolSize, ringWidth, gap or centerSize held to its range, a maximum not above 0 as null; "shape" left out removes the aggregation; a key of another shape (bins' "size", a heat map's, clusters' or displacement's keys, which "none" or no "shape" doesn't take either), given other than null, is refused)"#,
+        ),
         C::new("layer.extrusion", "Layer Extrusion", "Style › Extrusion", extrusion)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)

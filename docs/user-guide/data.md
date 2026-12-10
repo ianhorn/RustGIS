@@ -28,8 +28,9 @@ Formats](data-formats.md).
 | ASCII grid (`.asc`, with an optional `.prj`) | Yes | No |
 | GRIB editions 1 and 2, simple packing and GRIB2's complex packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
+| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (desktop, command line and Python, by path) | No |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
-| PDF pages: GeoPDFs placed by their coordinates, other pages as scans | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
+| PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | Through GDAL: JPEG 2000, ERDAS Imagine, NetCDF, HDF, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
 | Web tiles: XYZ/TMS/WMS rasters, Mapbox Vector Tiles, MapLibre styles, PMTiles and MBTiles archives | Yes | Yes (Imagery › Create Hosted Imagery) |
 | RustGIS project (`.rgis`; older `.rgisx` files open too) | Yes | Yes |
@@ -167,16 +168,28 @@ and **Data › Layer Templates** adds empty layers with ready-made schemas to dr
 Dates and date-times remain typed when reading Shapefile, GeoPackage, GeoParquet, local
 FlatGeobuf, FileGDB, workbook date cells and GPX timestamps. Ordinary spreadsheet text that
 looks like a date stays text. A workbook column mixing date cells with ordinary text is read
-entirely as text; clean that column in the workbook before using date operations.
+entirely as text; clean that column in the workbook before using date operations. Empty cells and
+`<Null>` cells don't count as text there: they are read as empty values.
 Invalid dates become empty values with a notice naming the fields
 and counting the values; dates cover years 1–9999. Fractional seconds are kept to microseconds:
-digits past the sixth (nanosecond timestamps in Parquet, text read from a GeoPackage or FlatGeobuf, or
-converted by Convert Field) are rounded to the nearest microsecond, and a read says how many values it
-rounded and in which fields. Text typed in, kept in a project, read from GPX or compared in a
-where clause isn't rounded: with more digits than that it isn't a date. Floating-point serial dates in workbooks and FileGDB are rounded
-the same way, with a notice when rounding is needed. A workbook's 1900-02-29 (serial 60, a day
+digits past the sixth (nanosecond timestamps in Parquet, text read from a GeoPackage, FlatGeobuf,
+GPX timestamps or workbook date cells, or converted by Convert Field) are rounded to the nearest
+microsecond, and a read says how many values it rounded and in which fields. Text typed in, kept in a
+project or compared in a where clause isn't rounded: with more digits than that it isn't a date.
+Floating-point serial dates in workbooks and FileGDB are rounded the same way, with a notice only
+when the serial holds more than a microsecond can say (a whole minute or second isn't reported).
+A FileGDB serial is a binary number: it counts as holding no more than its microsecond when it is
+the nearest such number to it, or what a program computes for it (days plus the day's fraction,
+or seconds or milliseconds since 1970 turned into days). A workbook's serial may also be the
+number's 15-digit text, which holds a time to only a few microseconds: a whole second or
+millisecond written that way reads as itself, not the nearest microsecond, so a time stored to the
+microsecond near a whole second or millisecond may read as that second or millisecond, without a
+notice. How near depends on the day: about 4 microseconds before 2173, up to about 43 to the year
+4637, and up to about 432 after. A workbook's 1900-02-29 (serial 60, a day
 that never existed) is read as empty and counted, in a column of dates or any other.
-Times without a day stay text; Parquet clocks retain `Z` when declared UTC.
+Times without a day stay text. In a workbook of the 1904 date system, though, a time-only cell
+reads as a date-time on 1904-01-01: the reader can't tell a time format from a date format there.
+Parquet clocks retain `Z` when declared UTC.
 
 GeoParquet exports use native dates and microsecond timestamps. Zoned date-times are written
 as UTC instants, with a notice when their displayed offsets change; unzoned times stay unzoned.
@@ -304,8 +317,30 @@ code-only identifiers and GeoTIFF's coordinate transformation 17 don't name the 
 nothing. The datum's ellipsoid is retained for datum transformations and
 exported coordinate system definitions.
 
-Shapefile text uses a supported `.cpg` encoding, otherwise the `.dbf` code page, with UTF-8 as
-the fallback. Keep the sidecar files together. A shape with a coordinate that isn't a number (NaN,
+For a loose Shapefile on the desktop, enter a **dBASE encoding** in the Add Data dialog to
+override the file's encoding. Leave it blank to use the file metadata. The `encoding` command
+parameter also works for standalone dBASE tables and Shapefiles or dBASE tables inside a ZIP.
+For example, add a Japanese Shapefile without encoding metadata using
+`layer.addData {"path":"places.shp","encoding":932}` or Python
+`project.add_data("places.shp", encoding="Shift_JIS")`. For a browser upload, pass `encoding`
+to `layer.addDataBytes` with the dBASE file or zipped Shapefile. For a web address, use
+`layer.addUrl {"url":"https://example.org/places.dbf","encoding":932}`. An app completing a
+download can pass the same option to `layer.addDownload`. Saved projects keep the choice.
+
+Without an override, Shapefile text uses a supported `.cpg` encoding, otherwise the `.dbf` code page, with UTF-8 as
+the fallback. Keep the sidecar files together. RustGIS does not decode using `.cst`. When neither
+a usable `.cpg` nor a supported DBF language driver declares the encoding, an accompanying
+`.cst` produces an advisory: if you trust its encoding label, write that label to a
+same-basename `.cpg` (replacing an unusable declaration if present) and reopen the data, or
+confirm the encoding with the provider. This applies to local whole and streamed Shapefiles,
+standalone DBF files, ZIP members, and loose files
+picked together in the browser or phone app. Encoding selection does not read CST contents.
+Loose URL imports do not probe for CST; a downloaded ZIP can report it from the member names.
+This is an informational reminder about
+unused metadata, including for ASCII-only text, rather than a report of changed or lost values.
+The advisory changes no decoded values, saved project data, sync tracking or Publish behavior.
+
+A shape with a coordinate that isn't a number (NaN,
 which some programs write for an empty point, or an infinity) has no place: its feature keeps its
 attributes without geometry, and a notice says how many (a large Shapefile read in place on the
 desktop leaves the whole record out, counted with its unreadable shapes). A project, project package or map package is never saved with such a
@@ -326,7 +361,7 @@ fields, calculates field [expressions](expressions.md) and opens **Calculate Geo
 The geometry calculator fills a new double field or an existing numeric field with area,
 perimeter, length or point X/Y, for all or selected features. Point coordinates can be WGS 84
 degrees or a supported projected EPSG system's units. Areas, perimeters and lengths measure on
-the WGS 84 ellipsoid; how full-turn rings (globe-wide bands) and rings split at the antimeridian
+the WGS 84 ellipsoid, or planar in a projected system given as `epsg` (see [Editing](editing.md)); how full-turn rings (globe-wide bands) and rings split at the antimeridian
 are measured, and the exception for polar rings, are under
 [Geoprocessing](analysis.md#geoprocessing-tools).
 See [Editing](editing.md) for field
@@ -938,6 +973,22 @@ rustgis-cli run --cmd 'layer.addData={"path":"stores.csv"}' --cmd 'layer.geocode
 The addresses are sent to the geocoder's server, so the [AI Assistant](assistant.md) asks before
 it geocodes, and plugins need the network permission.
 
+## Read an area from a web file
+
+In **Home › Add › Add Data › From URL…**, enter the address of an indexed FlatGeobuf or a
+GeoParquet with a bbox covering. To load an ordinary vector layer for analysis or editing,
+fill in **Area** with four comma-separated coordinates in the file's coordinate system.
+RustGIS fetches byte ranges from the server and keeps whole features whose bounds touch the box.
+Use a smaller box if the read exceeds its feature or memory limit. If the server cannot serve
+byte ranges or the file lacks a spatial index or covering, RustGIS tries a bounded whole
+download and then reads the box. The notice tells you when it downloaded the whole file.
+
+The CLI, Python and command tools take the same coordinates in `layer.addUrl` as
+`"bbox": [minX, minY, maxX, maxY]`. With a vector box, `"where": "kind = 2"` uses the
+same expression language as Definition Query and filters rows before the feature limit.
+Leave out the box to open the file for drawing by view. In the desktop app, a task, notebook or script
+step can't wait for an area read: add the area on its own first, then run the steps.
+
 ## S3 buckets
 
 An `s3://bucket/key` address works wherever data is added by its address: **Home › Add › Add Data ›
@@ -1019,6 +1070,14 @@ keys from a profile or the environment are used only with AWS or the profile's o
 `endpoint_url`. In the web app, the bucket's CORS rules must allow the page's origin (and, for a
 private bucket, the `Authorization` and `x-amz-*` headers). The [AI Assistant](assistant.md) asks
 before it connects or lists; plugins can't connect, and need the network permission to list.
+A read the Assistant, an agent, a plugin or an imported item starts is never signed with your
+connections that serve a bucket or an endpoint by themselves (the ones with no saved login), unless
+that command was approved for connections and accounts: it goes out without your connection's
+signature, as a read of a public bucket does. A bare `s3://` address is then read from AWS, even for
+a bucket you connected at another endpoint (a MinIO bucket): use the endpoint's web address to read
+that one. This stops S3 signing only: a service sign-in (Earthdata Login, Copernicus Data Space or
+ArcGIS) still sends its token to its own hosts, and an address bound to a saved connection is still
+read through that connection.
 
 ## Data Sources
 
@@ -1048,11 +1107,12 @@ Data Sources** also opens it) gathers the places data comes from:
   service layer or a STAC collection, **Add With Options…** opens the database, service or STAC
   add dialog on it; on a connection, it opens the kind's add dialog. Right-click a connection to
   edit, test, duplicate, copy its address or remove it.
-- **Library**: well-known public sources: OpenStreetMap tiles, EOX Sentinel-2 cloudless and
-  NASA GIBS (WMTS), USGS imagery, topographic and hydrography maps (ArcGIS), GEBCO bathymetry
-  (WMS), swisstopo's maps and imagery (geo.admin.ch) as WMTS tiles and as a WMS (most of its
-  layers answer Identify), Earth Search and Planetary Computer (STAC), and the Natural Earth
-  sample layers.
+- **Library**: well-known public sources: OpenStreetMap tiles, EOX Sentinel-2 cloudless
+  mosaics (2016 as ready tiles under CC BY 4.0; the latest year for non-commercial use only,
+  and the WMTS service), NASA GIBS (WMTS), USGS imagery, topographic and hydrography maps
+  (ArcGIS), GEBCO bathymetry (WMS), swisstopo's maps and imagery (geo.admin.ch) as WMTS tiles
+  and as a WMS (most of its layers answer Identify), Earth Search and Planetary Computer (STAC),
+  and the Natural Earth sample layers.
 
 A click on a file, a web address, a tile layer or a sample adds it at once. The lists are kept
 with the app's preferences, never in a project. They hold no secrets: a web address loses its
@@ -1189,8 +1249,17 @@ fetches one tile instead of requesting capabilities: `0/0/0`, or `1/0/0` for a q
 the root tile has an empty key. A missing tile (HTTP 404 or an empty response) is not a pass:
 check the URL and the layer's zoom range. A direct `connection.test` returns
 `result: {kind: "xyz", tile: [z,x,y], status: "received"|"missing"}`; a probe returns `fetch`
-and the sample's `tile: {zoom, vector}`. **Test** does not add a layer. Use
-**Home › Add › Basemap › Add Tile Layer…** (`map.addTiles`) to add the template to the map.
+and the sample's `tile: {zoom, vector}`. **Test** does not add a layer.
+
+An **XYZ tiles** connection (kind `xyz`) keeps a tile template and its login. A
+**Web service (detected)** address that is a tile template is saved as one, and its address must
+be a template the test recognises. Click it in **Connections** to add its tiles to the map over
+your layers, read with its login (log in first when it has one); it lists one entry, its tiles,
+which double-click or right-click › **Add** adds too. `connection.browse` lists that entry without
+reading anything, with `map.addTiles {url, name, overlay, connection}` as its `add`. A connection
+of another web kind whose address is a tile template, such as one saved before this kind existed,
+browses the same way. **Home › Add › Basemap › Add Tile Layer…** (`map.addTiles`) still adds a
+template without saving it.
 An API key embedded in a `;key=…` path component is saved as typed, not in the credential
 store. If the provider supports a query or header login, keep the key out of the address and
 use the connection's login instead.
@@ -1565,9 +1634,27 @@ as below.
 Geoprocessing tools, other exports and
 **Load All Features** read the whole source. A GeoPackage, FlatGeobuf or GeoParquet file, or a
 Shapefile read in place, is read a chunk at a time, with no limit on its feature count, up to
-4 GiB of features in memory (1 GiB in the web app). Other sources (a large GeoJSON read in
-place, LAS/LAZ, databases, a file by its web address) are read at once, up to 2 million features
-(500,000 in the web app; a source that doesn't report its feature count must have fewer than
+a budget for the features in memory. On the desktop, **Automatic** plans for up to a quarter of
+the computer's memory, between 256 MiB and 4 GiB, taking into account what RustGIS already holds
+and how much memory is free. If total memory is unknown, Automatic uses 4 GiB on the desktop and
+1 GiB in the web app.
+
+Use **Settings › Performance › Whole-Read Memory** to set a custom cap in MiB for subsequent
+reads. On the desktop a custom cap can go past Automatic's quarter: it is given up to
+three-quarters of the computer's memory, less what RustGIS already holds, and no more than is
+free less a margin, so the last quarter stays for drawing and the window. A cap of 256 MiB or
+less is always given in full, and a larger one never gets less than 256 MiB. When the cap is
+more than RustGIS can give, it says so when you set it, and a read it refuses names the smaller
+budget. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
+caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
+app's settings.
+For a command-line invocation, use `--read-budget-mib N`. In Python use
+`rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
+The Python setting applies to the whole process. Use `mib=None` to restore Automatic, or
+`s.run("gp.readBudget")` to see the current setting and budget.
+
+Other sources (a large GeoJSON read in place, LAS/LAZ, databases, a file by its web address)
+are read at once, up to 2 million features (500,000 in the web app; a source that doesn't report its feature count must have fewer than
 that, since a read that reaches the limit is refused). A source past its limit, memory or
 count, is refused rather than processed as a sample, and these limits also apply to a file added
 without streaming (`layer.addData` with `"stream": false`) or given to a geoprocessing tool as a
@@ -1630,8 +1717,18 @@ Add a GeoTIFF or an ASCII grid with **Add Data**, by dropping it on the window, 
 by picking it. Local ASCII grids can be up to 1 GiB; ASCII-grid uploads are limited to 256 MiB in the web app.
 A TIFF or PNG without coordinates opens as a scan to place with **Georeference**; see
 [Supported Data Formats](data-formats.md). An ASCII grid takes its coordinate system from a `.prj`
-file next to it (as a Shapefile does); otherwise, and always for uploads, it must be in
-longitude/latitude degrees, and is read as WGS 84 with a notice. On the desktop, a GDAL `.aux.xml` file next to a raster (`dem.tif.aux.xml`
+file next to it (as a Shapefile does), or from the `crs` parameter of `layer.addData`,
+`layer.addDataBytes` or `layer.addUrl`. An explicit `crs` takes precedence over a `.prj` and is
+kept when the project reopens. Without either, coordinates must fit longitude/latitude degrees
+and are read as WGS 84 with a notice; coordinates outside those degrees are refused. ASCII-grid URLs can
+omit a file extension: the header identifies the format. For example:
+
+```bash
+rustgis-cli run --cmd 'layer.addUrl={"url":"https://example.org/coverage","crs":"EPSG:2180"}'
+```
+
+Desktop file, upload and download reads use the background read queue and can be cancelled.
+On the desktop, a GDAL `.aux.xml` file next to a raster (`dem.tif.aux.xml`
 or `dem.aux.xml`) names its bands from their descriptions, gives the no-data value when the file
 has none, and supplies the band statistics when only an overview of the raster is read. Its
 category names (GDAL's `SetCategoryNames`, one per value) label the classes in the legend of a
@@ -1641,6 +1738,33 @@ of value ranges isn't read, and is said). The band
 descriptions GDAL and rasterio write inside a GeoTIFF (its `GDAL_METADATA` tag) name its bands
 too, a sidecar's taking precedence; a table's names don't replace class names the GeoTIFF itself
 gives, or the sidecar's category names, and a table left unread that way is said.
+A band's scale and offset (GDAL's `scale` and `offset` items in the GeoTIFF's metadata, or
+`<Scale>` and `<Offset>` in its sidecar, which takes precedence) are applied as the raster is read:
+each value becomes `stored × scale + offset`, in the units the file says it means (WaPOR's
+evapotranspiration, stored in tenths of a millimetre, reads as millimetres), and the raster is
+`Float32`. Cells holding the no-data value keep it, and a value scaling takes onto it, or past the
+range of 32-bit floats, has no value and is said. A band whose values are classes or a colour
+table's indexes, every band of a raster with an alpha band, and a scale of 0 or one that isn't a
+number keep their stored values, and that is said. `"scaled": false` on Add Data and
+`layer.addUrl` keeps the stored values. A raster read in place (a cloud-optimised GeoTIFF by its
+address, a large tiled GeoTIFF on this computer) is scaled too: its overview, the map, identify,
+spectral profiles and the tools that read its file all give the values in physical units, and a
+window of one (`"bbox"`) is scaled as well. A raster from a web service (Add Service Layer: a
+GeoTIFF answer or a WCS coverage) and a raster a geoprocessing tool, a GeoLibre tool or a plugin
+makes are scaled in the same way; `"scaled": false` on `service.add` keeps a service's stored values.
+A dated series and a data cube's file, drawn as tile layers, keep their stored values and say so,
+unless `"scaled": true` on Add Data or `layer.addUrl` asks for physical units: the map then draws
+their values scaled, and their stretch and a `range` given with it are in those units. Tile layers
+have no identify. The `map.setTiles` command switches one with `"scaled"`, putting its
+fixed range in the new units. Without a `range` given, that is refused, saying why, when its bands
+shown are scaled differently, its scale is negative, its dates are files of their own (each may
+have its own scale) or its file's header isn't read yet; a `range` given with `"scaled"` is taken
+as is. A layer on the stretch read from its file switches always. A project saved with one drawn
+in physical units requires `raster-scaled`. Embeddings keep their stored values, since they are
+dequantised from them. A raster in a project saved before RustGIS
+applied scales (to a raster read in place, before it applied them to those) opens as it was, with
+its stored values. A Zarr store's CF
+`scale_factor` and `add_offset` are applied as it is read, as before, whatever `"scaled"` says.
 Exporting a raster opened from an overview writes that overview; the results of adding and of
 exporting it (`layer.addData`, `share.exportRaster`) give the full size as `overviewOf`, so scripts
 and the MCP server see it too. A GeoTIFF read in place that is added before its overview is in
@@ -1688,10 +1812,41 @@ so reading it takes as long as decoding the whole file once. A cloud-optimised G
 web address is read in place instead, a tile at a time (see [Files on the
 web](data-formats.md#files-on-the-web)).
 
-On the desktop, a tiled GeoTIFF on this computer too large to hold, with overviews, is read in
-place too: the map draws the part in view at the level it needs. Commands that make a raster from
-it read the file again as they run. **Clip** by an extent reads only the part under the extent,
-at the file's full resolution when that part fits. **Indices**, **Raster Functions** (band math,
+For a remote GeoTIFF read in place (HTTP or S3), RustGIS keeps the strong ETag from the GET
+response that reads the TIFF header, or Last-Modified when there is no strong ETag, and compares
+it with later range responses.
+If that validator changes or disappears, the read fails. Add the raster's web address again
+with **Add Data**, then run the query again. If it was added through a saved S3 connection,
+browse that same connection and add the object again. Cached headers share one revalidation at
+most every five seconds, so repeated draws do not each make a request. Ordinary network failures
+during a probe leave the cached snapshot available; a refused login does not. Data ranges still
+check their own responses.
+Decoded tiles belong to the header that read them, so a new header cannot reuse an old version's
+tiles. Last-Modified can detect changes only at the server's timestamp resolution.
+When neither validator is supplied, reading continues without a version consistency check.
+In the browser, ETag is visible only if the server exposes it with
+`Access-Control-Expose-Headers`; a hidden header is treated as absent. Use a versioned or
+immutable object address when the server cannot expose a validator.
+
+On the desktop, a large tiled GeoTIFF with usable overviews opens in place. The map draws tiles
+from the part in view while the overview loads in the background. Cancel in the status bar stops
+the overview read. The map can still draw source tiles within its cache budget.
+
+In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
+`"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
+Add Data dialog, the Assistant, MCP clients attached to the app and plugins. The command line,
+Python and standalone MCP wait and return the completed size. Identify reports a pending
+overview when it can locate the point in the raster. Run Identify again once the overview is
+ready to get the full-resolution values. After Cancel or an overview read failure, use
+**Reload Data** on a linked local raster—or add the remote address again for a remote COG—before
+running Identify or a spectral query on that layer. Reloading a linked local raster waits for its
+overview to finish before drawing the layer again.
+
+Commands that make a raster from a GeoTIFF read in place require the layer's overview to be ready
+before they reread the file as they run: wait for a pending overview to finish, or after Cancel or
+an overview read failure reload a linked local raster (or add a remote COG address again) first.
+**Clip** by an extent reads only the part under the extent, at the file's full resolution
+when that part fits. **Indices**, **Raster Functions** (band math,
 NDVI, remap, threshold, slope, aspect and hillshade, those over a cell's neighbours reading each
 block with the cells around it), the **Function Editor** with those steps, and **Classification
 Tools** (each class's mean summed from the rows of the file under the training polygons, as
@@ -1719,8 +1874,58 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | --- | --- |
 | Style › Visibility Range, Effects | Scale range, transparency |
 | Style › Rendering | **Symbology**: Stretch, RGB, Classify, Unique Values, Colormap, Shaded Relief; **Stretch Type**: None, Minimum Maximum, Custom Min/Max (your own bounds, one pair per colour channel on an RGB layer), Percent Clip, Standard Deviation, Histogram Equalize; **DRA** (stretch the pixels in view); **Resampling** (nearest or bilinear); **Band Combination** (natural colour, colour infrared, or any bands) |
-| Style › Enhancement | Brightness, contrast, gamma |
+| Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
+
+Stretch and the elevation colours in Shaded Relief sample a colour ramp at each value's
+position on the stretch without rounding that position to a 256-step grid. Continuous ramps
+interpolate between their stops, so closely spaced stops remain distinct even over wide custom bounds.
+Qualitative ramps still choose a single swatch without blending, but Stretch and Shaded Relief
+may choose a different swatch near a boundary than older versions that rounded the position.
+Classify keeps its explicit class breaks and swatch assignments.
+The output colour channels are still 8-bit; brightness, contrast, gamma and the tone curve apply
+after the ramp.
+
+**Curve** (`raster.curve`) gives a raster layer a tone curve: points that map the tones it draws
+(0 to 255) to new ones, so you can lift the darkest shadows without greying the lit slopes, or
+steepen only the mid-tones. It acts on the layer's final colours, after its symbology (Shaded
+Relief included) and brightness, contrast and gamma. The Symbology pane's **Curve** section shows
+it over a histogram of the tones the layer draws before it (a Shaded Relief's histogram is worked
+out from its sun alone, so it is close to the drawn one, not equal; with dynamic range adjustment
+the map stretches the pixels in view, while the histogram reads the whole raster): drag a point to move it,
+double-click to add one, right-click a point to remove it. **Channel** picks the composite (**All**,
+every colour channel) or **Red**, **Green** or **Blue** alone; each channel's own curve applies
+first, then the composite. **Reset** puts the channel back to a straight line, **Reset All** every
+channel.
+
+The points are joined by a monotone cubic (Fritsch and Carlson, 1980), so between two points the
+curve never overshoots or turns a tone back; before the first point and past the last it keeps
+their tones. A curve has 2 to 19 points, each input once: 19 is the most a Photoshop curves file holds for a
+curve, so every curve saves.
+
+```json
+{"layer": "relief", "points": [[0, 30], [64, 70], [192, 200], [255, 255]], "channel": "all"}
+```
+
+**Open…** (`"path": "*.acv"`, or the file's contents as base64 `"data"` in the browser) reads a
+Photoshop curves file: its composite, red, green and blue curves replace the layer's. The file
+doesn't record the image's colour mode, so curves listed in order are read as composite, red, green
+and blue whatever they were made for: a CMYK file's cyan, magenta and yellow curves are applied to
+red, green and blue. A version 1 file whose header is a bitmap of channels sends each curve to the
+channel its bit names. A `Crv ` extension after the curves names each curve's channel: each channel
+it names takes its curve, and one it doesn't name keeps the curve before it. A file with other
+bytes after its curves is refused. Curves with no channel here (past the fourth, or a slot past
+blue) that change tones, and a curve the extension replaces with another for its channel, are
+counted and said (`dropped.curve`). Save curves from an RGB image to
+bring them here. On the desktop, a curves file dropped on the window, added with Add Data or given
+on the command line opens the same way, as the selected raster layer's tone curve.
+**Save…** (`raster.saveCurve`, `"path": "*.acv"`) writes the layer's curves as one, a channel
+without a curve as the straight line, so the curve moves between RustGIS and an image editor.
+Photoshop joins the points with its own spline, so between points the two can differ by a few
+tones. A project that holds a curve needs a RustGIS that draws one: an older one refuses it.
+A legend's class swatches (Classify, Unique Values, a colour table) show the colours the map draws,
+after brightness, contrast, gamma and the curve; the Layers pane's ramp bar shows the ramp itself,
+while a layout's colour bar shows the colours the map draws.
 
 **See-through cells** of an image with an alpha band (RGBA, or grey and alpha) are left out of
 its colour bands' statistics. These are the cells the map draws fully see-through: an alpha of no
@@ -1744,7 +1949,11 @@ drawn as they are, or a no-data the file doesn't declare, such as −32768, whic
 cliffs. Check DEM (`checkDem`, see [Checking an elevation
 model](analysis.md#checking-an-elevation-model)) finds where they are, and `raster.mask` hides
 those that aren't terrain. A change of the relief's light, such as its azimuth or shadow, posts no
-notice again.
+notice again. A Shaded Relief that arrives with a project, an imported map, a layer file or an
+offline area's map posts the same notice, and one whose model is downloaded whole after it opens
+(an S3 or login-protected address) posts it when the cells land. Several such layers that arrive
+together, or whose cells land at the same moment, share one notice, which counts them and names the
+first five with their values; downloads that finish at different moments each post their own.
 
 **Cast shadows**, on a Shaded Relief layer (`raster.symbology` `"shadow"`, 0 to 1), darkens the
 slopes the terrain hides from the sun as well as those facing away from it: a valley behind a ridge
@@ -1869,6 +2078,144 @@ fields, roads and embankments are heights too and show up as relief. In a script
 and 6), and `false`, `null` or an amount of 0 removes it; an amount outside 0 to 1 or a size that
 isn't a whole number from 1 to 32 is refused. It is saved with the project only when set.
 
+**Generalise**, on a Shaded Relief layer (`raster.symbology` `"generalize"`, in metres, 0 to
+10 000), generalises the relief for a smaller scale without a filtered copy of the DEM: the light,
+the fill light, rock, cast shadows and the sky are worked out from the heights smoothed with a
+Gaussian of that size, so gullies fade and the valleys and ranges stay. The colour ramp keeps each
+cell's own height, so hypsometric tints don't move. About two to four cells' worth suits a map at
+1:100,000 of a 30 m DEM (60 to 120 m); 0, the default, lights every landform as before. The size is
+on the ground, so it means the same at any cell size and zoom. A GeoTIFF read in place reads past
+the view as far as the smoothing reaches; when that is more than can be read at the resolution the
+view needs (a fine DEM at a large size), the view's edges are smoothed from fewer cells and that is
+said, and an export refuses it: a smaller size or view draws it whole. A value outside 0 to 10 000
+in a file written by hand is set to the nearest and said as it opens. In a script,
+`"generalize": 90` sets it, and `null` or 0 removes it.
+
+**Coloured light**, on a Shaded Relief layer (`raster.symbology` `"sunColor"` and `"shadowColor"`,
+colours `#RRGGBB`), tints the light as the sun and the sky do: the sun's direct light by the sun
+colour, and the ambient and fill light, which come from the sky, by the shadow colour. Hand-shaded relief
+maps have long drawn lit slopes warm and shaded ones cool; the difference of temperature can make
+the volume read more strongly than brightness alone.
+
+Each colour is scaled to unit luminance (Rec. 709 weights on the sRGB values) before it is used, so
+on a grey relief (no ramp or a grey ramp colour, and no rock or a grey rock colour; the default
+rock, `#B2ACA4`, isn't grey) it changes the light's hue, not its brightness, before brightness,
+contrast, gamma and a tone curve adjust the colour after the light. Any grey light colour, including
+`#FFFFFF`, is white light and draws as none does, but is saved, so the project needs a RustGIS that
+draws coloured light. The other settings (ambient, balanced light, aerial perspective) keep setting
+how bright the relief is.
+
+A saturated colour's factor for its own channel is well above 1 (blue's for `#0000FF` is about 14):
+where a channel would be lit past white, the colour is brought back toward the grey of its own
+luminance, not clipped alone, so it keeps its brightness. Where the light is brightest, a strongly
+coloured sun washes out to white for the same reason: brightness is kept before hue. On a coloured
+ramp each channel is lit by its own factor, so a light colour far from the ramp's (a blue sun on a
+red ramp) does change its brightness. Each channel is the ramp's colour times *ambient × shadow +
+direct × sun + fill × shadow*.
+
+The **Coloured light** check box in the Symbology pane turns it on with a sun of `#FFFBF3` and a
+shadow of `#95A7BB`, the tones of a hand-finished relief map, and shows a colour for each. The
+aerial haze and the rock setting are unchanged, but rock is blended into the colour before the
+light, so the rock drawn is lit, and tinted, like the ground around it. A layout's colour bar draws
+its colours through the same light, so it shows them tinted too: under the balanced light it is the
+colour of flat ground, and under the plain light it is drawn in full light, so with a coloured sun
+it can be brighter, and of a different hue, than flat ground on the map.
+
+A colour left out of a `raster.symbology` call keeps its current value; `null` clears it to white,
+which is also what a relief that never set one draws: today's pixels. `#FFFFFF` draws exactly as
+`null` does. Black, which has no hue to scale, is refused (a colour with only some channels at 0,
+such as `#000001`, is taken as given). A black or see-through colour a project file holds is drawn
+and kept as white or opaque, said as it opens (`changed.repaired`). A project that sets one needs a
+RustGIS that draws it.
+
+**Relief presets**, at the top of a Shaded Relief layer's settings in the Symbology pane, light it
+in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
+and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
+terrain type, flat-area detail, generalisation, texture shading, light adapted to the landforms,
+coloured light (the sun and shadow colours) and rock. A setting a preset
+leaves out goes to its default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
+resampling of a Shaded Relief stay: they belong to the data and the map, the light to the terrain.
+A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or grey when it has none (an
+RGB image, a colour table) or a qualitative one (Unique Values), and takes the stretch a new Shaded
+Relief has (a stretch of none on more than bytes becomes the default one). **Apply…** offers the built-in presets and those you saved:
+
+| Preset | For |
+| --- | --- |
+| Classic (`classic`) | Today's defaults: sun 315° / 45°, Z factor 1 |
+| Alpine (`alpine`) | High ranges: a low sun, strong cast shadows, sky visibility, rock on steep slopes |
+| Plain (`plain`) | Flat ground: Z factor 4, balanced light, terrain type 0.5, flat-area detail |
+| Soft for print (`softPrint`) | Light, soft shadows and a high ambient |
+| Rolling hills (humid tropics) (`rollingHills`) | Seas of convex hills between narrow valleys, as in south-eastern Brazil: a low sun (309° / 22°) with balanced light, Z factor 2, generalised over 60 m, sky, aerial perspective, flat-area detail |
+| Coastal plain and escarpment (`coastalEscarpment`) | A flat coastal plain under a steep range, as the Serra do Mar: the same low sun, Z factor 1.3, a strong flat-area detail for the plain, fill light for the faces turned to the sea, rock on the walls |
+
+The Rolling hills and Coastal plain and escarpment values come from tests on 30 m terrain models
+of south-eastern Brazil, discussed on the proposal (#3150); the others are first choices, not yet
+tuned on real DEMs. Your own may suit your DEMs better. Type a name and click **Save Preset** to keep the layer's light under it
+(`raster.saveReliefPreset` `{"save": "My relief"}`); **Remove Preset** removes one (`{"remove": …}`).
+Saved presets are kept with the app's preferences, not the project, so they serve every map; a
+project keeps only the values applied, and a recorded task step keeps the preset's settings and
+the layer's name, so it replays the same on another computer. A preset saved by a newer RustGIS,
+with a setting this one doesn't know (nested in `flats` or `rock` too), is applied without it and
+that is said; the preset keeps it. Its name is kept too: saving another under it is refused, and so
+is a save past the 50 kept with those this version passes over, so none is lost. In a script,
+`raster.reliefPreset` `{"preset": "alpine"}` applies one.
+
+**Texture**, on a Shaded Relief layer (`raster.symbology` `"texture"`, 0 to 1), lights the relief
+with its texture as one more light: the drainage network and the ridges between the valleys, at
+every scale at once and with no light direction, as [Texture Shading](analysis.md#texture-shading) draws
+them. The layer's texture is the tool's with its defaults (an exponent of 0.5, stretched between
+the 0.5 and 99.5 percentiles of its cells). Its value `t` at each cell is 0 in the deepest valleys
+and 1 on the highest ridges, and the sun's direct light is multiplied by `1 − texture × (1 − t)`, as it is by the light
+its cast shadows leave: the ridges keep the sun, the valleys lose up to the strength of it, and the
+ambient light is left as it is. It is of the cells' own heights, so the mask, the Z factor and
+Generalise don't change it, and neither does the sun: moving the sun or changing the strength draws
+at once. It is worked out once for the layer's band, off the map's frame on the desktop, and the
+map and the Layout view draw without it for the moment that takes; an export waits for it, as for
+cast shadows. While it is worked out it holds two working grids of 16 bytes for each cell of the
+model and its margins (64 cells mirrored out on each side), then 9 bytes a cell; a model that
+doesn't fit in the memory this computer can spare is drawn without it, and the map says so: clip
+it to a smaller area first. It is drawn without it, said, in the browser for a raster of more than
+500,000 cells, and for a cloud-optimised GeoTIFF read in place, whose overview alone is held.
+
+A cell with no value has no texture of its own: the texture around it takes it at the model's mean
+height, as level ground, so the texture beside a hole is that of level ground, and the hole gets
+none. When the texture is turned on, moved to another band, or opened with a project, an imported
+map, a layer file or an offline area's map, a notice says how many cells of the band have no value,
+naming the layer (one notice for several layers, with the first five and their counts); a model
+downloaded whole after it opens, from an S3 or login-protected address, says it as its cells
+arrive. A
+value outside 0 to 1 is refused; in a file written by hand it is set to the nearest (past 1, 1;
+below 0 or not a number, none) and said as it opens. In a script, `"texture": 0.6` sets it, and
+`null` or 0 removes it; a saved step that sets it needs a RustGIS that draws it
+(`shaded-relief-texture`). It is saved with the project only when set.
+
+**Adapt light to landforms**, on a Shaded Relief layer (`raster.symbology` `"adapt"`, 0 to 45
+degrees), turns the light locally so the major landforms are lit across, as manual relief artists of
+the Swiss school do. A ridge or scarp running along the light is lit equally on both sides and
+vanishes; with this setting the light turns toward its face, or its back, whichever is nearer the
+sun's azimuth, by at most that many degrees, so one flank comes out lit and the other shaded. The
+landforms are read from the heights generalised with a Gaussian of 8 cells, so gullies don't turn
+the light. Each cell's landform axis is weighted by its generalised slope (fully from 10°, not at
+all on flat ground) and the axes are smoothed with that weight, so gentle ground follows the slopes
+around it; the turn is worked out from them, at most the setting where a landform runs along the
+light, and smoothed over 4 cells, so the light changes gradually. On
+a ridge exactly along the light either turn serves, and the light may turn either way. The method
+follows Marston and Jenny (2015, *Improving the representation of major landforms in analytical
+relief shading*). The fill light turns with the sun; cast shadows keep the sun's own azimuth. Up to
+about 30° is a sensible limit (a rule of thumb, not measured): a large turn brings the light round
+toward the south in places, which can make the relief harder to read. 0, the default, lights everything from one azimuth;
+below about a third of a degree (the turn is held in steps of 45/127°), no cell turns. The turns are
+worked out once for the layer's band, mask, azimuth and setting, off the map's frame on the desktop
+(like cast shadows: drawn without them for the moment that takes, then with them; an export run
+in the background waits, while one drawn on the interface's thread, such as a script's, is written
+with one light and a warning that the turns were still to come: export it again once they have
+landed); they hold about 6 times the band's memory while worked out (more for a raster a row or a
+column wide) and a byte a cell after, and a DEM past the memory planned for them is drawn with one
+light, which is said; a raster archive export refuses it then, as it does when cast shadows can't
+be worked out, rather than write the archive without them. In the browser they are worked out for rasters of at most 500,000 cells. A
+value outside 0 to 45 in a file written by hand is set to the nearest and said as it opens
+(`changed.repaired`). In a script, `"adapt": 30` sets it, and `null` or 0 removes it.
+
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its
 values are, so a cell drawn over many pixels shades smoothly instead of in squares; nearest keeps
@@ -1888,8 +2235,10 @@ your own way, style one with the Stretch symbology, then click **Save as Default
 alike, take its color scheme, inversion, stretch type and
 resampling (a Custom Min/Max stretch is in one raster's own units, so it can't be saved). **Reset
 Default** goes back to the grey stretch. The app keeps the setting with its preferences, for every
-project; colour images, rasters with their own color table and rasters of a few categories keep
-their own look. Scripts use `raster.setDefaultStyle`, e.g.
+project. New file layers that use default RGB take the stretch and resampling settings. With the
+built-in stretch preference, an RGB-photometric UInt8 raster using bands 1, 2 and 3 displays its
+stored values without percent clipping.
+Palette and classified layers keep their default styles. Scripts use `raster.setDefaultStyle`, e.g.
 `{"ramp": "Viridis", "invert": false, "stretch": "standardDeviation", "n": 2, "resampling": "bilinear"}`,
 `{"fromLayer": true}` or `{"reset": true}`; with no parameters it returns the current setting.
 
@@ -1930,7 +2279,13 @@ a few at a time, in the background.
 Stores are read in pure Rust, in the web app as well as on the desktop: Zarr 2 with consolidated
 metadata (`.zmetadata`, as xarray writes) and Zarr 3 (`zarr.json`, sharded arrays too), chunks
 compressed with blosc (LZ4, zlib or zstd, byte- or bit-shuffled), zlib, gzip, zstd or LZ4, of
-integer or float values, in C or Fortran order. A sharded array's shards are fetched whole, except in a window (below) and in a series at a point (`zarr.series`), which reads each shard's index and then only the chunk holding the cell, by range.
+integer or float values, in C or Fortran order. Zarr 2's numcodecs `shuffle` and
+`fixedscaleoffset` filters are undone (the latter as numcodecs does, `stored / scale + offset`,
+its stored type turned back into the array's float type, as NASA POWER's MERRA-2 stores use it;
+whole-number arrays, whose fractions numcodecs cuts off, aren't read). Values are rounded to the
+array's float type, the precision it states; one that would overflow it, or become 0, is an
+error naming the array. Other filters
+aren't read, and say so, naming the array. A sharded array's shards are fetched whole, except in a window (below) and in a series at a point (`zarr.series`), which reads each shard's index and then only the chunk holding the cell, by range.
 `_FillValue`, `missing_value` and a Zarr 2 array's fill value are no data; a Zarr 3 array's fill
 value isn't: chunks never written are left empty, but chunks missing from inside a shard show the
 fill value. `scale_factor` and `add_offset` are applied. The coordinates must be evenly spaced (a curvilinear grid isn't read);

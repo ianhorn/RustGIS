@@ -70,9 +70,11 @@ pub fn commands() -> Vec<C> {
             Ok(r)
         }).inputs(training_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_raster)
-        .params(r#"{"layer": raster, "training": polygon layer, "classField": field naming each polygon's class, "bands"?: [1-based], "hidden"?: [units per hidden layer] (default [32, 16]), "epochs"?: 1..500 (default 60), "model"?: name}"#),
-        C::new("dl.classify", "Deep Learning Tools", "Imagery › Image Classification", classify).inputs(classify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_raster).params(
-            r#"{"layer": raster, "model"?: a trained model's name, "training"?: polygon layer, "classField"?: field, "bands"?: [1-based], "hidden"?: [units], "epochs"?: 1..500 (without a model: train one first, as dl.train), "name"?: output, "ran"?: (internal: classes the app has worked out)}"#,
+        .params(r#"{"layer": raster name|id, "training": polygon layer, "classField": field naming each polygon's class, "bands"?: [1-based], "hidden"?: [units per hidden layer] (default [32, 16]), "epochs"?: 1..500 (default 60), "model"?: name}"#),
+        C::new("dl.classify", "Deep Learning Tools", "Imagery › Image Classification", classify).inputs(classify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_raster)
+            .raster("Deep Learning", classify_work)
+            .params(
+            r#"{"layer": raster name|id, "model"?: a trained model's name, "training"?: polygon layer, "classField"?: field, "bands"?: [1-based], "hidden"?: [units], "epochs"?: 1..500 (without a model: train one first, as dl.train), "name"?: output, "ran"?: (internal: classes the app has worked out)}"#,
         ),
         C::new("dl.package", "Deep Learning Package", "Publish › Package", |s, p| {
             super::exports::file_command(s, "dl.package", p, |s, out| {
@@ -120,7 +122,7 @@ pub fn commands() -> Vec<C> {
         .when(need_model)
         .params(r#"{"model": name}"#),
         C::new("imagery.hostedImagery", "Create Hosted Imagery", "Imagery › Imagery Sharing", hosted).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view().when(need_raster).params(
-            r#"{"layer": raster, "path": "*.zip" (z/x/y.png tiles, tiles.json and a viewer page), "minZoom"?: 0..22, "maxZoom"?: 0..22 (default: the raster's resolution)}"#,
+            r#"{"layer": raster name|id, "path": "*.zip" (z/x/y.png tiles, tiles.json and a viewer page), "minZoom"?: 0..22, "maxZoom"?: 0..22 (default: the raster's resolution)}"#,
         ),
     ]
 }
@@ -245,14 +247,14 @@ fn training_polygons(ds: &rustgis_data::Dataset, fi: usize) -> Result<(Vec<Strin
     let mut parts: Vec<(Vec<Vec<Coord>>, usize, usize)> = Vec::new();
     // Polygons per class, so each polygon of a class gets a fair share of its samples.
     let mut polygons: HashMap<String, usize> = HashMap::new();
-    for (row, ft) in ds.features.iter().enumerate() {
-        if let Some(Geometry::Polygon(polys)) = &ft.geometry {
-            *polygons.entry(ds.value(row, fi).to_string()).or_default() += polys.len();
+    for ft in ds.features.rows() {
+        if let Some(Geometry::Polygon(polys)) = ft.geometry() {
+            *polygons.entry(ft.value(fi).to_string()).or_default() += polys.len();
         }
     }
-    for (row, ft) in ds.features.iter().enumerate() {
-        let Some(Geometry::Polygon(polys)) = &ft.geometry else { continue };
-        let v = ds.value(row, fi);
+    for ft in ds.features.rows() {
+        let Some(Geometry::Polygon(polys)) = ft.geometry() else { continue };
+        let v = ft.value(fi);
         if matches!(v, rustgis_data::Value::Null) || v.to_string().trim().is_empty() {
             continue;
         }
@@ -330,7 +332,8 @@ fn classify(s: &mut Session, p: &Value) -> CmdResult {
 /// The model a classification uses: one of the project's, or one it trains first.
 enum Model {
     Saved(DlModel),
-    Train(Training),
+    /// Boxed: what trains a model holds its rasters' inputs, far larger than a saved model.
+    Train(Box<Training>),
 }
 
 /// What a deep learning classification reads of the session (the raster, and the model or what
@@ -340,7 +343,7 @@ pub(crate) fn classify_work(s: &Session, p: &Value) -> Result<super::workflows::
     let r = super::imagery::input(s, p)?;
     r.held().require_coordinates()?;
     let model = if p.get("training").is_some() {
-        Model::Train(training(s, p)?)
+        Model::Train(Box::new(training(s, p)?))
     } else {
         let i = model_index(s, p)?;
         Model::Saved(s.project.dl_models.get(i).cloned().ok_or("no model")?)
@@ -351,6 +354,7 @@ pub(crate) fn classify_work(s: &Session, p: &Value) -> Result<super::workflows::
         let (m, trained) = match model {
             Model::Saved(m) => (m, None),
             Model::Train(t) => {
+                let t = *t;
                 let auto = t.auto.clone();
                 let (m, unread) = t.fit()?;
                 (m, Some((auto, unread)))
@@ -448,7 +452,7 @@ pub fn hosted_bytes(s: &mut Session, p: &Value) -> Result<(Vec<u8>, Value), Stri
 /// its room.
 pub(super) fn hosted_within(s: &mut Session, p: &Value, out: super::exports::Output<'_>) -> Result<(Vec<u8>, Value), String> {
     let r = raster(s, p)?;
-    let lname = ps(p, "layer").unwrap_or_default().to_string();
+    let lname = super::imagery::raster_name(s.map(), p)?.to_string();
     let mut layer = s.map().layer_by_name(&lname).cloned().ok_or("no such layer")?;
     // Tiled even when hidden on the map.
     layer.visible = true;
@@ -513,7 +517,7 @@ pub(super) fn hosted_within(s: &mut Session, p: &Value, out: super::exports::Out
             pitch: 0.0,
         };
         let view = rustgis_render::View { width: f64::from(TILE), height: f64::from(TILE), pixels_per_point: 1.0, camera, sky: false };
-        let Some(mut img) = rustgis_render::render(&mut map, &view).map(|r| r.pixmap) else { continue };
+        let Some(mut img) = rustgis_render::render_offscreen(&mut map, &view).map(|r| r.pixmap) else { continue };
         // Transparent where the raster has no data.
         let mut any = false;
         for (k, px) in img.pixels_mut().iter_mut().enumerate() {
@@ -579,7 +583,7 @@ onwheel=e=>{{const nz=Math.max(minZ,Math.min(maxZ,z+(e.deltaY<0?1:-1)));if(nz!==
 /// Binds both raster and training polygons through their shared literal selectors.
 fn training_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let s = input;
-    super::Inputs::named(s.map(), [super::imagery::raster_name(p)?, super::imagery::training_name(p)?])
+    super::Inputs::named(s.map(), [super::imagery::raster_name(s.map(), p)?, super::imagery::training_name(p)?])
 }
 /// Follows classification's training-or-saved-model branch without copying trained weights.
 fn classify_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
@@ -587,7 +591,7 @@ fn classify_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::
         return training_inputs(input, p);
     }
     let s = input;
-    let mut inputs = super::Inputs::named(s.map(), [super::imagery::raster_name(p)?])?;
+    let mut inputs = super::Inputs::named(s.map(), [super::imagery::raster_name(s.map(), p)?])?;
     let i = model_index(input, p)?;
     inputs.state = json!({"model":s.project.dl_models.get(i).map(|m|&m.name),"index":i});
     Ok(inputs)

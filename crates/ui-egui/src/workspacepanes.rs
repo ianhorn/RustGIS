@@ -55,11 +55,15 @@ pub struct WorkspaceState {
     /// command) turns the split off, undoing that brings it back, and deleting other maps
     /// doesn't move it. Read it through `mapview::split_map`.
     pub split: Option<String>,
+    /// The second map in a window of its own (#3930): [`crate::splitwindow`].
+    pub(crate) split_window: crate::detach::Detached,
     pub playing: Option<(f64, usize)>,
     /// Diagnostics (refreshed every second) and infographics (when the view or data change),
     /// with what they were worked out for.
     pub diagnostics: Option<(f64, Value)>,
     pub infographic: Option<([f64; 4], Value)>,
+    /// The Infographics pane's charts (#3678), kept while the view moves.
+    pub charts: crate::infocharts::InfoCharts,
 }
 
 fn heading(ui: &mut Ui, text: &str) {
@@ -303,8 +307,9 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// The Workflow Manager: jobs with their status.
 pub fn jobs(app: &mut RustGisApp, ui: &mut Ui, _t: &Tokens) {
     message(app, ui);
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut app.ws.job_name).hint_text(tl!("New job name")).desired_width(170.0));
+    ui.horizontal_wrapped(|ui| {
+        let width = crate::widgets::fit(ui, 170.0);
+        ui.add(egui::TextEdit::singleline(&mut app.ws.job_name).hint_text(tl!("New job name")).desired_width(width));
         if ui.button(tl!("Add Job")).on_hover_text(tl!("The job covers the map view")).clicked() {
             let name = app.ws.job_name.trim().to_string();
             if run(app, "job.new", json!({"name": name, "viewExtent": true})).is_some() {
@@ -1015,6 +1020,7 @@ pub fn diagnostics(app: &mut RustGisApp, ui: &mut Ui, _t: &Tokens) {
 /// Infographics: cards summarising what's in view.
 pub fn infographics(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.label(egui::RichText::new(tl!("Live summary of the features in view.")).small().color(t.text_dim));
+    crate::infocharts::section(app, ui, t);
     // Worked out again only when the view or the data change.
     let cam = app.session.map().camera;
     // The revision changes with every edit, undo and redo (the undo depth stops at its limit).
@@ -1052,6 +1058,9 @@ pub fn infographics(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.label(egui::RichText::new(format!("{} ({c})", x["value"].as_str().unwrap_or(""))).small());
                 });
             }
+            if let Some(id) = card["layerId"].as_u64().and_then(|id| u32::try_from(id).ok()) {
+                crate::infocharts::offer(app, ui, id);
+            }
         });
         ui.add_space(6.0);
     }
@@ -1077,7 +1086,7 @@ pub fn catalog_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         items.push(("run", tk.name.clone(), "Task", None));
     }
     for m in &p.models {
-        items.push(("modelbuilder", m.name.clone(), "Model", Some(json!({"cmd": "ui.modelBuilder", "name": m.name}))));
+        items.push(("modelbuilder", m.name.clone(), "Model", Some(json!({"cmd": "ui.modelDesigner", "name": m.name}))));
     }
     for f in &p.folders {
         items.push(("add_folder", f.clone(), "Folder", None));

@@ -287,6 +287,48 @@ fn with_colorbar(parts: Value) -> (Session, Value) {
 }
 
 #[test]
+fn dark_publication_surrounds_use_the_paper_and_light_ink() {
+    use rustgis_map::Rgba;
+    let background = Rgba::rgb(0x14, 0x16, 0x1C);
+    let light = Rgba::rgb(0xF2, 0xEE, 0xE6);
+    let (s, result) = sheet(json!({"style": "edge", "paper": "#14161C", "northArrow": "always"}));
+    assert_eq!(result["legendBox"], json!(true));
+    for name in ["Legend Box", "Scale Box"] {
+        let ElementKind::Rectangle { fill, .. } = &find(&s, name).unwrap().kind else { panic!("{name} is not a box") };
+        assert_eq!(*fill, Rgba::new(background.r(), background.g(), background.b(), 225), "{name}");
+    }
+    assert!(matches!(&find(&s, "Legend").unwrap().kind, ElementKind::Legend { color: Some(color), .. } if *color == light));
+    assert!(
+        matches!(&find(&s, "Scale Bar").unwrap().kind, ElementKind::ScaleBar { color, fill, .. } if *color == light && *fill == background)
+    );
+    let arrow = find(&s, "North Arrow").unwrap();
+    assert!(matches!(&arrow.kind, ElementKind::NorthArrow { fill, outline, .. } if *fill == light && *outline == light));
+    assert_eq!(arrow.background.unwrap().fill, Rgba::new(background.r(), background.g(), background.b(), 225));
+    assert!(find(&s, "North Arrow Box").is_none());
+
+    let (s, _) = sheet(json!({
+        "style": "edge", "paper": "#14161C",
+        "northArrow": {"show":"always", "fill":"#018589"}, "scaleBar": {"color":"#017A8C"},
+    }));
+    assert!(matches!(&find(&s, "North Arrow").unwrap().kind, ElementKind::NorthArrow { fill, outline, .. }
+        if *fill == Rgba::rgb(1, 133, 137) && *outline == light));
+    assert!(matches!(&find(&s, "Scale Bar").unwrap().kind, ElementKind::ScaleBar { color, fill, .. }
+        if *color == Rgba::rgb(1, 122, 140) && *fill == background));
+}
+
+#[test]
+fn a_bare_publication_legend_on_light_water_keeps_dark_ink() {
+    let mut s = world();
+    s.run("map.basemap", &json!({"name":"blank"})).unwrap();
+    s.map_mut().graticule = false;
+    let result = publish(&mut s, json!({"style":"edge", "paper":"#14161C", "grid":"none"})).unwrap();
+    assert_eq!(result["legendBox"], json!(false));
+    assert!(matches!(&find(&s, "Legend").unwrap().kind, ElementKind::Legend { color: None, .. }));
+    let (s, _) = sheet(json!({"style":"edge", "paper":"#FCF9F4", "northArrow":"always"}));
+    assert!(find(&s, "North Arrow").unwrap().background.is_none());
+}
+
+#[test]
 fn a_publication_without_a_legend_has_no_legend_and_no_box() {
     let (s, r) = sheet(json!({"legend": "none", "colorbar": "none"}));
     assert!(find(&s, "Legend").is_none() && find(&s, "Legend Box").is_none());
@@ -454,14 +496,67 @@ fn the_publication_legend_fixture_opens_and_keeps_its_requirement() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["layout-publication-legend"]));
 }
 
+/// A title wider than a side column's box wraps (#3129), and its lines past the first take the
+/// room of the rows, which the sheet then says it left out. A title that wraps is not "too wide".
 #[test]
-fn a_publication_legend_title_wider_than_its_box_is_named() {
+fn a_publication_legend_title_wrapped_in_its_box_says_the_rows_it_loses() {
+    let (_, r) = sheet(json!({"legend": {"title": "A legend title ".repeat(2), "columns": 1}, "style": "panel"}));
+    let said = r["warnings"].to_string();
+    assert!(!said.contains("title is wider than its box"), "{said}");
+    assert!(said.contains("the legend lists more than fits its box: its last rows or the ends of long labels are left out"), "{said}");
+    // A title that fits its box in one line loses nothing to it.
+    let (_, r) = sheet(json!({"legend": {"title": "Key", "columns": 1}, "style": "panel"}));
+    assert!(!r["warnings"].to_string().contains("legend lists more"), "{}", r["warnings"]);
+}
+
+/// A title line the box has no height to draw is left out (#3129), so it takes no room from the
+/// rows: with one row and a two-line title in a box that holds the first line and the row, every
+/// row is drawn and the sheet doesn't say rows are lost.
+#[test]
+fn a_publication_legend_title_line_left_out_does_not_say_a_drawn_row_is_lost() {
+    // One layer drawn in one plain colour: a single row.
+    let mut w = world();
+    w.map_mut().layers.retain(|l| l.name == "Rivers");
+    let (s, r) = {
+        let r = publish(&mut w, json!({"legend": {"title": "A legend title ".repeat(2), "columns": 1}, "style": "panel"})).unwrap();
+        (w, r)
+    };
+    let said = r["warnings"].to_string();
+    assert!(find(&s, "Legend").is_some(), "{said}");
+    assert!(!said.contains("the legend lists more than fits its box"), "{said}");
+}
+
+/// The lines of a title its box has no height for are said by the text-loss notice, as
+/// `layout.add` says them (#3129); a title that fits says no such notice.
+#[test]
+fn a_publication_legend_says_the_title_lines_its_box_cannot_hold() {
+    let notices = |title: &str| {
+        let mut w = world();
+        let seen = w.notices_since(0).len();
+        publish(&mut w, json!({"legend": {"title": title, "columns": 1}, "profile": "figure-1col"})).unwrap();
+        w.notices_since(0)[seen..].iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("\n")
+    };
+    // A 200-character title in a one-column figure's legend: the box holds only the first lines.
+    let said = notices(&"W".repeat(200));
+    assert!(said.contains("don't fit its box and aren't"), "{said}");
+    assert!(said.contains("Legend"), "{said}");
+    for title in ["Key", "A legend title"] {
+        let said = notices(title);
+        assert!(!said.contains("fit its box and aren't"), "{title}: {said}");
+    }
+}
+
+#[test]
+fn a_publication_legend_title_wider_than_its_box_wraps_and_blames_neither_rows_nor_itself() {
     let long = "A very long legend title ".repeat(8);
     for (columns, style) in [(1, "classic"), (2, "classic"), (1, "panel")] {
         let (_, r) = sheet(json!({"legend": {"title": long, "columns": columns}, "style": style}));
         let said = r["warnings"].to_string();
-        assert!(said.contains("the legend's title is wider than its box: shorten it"), "{columns} {style}: {said}");
-        assert!(!said.contains("columns are wider") && !said.contains("ends of long labels"), "{columns} {style}: {said}");
+        assert!(!said.contains("title is wider than its box"), "{columns} {style}: {said}");
+        // The rows' columns aren't blamed for the title's width; its lines, wrapped to the box
+        // (#3129), take the rows' room, which is said.
+        assert!(!said.contains("columns are wider"), "{columns} {style}: {said}");
+        assert!(said.contains("its last rows"), "{columns} {style}: {said}");
     }
     let (_, r) = sheet(json!({"legend": {"title": "Key"}}));
     assert!(!r["warnings"].to_string().contains("wider than its box"), "{}", r["warnings"]);
@@ -475,7 +570,7 @@ fn a_publication_legend_does_not_wait_for_a_layer_it_leaves_out() {
     let address = format!("http://{}/depth.tif", host.local_addr().unwrap());
     let mut raster = rustgis_map::raster::RasterLayer::opening_in_place(address);
     // Drawn by classes, so the legend would list it.
-    raster.style.renderer = rustgis_map::raster::RasterRenderer::Colormap;
+    raster.style.renderer = rustgis_map::raster::RasterRenderer::colormap();
     s.map_mut().add_raster("Depth".to_string(), raster);
     let mut said = |legend: Value| {
         let p = json!({"profile": "a4-portrait", "extent": [0, 0, 10, 10], "colorbar": "none", "legend": legend});
@@ -498,7 +593,7 @@ fn a_publication_legend_is_sized_while_only_a_layer_it_leaves_out_reads() {
     let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/depth.tif", host.local_addr().unwrap());
     let mut raster = rustgis_map::raster::RasterLayer::opening_in_place(address);
-    raster.style.renderer = rustgis_map::raster::RasterRenderer::Colormap;
+    raster.style.renderer = rustgis_map::raster::RasterRenderer::colormap();
     s.map_mut().add_raster("Depth".to_string(), raster);
     let mut said = |legend: Value| {
         let p = json!({"profile": "a4-portrait", "extent": [0, 0, 10, 10], "colorbar": "none", "legend": legend});
@@ -564,7 +659,7 @@ fn a_publication_legend_has_a_fixed_size_for_a_listed_raster_that_failed() {
     s.run("layer.addData", &json!({"path": points.display().to_string()})).unwrap();
     // A classified raster whose read failed: no pixels, so none of its classes.
     let mut raster = rustgis_map::raster::RasterLayer::unread_in_place("https://example.invalid/soil.tif");
-    raster.style.renderer = rustgis_map::raster::RasterRenderer::Colormap;
+    raster.style.renderer = rustgis_map::raster::RasterRenderer::colormap();
     raster.fail("the host is gone");
     s.map_mut().add_raster("Soil".to_string(), raster);
     let mut said = |legend: Value| {
@@ -609,7 +704,7 @@ fn a_publication_without_a_legend_still_waits_for_a_layer_before_moving_the_map(
     let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/depth.tif", host.local_addr().unwrap());
     let mut raster = rustgis_map::raster::RasterLayer::opening_in_place(address);
-    raster.style.renderer = rustgis_map::raster::RasterRenderer::Colormap;
+    raster.style.renderer = rustgis_map::raster::RasterRenderer::colormap();
     s.map_mut().add_raster("Depth".to_string(), raster);
     // The land over the ramp, which keeps its colorbar from under it.
     s.run("layer.move", &json!({"layer": name, "to": 0})).unwrap();
@@ -629,7 +724,7 @@ fn a_publication_legend_wider_than_its_box_is_said_under_a_wider_title_too() {
     let long = "A very long legend title ".repeat(8);
     let (_, r) = sheet(json!({"legend": {"title": long, "columns": 6}, "style": "panel"}));
     let said = r["warnings"].to_string();
-    assert!(said.contains("the legend's title is wider than its box"), "{said}");
+    assert!(!said.contains("title is wider than its box"), "{said}");
     assert!(said.contains("the legend's columns are wider than its box"), "{said}");
 }
 
@@ -643,7 +738,7 @@ fn a_publication_legend_says_nothing_of_a_raster_it_does_not_key() {
     let r = Raster::new("many", 20, 20, vec![z], gt, Crs::LonLat, None, ColorHint::Palette(vec![[0, 0, 0, 255]; 400]), "UInt16").unwrap();
     let bytes = geotiff::write(&r, 0).unwrap();
     let mut layer = rustgis_map::RasterLayer::from_bytes(r, "many.tif".to_string(), bytes);
-    layer.style.renderer = rustgis_map::RasterRenderer::Colormap;
+    layer.style.renderer = rustgis_map::RasterRenderer::colormap();
     crate::cmd::raster::add_raster(&mut s, "many", layer).unwrap();
     let mut said = |legend: Value| {
         let p = json!({"profile": "a4-portrait", "extent": [0, 0, 10, 10], "legend": legend});
@@ -664,6 +759,19 @@ fn only_modular_and_poster_put_their_surrounds_on_cards() {
     let cards: Vec<&str> = PUBLICATION_STYLES.iter().map(|(id, _)| *id).filter(|id| publication_style_cards(id)).collect();
     assert_eq!(cards, ["modular", "poster"]);
     assert!(!publication_style_cards("unknown"));
+}
+
+/// The mosaic is a style `"style"` takes that the one-click menu's list leaves out, as it needs
+/// `"panels"`; the limits the wizard reads are the command's (#3599).
+#[test]
+fn the_mosaic_is_a_style_the_command_takes_that_the_menu_list_leaves_out() {
+    use crate::cmd::layout::{PUBLICATION_MAX_PANELS, PUBLICATION_MOSAIC, PUBLICATION_STYLES};
+    assert!(PUBLICATION_STYLES.iter().all(|(id, _)| *id != PUBLICATION_MOSAIC.0));
+    let mut s = world();
+    let none = s.run("layout.publication", &serde_json::json!({"style": PUBLICATION_MOSAIC.0})).unwrap_err();
+    assert!(none.contains(&format!("1 to {PUBLICATION_MAX_PANELS} extents")), "{none}");
+    let many = vec![serde_json::json!([0.0, 0.0, 1.0, 1.0]); PUBLICATION_MAX_PANELS + 1];
+    assert!(s.run("layout.publication", &serde_json::json!({"style": "mosaic", "panels": many})).is_err());
 }
 
 /// A name is found as it is spelled first, so one with edge spaces is left out, not the layer of

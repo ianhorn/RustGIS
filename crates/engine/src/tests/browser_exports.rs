@@ -11,7 +11,11 @@ use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, V
 use serde_json::{Value, json};
 
 use super::write_notices::Files;
-use crate::{CmdResult, Project, Session};
+use crate::{CmdResult, OffTheWindow, Project, Session};
+
+fn declared_exports() -> impl Iterator<Item = &'static str> {
+    crate::cmd::all().into_iter().filter_map(|spec| matches!(spec.off_the_window, OffTheWindow::Export { .. }).then_some(spec.id))
+}
 
 /// A point layer, a standalone table and a raster, a layout and a report. A field name longer
 /// than a Shapefile holds and a NaN, which GeoJSON can't, give exports something to say.
@@ -90,6 +94,7 @@ fn a_browser_export_by_path_downloads_the_desktops_file_and_says_the_same() {
         ("share.exportLayer", json!({"layer": "Places"}), "z.csv", true),
         ("share.exportLayer", json!({"layer": "Places"}), "z.zip", true),
         ("share.exportLayer", json!({"layer": "Places", "crs": "EPSG:3857"}), "z.parquet", true),
+        ("share.exportLayer", json!({"layer": "Places"}), "z.FGB", true),
         ("share.exportLayer", json!({"layer": "Places"}), "z.kml", true),
         ("share.exportLayer", json!({"layer": "Places"}), "z.kmz", true),
         ("share.exportLayer", json!({"layer": "Places"}), "z.gpx", true),
@@ -104,8 +109,8 @@ fn a_browser_export_by_path_downloads_the_desktops_file_and_says_the_same() {
         ("report.export", json!({"report": "List", "dpi": 72}), "list.pdf", false),
     ];
     // A new export is listed here, or among those refused.
-    for (command, ..) in crate::cmd::exports::IN_BACKGROUND {
-        assert!(cases.iter().any(|c| c.0 == *command) || REFUSED.iter().any(|r| r.0 == *command), "{command}");
+    for command in declared_exports() {
+        assert!(cases.iter().any(|c| c.0 == command) || REFUSED.iter().any(|r| r.0 == command), "{command}");
     }
     for (command, params, file, same_bytes) in cases {
         let files = Files::new();
@@ -205,15 +210,16 @@ fn a_browser_export_says_when_its_download_is_named_otherwise() {
 
 /// What the browser can't write: the command, its path, and what its refusal says to do.
 const REFUSED: &[(&str, &str, &str)] = &[
-    ("share.exportLayer", "z.gpkg", "can't write GeoPackage or FlatGeobuf files; export to .geojson"),
-    ("share.exportLayer", "z.FGB", "can't write GeoPackage or FlatGeobuf files; export to .geojson"),
-    ("share.exportTable", "rows.gpkg", "can't write GeoPackage or FlatGeobuf files; export to .geojson"),
+    ("share.exportLayer", "z.gpkg", "can't write GeoPackage files; export to .geojson"),
+    ("share.exportTable", "rows.gpkg", "can't write GeoPackage files; export to .geojson"),
     ("share.exportLayer", "out/", "this one has none"),
     ("share.exportMap", "..", "this one has none"),
     ("offline.package", "site.rgisfield", "use Package for the Field on the ribbon"),
     ("map.exportOrbit", "spin.gif", "the web app can't export an orbit; open the project in the desktop app"),
     ("map.exportBlock", "block.glb", "the web app can't export a block; open the project in the desktop app"),
     ("source.publish", "unused", "publish from the desktop app"),
+    ("share.analyzeGeoLens", "unused", "publishing to GeoLens runs in the desktop app"),
+    ("share.publishGeoLens", "unused", "publishing to GeoLens runs in the desktop app"),
 ];
 
 /// What the browser can't write is refused before anything is made, saying how to export instead.
@@ -459,8 +465,8 @@ fn a_browser_export_over_the_limit_is_stopped_as_it_is_made() {
         ("report.export", json!({"report": "List", "dpi": 72}), "list.png", STOPPED),
         ("share.exportRaster", json!({"layer": "Made"}), "made.tif", MADE),
     ];
-    for (command, ..) in crate::cmd::exports::IN_BACKGROUND {
-        assert!(cases.iter().any(|c| c.0 == *command) || REFUSED.iter().any(|r| r.0 == *command), "{command}");
+    for command in declared_exports() {
+        assert!(cases.iter().any(|c| c.0 == command) || REFUSED.iter().any(|r| r.0 == command), "{command}");
     }
     let files = Files::new();
     let mut s = session(&files, true);
@@ -643,7 +649,7 @@ fn a_browser_download_dropped_before_it_is_offered_is_said() {
 
 /// [`session`] with an item of every kind a command saves, and a field name long enough that a
 /// template and a package have something to leave out.
-fn items(files: &Files, browser: bool) -> Session {
+pub(super) fn items(files: &Files, browser: bool) -> Session {
     let mut s = session(files, false);
     s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": super::two_class_b64()})).unwrap();
     let square = |class: &str, x: f64| {
@@ -693,6 +699,7 @@ fn file_cases() -> Vec<(&'static str, Value, &'static str, bool)> {
         ("map.package", json!({"mobile": true}), "mobile.rgismpk", true),
         ("layer.save", json!({"layer": "Places"}), "l.rgislyr", true),
         ("style.save", json!({}), "s.rgisstyle", true),
+        ("raster.saveCurve", json!({"layer": "scene"}), "c.acv", true),
         ("ramp.save", json!({}), "r.rgisramp", true),
         ("project.saveTemplate", json!({}), "t.rgistemplate", false),
         ("project.newTemplate", json!({"name": "Mine"}), "n.rgistemplate", false),
@@ -1105,6 +1112,7 @@ fn what_a_download_cant_stand_in_for_is_refused() {
             updated: 0.0,
             bytes: 1,
             this_session: false,
+            remote: None,
         });
     }
     let (layers, layouts, shared) = (s.map().layers.len(), s.project.layouts.len(), s.project.shared.clone());

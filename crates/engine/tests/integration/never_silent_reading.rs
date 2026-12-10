@@ -6,9 +6,8 @@
 //! that says the loss (holds the case's words), or be refused saying it. Notices both give (a DXF
 //! drawing without a coordinate system, say) cancel out, so a case asks only about its loss.
 //!
-//! Losses no reader says yet are listed as [`Expect::Silent`] with what is lost. They are the
-//! roadmap's known silent losses (ROADMAP.md › Correct results); a reader that starts saying one
-//! fails here until the case is moved to [`Expect::Said`], so the list only shrinks. Exports have
+//! Each pinned loss is imported with a notice or refused with an explanation. The roadmap
+//! lists other known losses and coverage gaps; this corpus does not certify completeness. Exports have
 //! their own test, `never_silent_roundtrip.rs`; `read_routes.rs` reads these files by every route.
 //!
 //! The table includes text, CityJSON, CityGML, KMZ, GeoPackage, FlatGeobuf, GeoParquet, FileGDB,
@@ -27,10 +26,8 @@ enum Expect {
     Imported(&'static str),
     /// Imports successfully and identifies the loss with a code, in a notice holding these words.
     Classified(LossCode, &'static str),
-    /// Loses it without a notice today, still adding a layer: what is lost.
-    Silent(&'static str),
 }
-use Expect::{Imported, Said, Silent};
+use Expect::{Imported, Said};
 
 /// Independent dBASE III table: one text field and one date, with no encoding ambiguity.
 /// Only the date changes: a valid February day or a nonexistent one, read as Null.
@@ -227,6 +224,21 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             geojson(&[r#"{"type":"Point","coordinates":[1,2,3]}"#]),
             Expect::Classified(LossCode::DroppedZm, "Z or M"),
         ),
+        // A measure without a height: GeoJSON positions have no XYM, so the Z is null.
+        case(
+            "GeoJSON: a measure",
+            "a.geojson",
+            geojson(&[point]),
+            geojson(&[r#"{"type":"Point","coordinates":[1,2,null,4]}"#]),
+            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+        ),
+        case(
+            "GeoJSON: a measure on a line's later vertex",
+            "a.geojson",
+            geojson(&[r#"{"type":"LineString","coordinates":[[0,0],[1,1]]}"#]),
+            geojson(&[r#"{"type":"LineString","coordinates":[[0,0],[1,1,null,7]]}"#]),
+            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+        ),
         case(
             "GeoJSON: an unreadable geometry",
             "a.geojson",
@@ -234,12 +246,36 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             geojson(&[point, r#"{"type":"Point","coordinates":["x",2]}"#]),
             Said("unreadable geometry"),
         ),
+        case(
+            "GeoJSON: a geometry collection of two members",
+            "a.geojson",
+            geojson(&[point, point]),
+            geojson(&[
+                point,
+                r#"{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[1,2]},{"type":"Point","coordinates":[3,4]}]}"#,
+            ]),
+            Expect::Classified(LossCode::DroppedFeature, "unreadable geometry"),
+        ),
         // TopoJSON.
         case(
             "TopoJSON: a height",
             "a.topojson",
             topo_line("[[0,0],[1,1]]"),
             topo_line("[[0,0,5],[1,1,6]]"),
+            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+        ),
+        case(
+            "TopoJSON: a measure",
+            "a.topojson",
+            topo_line("[[0,0],[1,1]]"),
+            topo_line("[[0,0,null,7],[1,1,null,8]]"),
+            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+        ),
+        case(
+            "TopoJSON: a measure on one position",
+            "a.topojson",
+            topo_line("[[0,0],[1,1]]"),
+            topo_line("[[0,0],[1,1,null,8]]"),
             Expect::Classified(LossCode::DroppedZm, "Z or M"),
         ),
         case(
@@ -276,6 +312,20 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             "a.csv",
             "wkt,id\n\"POINT(1 2)\",1\n",
             "wkt,id\n\"POINT Z(1 2 3)\",1\n",
+            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+        ),
+        case(
+            "CSV: a measure in WKT",
+            "a.csv",
+            "wkt,id\n\"POINT(1 2)\",1\n",
+            "wkt,id\n\"POINT M(1 2 4)\",1\n",
+            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+        ),
+        case(
+            "CSV: a measure on a WKT line",
+            "a.csv",
+            "wkt,id\n\"LINESTRING(0 0,1 1)\",1\n",
+            "wkt,id\n\"LINESTRING M(0 0 7,1 1 8)\",1\n",
             Expect::Classified(LossCode::DroppedZm, "Z or M"),
         ),
         case(
@@ -335,7 +385,7 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
                 "a.kml",
                 kml(&[&kml_polygon("1,1 2,1 2,2 1,1")]),
                 kml(&[&kml_polygon("1,1 x,y")]),
-                Imported("1 unreadable KML polygon hole was left out"),
+                Imported("1 KML polygon hole with fewer than three usable coordinates was left out"),
             )
         },
         case(
@@ -452,6 +502,16 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             ),
             Expect::Classified(LossCode::DroppedZm, "Z or M"),
         ),
+        case(
+            // GML can't mark a 3-D position as XYM, so a measure comes with a height: a 4-D position.
+            "GML: a measure",
+            "a.gml",
+            gml(r#"<gml:LineString srsName="urn:ogc:def:crs:EPSG::4326"><gml:posList>48 10 49 11</gml:posList></gml:LineString>"#),
+            gml(
+                r#"<gml:LineString srsName="urn:ogc:def:crs:EPSG::4326"><gml:posList srsDimension="4">48 10 5 7 49 11 6 8</gml:posList></gml:LineString>"#,
+            ),
+            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+        ),
         // GeoRSS.
         case(
             "GeoRSS: an unreadable place",
@@ -522,6 +582,21 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
     ];
 
     out.extend([
+        case("DXF: an unreadable supplied height", "a.dxf",
+            dxf(&["0 LINE 10 0 20 0 30 0 11 1 21 1"]),
+            dxf(&["0 LINE 10 0 20 0 30 bad 11 1 21 1"]),
+            Expect::Classified(LossCode::DroppedUnreadableZ, "1 unreadable supplied Z value could not be kept")),
+        case("DXF: an unreadable extrusion Z on a circle", "a.dxf",
+            dxf(&["0 CIRCLE 10 5 20 0 40 1 210 0 220 0 230 1"]),
+            dxf(&["0 CIRCLE 10 5 20 0 40 1 210 0 220 0 230 bad"]),
+            Expect::Classified(LossCode::AssumedExtrusionDirection, "1 DXF entity used a fallback direction because extrusion Z (group 230) was unreadable")),
+        case("DXF: a polyface face with a missing vertex", "a.dxf",
+            dxf(&["0 POLYLINE 70 64 0 VERTEX 70 64 10 0 20 0 0 VERTEX 70 64 10 1 20 0 0 VERTEX 70 64 10 0 20 1 0 VERTEX 70 128 71 1 72 2 73 3 0 VERTEX 70 128 71 1 72 2 73 3 74 0 0 SEQEND"]),
+            dxf(&["0 POLYLINE 70 64 0 VERTEX 70 64 10 0 20 0 0 VERTEX 70 64 10 1 20 0 0 VERTEX 70 64 10 0 20 1 0 VERTEX 70 128 71 1 72 2 73 3 0 VERTEX 70 128 71 1 72 2 73 3 74 99 0 SEQEND"]),
+            Expect::Classified(LossCode::DroppedRing, "1 polyface face with missing or too few vertices was left out")),
+    ]);
+
+    out.extend([
         case(
             "XLSX: a height in WKT",
             "a.xlsx",
@@ -589,7 +664,7 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             "a.xlsb",
             include_bytes!("../../testdata/reading-losses/book-clean.xlsb"),
             include_bytes!("../../testdata/reading-losses/book-short.xlsb"),
-            Silent("the point remains but all attribute fields and values are lost"),
+            Said("unsupported XLSB short-cell records"),
         ),
         case(
             "XLSB: a WKT geometry collection's later members",
@@ -795,13 +870,12 @@ fn check_shapefile_xy(ds: &rustgis_engine::data::Dataset, shape_type: Option<u8>
     Ok(())
 }
 
-/// Workbooks retain the point and two attributes except the pinned XLSB short-cell loss,
-/// which retains the point but drops every attribute field and value.
-fn check_workbook(ds: &rustgis_engine::data::Dataset, short_cells: bool) -> std::io::Result<()> {
+/// Workbooks which import retain the point and two attributes; unsupported short cells are refused.
+fn check_workbook(ds: &rustgis_engine::data::Dataset) -> std::io::Result<()> {
     use rustgis_engine::data::{Field, FieldType, Geometry, Value};
     use rustgis_engine::geom::Coord;
-    let fields = if short_cells { vec![] } else { vec![Field::new("id", FieldType::Integer), Field::new("note", FieldType::Text)] };
-    let attrs = if short_cells { vec![] } else { vec![Value::Int(7), Value::Null] };
+    let fields = vec![Field::new("id", FieldType::Integer), Field::new("note", FieldType::Text)];
+    let attrs = vec![Value::Int(7), Value::Null];
     if ds.fields != fields
         || ds.features.len() != 1
         || ds.features[0].geometry != Some(Geometry::Point(Coord::new(1.0, 2.0)))
@@ -985,10 +1059,10 @@ fn read(dir: &std::path::Path, file: &str, content: &[u8], beside: &[(&str, Vec<
             return Err(std::io::Error::other("native Shapefile fixture skipped a record"));
         }
     }
-    if rustgis_engine::data::sheets::is_sheet_name(file) {
+    if rustgis_engine::data::sheets::is_sheet_name(file) && !short_cells {
         let (native, report) = rustgis_engine::data::sheets::read(content, "a", None, &Default::default())
             .map_err(|e| std::io::Error::other(format!("native spreadsheet fixture: {e}")))?;
-        check_workbook(&native, short_cells)?;
+        check_workbook(&native)?;
         let height = content == include_bytes!("../../testdata/reading-losses/book-z.xlsx")
             || content == include_bytes!("../../testdata/reading-losses/book-z.ods")
             || content == include_bytes!("../../testdata/reading-losses/book-z.xls")
@@ -1097,7 +1171,7 @@ fn read(dir: &std::path::Path, file: &str, content: &[u8], beside: &[(&str, Vec<
         if s.map().layers.len() != 1 || !s.project.tables.is_empty() {
             return Err(std::io::Error::other("spreadsheet fixture didn't add exactly one layer"));
         }
-        check_workbook(&s.map().layers[0].dataset, short_cells)?;
+        check_workbook(&s.map().layers[0].dataset)?;
         if (content == include_bytes!("../../testdata/reading-losses/book-clean.xlsx")
             || content == include_bytes!("../../testdata/reading-losses/book-clean.ods")
             || content == include_bytes!("../../testdata/reading-losses/book-clean.xls")
@@ -1217,17 +1291,9 @@ fn a_reading_that_loses_something_says_so() {
             Said(words) | Imported(words) if clean.iter().any(|(text, _)| text.contains(words)) => {
                 failures.push(format!("{name}: the clean file says the loss it doesn't have ({words:?}): {clean:?}"))
             }
-            Imported(_) if !added => {
-                failures.push(format!("{name}: the valid lossy fixture was refused instead of imported: {new:?}"))
-            }
+            Imported(_) if !added => failures.push(format!("{name}: the valid lossy fixture was refused instead of imported: {new:?}")),
             Said(words) | Imported(words) if !new.iter().any(|(text, _)| text.contains(words)) => {
                 failures.push(format!("{name}: not said: nothing new holds {words:?}; new: {new:?}; the clean file said {clean:?}"))
-            }
-            Silent(lost) if !new.is_empty() => failures.push(format!(
-                "{name}: a new notice ({new:?}): if it says that {lost}, make the case Said; if not, change the lossy file so it gives only that loss"
-            )),
-            Silent(lost) if !added => {
-                failures.push(format!("{name}: the lossy file added no layer and said nothing, more than this case's loss ({lost})"))
             }
             _ => {}
         }
@@ -1307,4 +1373,21 @@ fn dxf_code(message: &str) -> Option<LossCode> {
     } else {
         None
     }
+}
+
+/// ZIP layer picking must retain drawing-wide unreadable heights beside the per-layer varying-Z note.
+#[test]
+fn zip_layer_pick_keeps_unreadable_z_notice() {
+    use base64::Engine;
+    let text = dxf(&["0 LINE 8 0 10 0 20 0 30 1 11 1 21 1 31 2", "0 3DFACE 8 0 10 0 20 0 30 bad 11 1 21 0 12 0 22 1"]);
+    let bytes = rustgis_engine::data::zip::write(&[("drawing.dxf".into(), text.into_bytes())]).unwrap();
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addDataBytes", &json!({"fileName":"drawing.zip", "data":base64::engine::general_purpose::STANDARD.encode(bytes), "layer":"polygons", "crs":"EPSG:4326"})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
+    assert!(matches!(s.map().layers[0].dataset.features[0].geometry, Some(rustgis_engine::data::Geometry::Polygon(_))));
+    let notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("unreadable supplied Z")).collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].loss(), Some(LossCode::DroppedUnreadableZ));
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
 }

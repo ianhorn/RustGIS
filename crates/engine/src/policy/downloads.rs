@@ -168,7 +168,6 @@ impl Session {
         }
         self.downloaded.retain(|(k, _)| *k != id);
         self.landed_reads.retain(|(k, _)| *k != id);
-        #[cfg(not(target_arch = "wasm32"))]
         self.landed_windows.retain(|(k, _)| *k != id);
         #[cfg(not(target_arch = "wasm32"))]
         self.landed_pages.retain(|(k, _)| *k != id);
@@ -426,7 +425,6 @@ impl Session {
             self.downloading.retain(|n| *n != id);
             self.downloaded.retain(|(n, _)| *n != id);
             self.landed_reads.retain(|(n, _)| *n != id);
-            #[cfg(not(target_arch = "wasm32"))]
             self.landed_windows.retain(|(n, _)| *n != id);
             #[cfg(not(target_arch = "wasm32"))]
             self.landed_pages.retain(|(n, _)| *n != id);
@@ -436,19 +434,17 @@ impl Session {
     }
     /// Whether a window read off the frame landed for download `id` (#1330).
     fn landed_window(&self, id: u64) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        return self.landed_windows.iter().any(|(n, _)| *n == id);
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = id;
-            false
-        }
+        self.landed_windows.iter().any(|(n, _)| *n == id)
     }
     /// Owns a principal-free predicate that survives queues and browser awaits.
     pub fn download_still(&self, id: u64) -> Option<crate::render::rustgis_tiles::cache::Still> {
         let claim = self.policy.work.claims.get(&id)?;
         let (c, live) = (claim.c.clone(), claim.live.clone());
-        Some(Arc::new(move || live.load(Ordering::SeqCst) && c.check().is_ok()))
+        let unsigned = !c.allows_reserved();
+        let still: crate::render::rustgis_tiles::cache::Still = Arc::new(move || live.load(Ordering::SeqCst) && c.check().is_ok());
+        // The app starts the download under this context: it carries the stop on implicit signing
+        // that the command's own context did, for a request that may not use connections.
+        Some(if unsigned { rustgis_data::source::remote::unsigned_still(still) } else { still })
     }
     /// Completes a read-in-place probe under its engine-held owner and exact original address.
     pub fn add_in_place_for(&mut self, id: u64, p: &Value) -> CmdResult {
@@ -498,7 +494,7 @@ impl Session {
                 || (key == "url" && ranged_claim(&claim.params).is_some_and(|u| value.as_str() == Some(u.as_str())))
                 // How an ArcGIS service draws the layer, read by the app from its description
                 // while reading its features (#2080).
-                || (key == "drawingInfo" && value.is_object() && claim.params.get("service").and_then(Value::as_bool) == Some(true));
+                || (key == "drawingInfo" && value.is_object() && crate::cmd::read_flag(&claim.params, "service"));
             if !refinement && claim.params.get(key) != Some(value) {
                 return Err("the download's address or parameters changed since it was requested".into());
             }

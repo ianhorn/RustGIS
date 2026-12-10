@@ -42,7 +42,13 @@ sha2 = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process", "fs"] }
 
+[features]
+# The layout check (`layout_reach`) for other crates' tests: the phone's surfaces in `rustgis-ui-touch`.
+testing = []
+
 [dev-dependencies]
+# A layer's rows as a slice, for tests written before they became columns (#2431).
+rustgis-data = { workspace = true, features = ["row-slice"] }
 tempfile = "3"
 # PDF downloads drawn off the frame (#2336).
 rustgis-engine = { workspace = true, features = ["pdf", "testing"] }

@@ -8,19 +8,35 @@ use crate::RustGisApp;
 use crate::theme::{Tokens, regular, semibold};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rustgis_engine::map::layout::{ElementKind, Layout, PT_PER_MM, frame_camera, line_length};
-use serde_json::{Value, json};
+use serde_json::json;
 
 mod actions;
+#[cfg(test)]
+mod anchor_tests;
+mod anchored;
+#[cfg(test)]
+mod drawn_tests;
 mod format;
 mod handles;
 mod interact;
+#[cfg(test)]
+mod refused_tests;
+#[cfg(test)]
+mod rotation_tests;
 mod section;
 mod snap;
 #[cfg(test)]
+mod table_tests;
+#[cfg(test)]
 mod tests;
+mod window;
+#[cfg(test)]
+mod window_tests;
 
 pub(crate) use actions::locked_delete;
 use actions::*;
+use anchored::*;
+pub(crate) use anchored::{nudged, say_no_place};
 pub use format::format;
 #[cfg(test)]
 use format::*;
@@ -28,6 +44,7 @@ use handles::*;
 use interact::*;
 use section::*;
 use snap::*;
+pub(crate) use window::{Window, detached, on_layout, show_window};
 
 /// Width of the rulers along the view's top and left edges (points).
 const RULER: f32 = 18.0;
@@ -54,20 +71,17 @@ pub(crate) fn say_frame_shadows(app: &mut RustGisApp, said: &rustgis_engine::ren
     // carries a count that changes as the page is drawn again, and the map view and a page say
     // each kind once between them.
     for (i, e) in said.notices.iter().enumerate() {
-        let key = said.keys.get(i).cloned().unwrap_or_else(|| e.clone());
+        let key = said.keys.get(i).cloned().unwrap_or_else(|| e.text.clone());
         if app.map.tile_errors.insert(key) {
-            app.session.warn(e.clone());
+            app.session.say_warning(e.clone());
         }
     }
 }
 
-/// Says the pictures of `layout` drawn as a grey box (see
+/// Says `notices`, what is said of the pictures a page draws as a grey box (see
 /// [`rustgis_engine::render::layout::pictures_not_drawn`]), each kind once, again only when what
-/// is said of them changes, and forgets it once none is left. Their images are decoded through the
-/// cache the page draws from.
-pub(crate) fn say_pictures_not_drawn(app: &mut RustGisApp, layout: &Layout) {
-    use rustgis_engine::render::layout::{pictures_not_drawn, pictures_notices};
-    let notices = pictures_notices(&pictures_not_drawn(layout));
+/// is said of them changes, and forgets it once none is left.
+pub(crate) fn say_pictures(app: &mut RustGisApp, notices: Vec<String>) {
     let note = Some(notices.join("\n")).filter(|n| !n.is_empty());
     if note != app.layout.picture_warning {
         for notice in notices {
@@ -82,7 +96,7 @@ pub(crate) fn say_pictures_not_drawn(app: &mut RustGisApp, layout: &Layout) {
 /// the interface's thread, which doesn't wait for them), so it is drawn again as they land, even
 /// while it was drawn (see [`preview_current`]).
 pub(crate) fn preview_key(base: &str, said: &rustgis_engine::render::ShadowsSaid, drawn_at: u64) -> String {
-    if said.to_come { format!("{base}#shadows@{drawn_at}") } else { base.to_string() }
+    if said.to_come() { format!("{base}#shadows@{drawn_at}") } else { base.to_string() }
 }
 
 /// Whether a preview kept under `kept` (see [`preview_key`]) is still the one `base` asks for:
@@ -96,6 +110,18 @@ pub(crate) fn preview_waits(kept: &str) -> bool {
     kept.contains("#shadows@")
 }
 
+/// A busy indicator centred at `at`: an arc turned an eighth on each repaint the page's wait asks
+/// for. Not [`egui::Spinner`], which repaints the window every frame for as long as a slow server
+/// takes.
+fn busy_mark(ui: &mut Ui, at: Pos2) {
+    let rect = Rect::from_center_size(at, vec2(18.0, 18.0));
+    let response = ui.allocate_rect(rect, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::ProgressIndicator, true, tl!("Page still loading")));
+    let turn = (ui.input(|i| i.time) / FRAMES_REDRAW_S).floor() as f32 * std::f32::consts::FRAC_PI_4;
+    let points = (0..=24).map(|i| at + 7.0 * egui::Vec2::angled(turn + i as f32 * (4.2 / 24.0))).collect();
+    ui.painter().add(egui::Shape::line(points, Stroke::new(3.0, ui.visuals().strong_text_color())));
+}
+
 /// What has landed so far: the tile cache's generation (tiles, styles, legend pictures, a raster's
 /// parts read in place) and the background reads' (a streamed layer's features, a source or
 /// raster opened by its address). Each goes up as something lands.
@@ -103,32 +129,53 @@ fn landings() -> (u64, u64) {
     (rustgis_engine::render::rustgis_tiles::cache::generation(), rustgis_engine::map::source::generation())
 }
 
+/// What a page is drawn for: the project's revision, the layout, the page's size on screen, its
+/// resolution and its size in millimetres. The texture is of the last key drawn, or of an earlier
+/// one when the last couldn't be.
+type PageKey = (u64, usize, [usize; 2], i64, i64, i64);
+
 /// A page drawn while something it shows was still on its way: a map frame's tiles or streamed
-/// reads (in the browser), cast shadows, or a legend's pictures (on every platform).
+/// reads, cast shadows, or a legend's pictures.
 #[derive(Clone, Copy)]
 struct PageWait {
     /// [`landings`] when it was drawn: anything landing since changes it.
     landed: (u64, u64),
     /// Whether a frame's tiles or reads were among what was missing: the page is drawn again as
-    /// they land, at most every [`FRAMES_REDRAW_S`]. Legend pictures alone draw it again only once
-    /// they all have, not on every fetch (the map's own tiles land too).
+    /// they land, once its `pause` is over. Legend pictures alone draw it again only once they
+    /// all have, not on every fetch (the map's own tiles land too).
     frames: bool,
-    /// When it was drawn (egui's time, seconds).
-    drawn: f64,
+    /// egui's time at the start of the first frame after the one that drew it, so the drawing is
+    /// over by then, whatever its frame did before it; `None` until that frame.
+    drawn: Option<f64>,
+    /// Seconds from `drawn` before what lands for a frame draws it again ([`redraw_pause`]).
+    pause: f64,
+}
+
+/// How long after a drawing that took `cost` is over the next one for what lands may start: at
+/// least [`FRAMES_REDRAW_S`], and, as it is drawn on the interface's thread (#3253), four times as
+/// long as the drawing held the window.
+fn redraw_pause(cost: std::time::Duration) -> f64 {
+    FRAMES_REDRAW_S.max(4.0 * cost.as_secs_f64())
 }
 
 /// Whether a page drawn while `w` was missing is due to be drawn again: something has landed since
 /// (it is now at `landed`), and either a frame was drawn short and the last drawing is at least
-/// [`FRAMES_REDRAW_S`] old at `now`, or only legend pictures were missing and none is still on its
+/// its pause old at `now`, or only legend pictures were missing and none is still on its
 /// way (`legends_pending`, asked only then).
 fn redraw_due(w: PageWait, landed: (u64, u64), now: f64, legends_pending: impl FnOnce() -> bool) -> bool {
-    w.landed != landed && if w.frames { now - w.drawn >= FRAMES_REDRAW_S } else { !legends_pending() }
+    w.landed != landed && if w.frames { w.drawn.is_some_and(|drawn| now - drawn >= w.pause) } else { !legends_pending() }
 }
 
 #[derive(Default)]
 pub struct LayoutView {
+    /// Whether the open layout is in a window of its own, and where that window is.
+    pub(crate) window: crate::detach::Detached,
+    /// The layout its window showed last frame: another one opened brings the window forward.
+    window_showing: Option<usize>,
     texture: Option<egui::TextureHandle>,
-    key: Option<(u64, usize, [usize; 2], i64, i64, i64)>,
+    /// The layout ([`Layout::instance_id`]) `texture` and `key` are of.
+    pictured: u64,
+    key: Option<PageKey>,
     /// What the page was drawn without: drawn again once it lands.
     page_wait: Option<PageWait>,
     /// The last clipping warning shown, cleared when the text fits or another layout opens.
@@ -137,8 +184,10 @@ pub struct LayoutView {
     section_warning: Option<String>,
     /// The last notice of the pictures the page draws as a grey box.
     picture_warning: Option<String>,
+    /// Why the page couldn't be drawn, as last said; none once it is drawn.
+    page_error: Option<String>,
     /// The layout (by its index) and the project revision its pictures were last checked at
-    /// ([`say_pictures_not_drawn`]): the check can decode pictures, so it runs once per layout and
+    /// ([`say_pictures`]): the check can decode pictures, so it runs once per layout and
     /// revision, not on every redraw of the page for a zoom or a resize.
     pictures_checked: Option<(usize, u64)>,
     /// The last notices of the profiles the page doesn't draw, or draws from fewer samples than
@@ -159,7 +208,7 @@ pub struct LayoutView {
     /// The selection the Format pane last opened for, by layout and element (ids are per layout):
     /// a new one opens it again, so closing the pane keeps the selection without the pane coming
     /// back by itself.
-    formatted: Option<(usize, u32)>,
+    formatted: Option<(u64, u32)>,
     /// The element whose fields the Format pane drew this frame, by layout and element: text
     /// typed into any other is saved at the end of the frame (`save_drafts`).
     drawn: Option<(usize, u32)>,
@@ -173,13 +222,18 @@ pub struct LayoutView {
     sketch: Vec<(f64, f64)>,
     /// Text being typed into the element properties, by (layout, element, field): kept here so
     /// keystrokes survive the frame, and saved when the field loses focus or stops being shown.
-    typing: std::collections::HashMap<(usize, u32, &'static str), String>,
+    typing: std::collections::HashMap<format::DraftKey, String>,
     /// The layouts (their [`Layout::instance_id`]), in their order, when `typing` last followed
     /// them ([`follow_project`]).
     typing_order: Vec<u64>,
+    /// Text a field sent to its element, by the same key: shown while the element still has the
+    /// value it was typed over, so a refused text stays to be corrected (#3348).
+    sent: std::collections::HashMap<format::DraftKey, format::Sent>,
     /// The layout shown, shared between frames until the project changes (layouts can hold
     /// megabytes of pictures, too much to copy every frame), keyed by layout and revision.
-    shown: Option<(usize, u64, std::rc::Rc<Layout>)>,
+    shown: Option<(usize, u64, std::sync::Arc<Layout>)>,
+    /// The same layout with its anchored elements where the page draws them (#3925), by the same key.
+    placed: Option<(usize, u64, std::sync::Arc<Layout>)>,
     /// The map series page count and the current page's name, by the same key.
     series: Option<(usize, u64, usize, String)>,
     /// Dragged elements don't snap (they do by default; Alt places freely for one drag).
@@ -203,7 +257,7 @@ pub struct LayoutView {
     /// The arrow-key nudges so far: how many runs of them there have been, and the last one's
     /// layout, element and time (seconds), for [`LayoutView::nudge_key`].
     nudges: u64,
-    nudged: Option<(usize, u32, f64)>,
+    nudged: Option<(u64, u32, f64)>,
 }
 
 /// How far (mm) an arrow key nudges the selected layout element, and with Shift.
@@ -211,22 +265,23 @@ pub const NUDGE_MM: f64 = 1.0;
 pub const NUDGE_FAST_MM: f64 = 10.0;
 
 impl LayoutView {
-    /// The undo key for an arrow key nudging element `id` of layout `li` at `now` (seconds): the
+    /// The undo key for an arrow key nudging element `id` of layout `layout_id` at `now` (seconds): the
     /// last nudge's while the same element keeps being nudged, at most a second apart, so a held
     /// key (or quick taps) is one step to undo.
-    pub fn nudge_key(&mut self, li: usize, id: u32, now: f64) -> String {
-        let same = self.nudged.is_some_and(|(l, i, t)| l == li && i == id && (0.0..=1.0).contains(&(now - t)));
+    pub fn nudge_key(&mut self, layout_id: u64, id: u32, now: f64) -> String {
+        let same = self.nudged.is_some_and(|(l, i, t)| l == layout_id && i == id && (0.0..=1.0).contains(&(now - t)));
         if !same {
             self.nudges = self.nudges.wrapping_add(1);
         }
-        self.nudged = Some((li, id, now));
+        self.nudged = Some((layout_id, id, now));
         format!("layout nudge {}", self.nudges)
     }
 }
 
-/// Forgets the selection, the text typed into its fields and the layouts' page views once another
-/// project has replaced the one they were for: its elements and layouts may have the same ids and
-/// names. Run after every command, after what agents and scripts sent, and before drafts are saved.
+/// Forgets the selection, the text typed into its fields or kept after a refusal, and the
+/// layouts' page views once another project has replaced the one they were for: its elements and
+/// layouts may have the same ids and names. Run after every command, after what agents and scripts
+/// sent, and before drafts are saved.
 pub(crate) fn follow_project(app: &mut RustGisApp) {
     let opened = app.session.opened;
     if app.layout.project.is_some_and(|p| p != opened) {
@@ -234,6 +289,7 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.formatted = None;
         app.layout.drawn = None;
         app.layout.typing.clear();
+        app.layout.sent.clear();
         app.layout.viewed = None;
         app.layout.text_warning = None;
         app.layout.section_warning = None;
@@ -260,11 +316,14 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
     if !app.layout.typing_order.iter().copied().eq(layouts.iter().map(Layout::instance_id)) {
         let was = std::mem::replace(&mut app.layout.typing_order, layouts.iter().map(Layout::instance_id).collect());
         let now = &app.layout.typing_order;
+        let place = |l: usize| now.iter().position(|m| Some(m) == was.get(l));
+        let follow = |(l, id, field): format::DraftKey| Some((place(l)?, id, field));
+        app.layout.drawn = app.layout.drawn.and_then(|(l, id)| Some((place(l)?, id)));
         let typing = std::mem::take(&mut app.layout.typing);
-        app.layout.typing = typing
-            .into_iter()
-            .filter_map(|((l, id, field), text)| Some(((now.iter().position(|m| Some(m) == was.get(l))?, id, field), text)))
-            .collect();
+        app.layout.typing = typing.into_iter().filter_map(|(key, text)| Some((follow(key)?, text))).collect();
+        // What a field sent goes with it, so a refused text isn't sent as new.
+        let sent = std::mem::take(&mut app.layout.sent);
+        app.layout.sent = sent.into_iter().filter_map(|(key, text)| Some((follow(key)?, text))).collect();
     }
 }
 
@@ -286,7 +345,7 @@ fn pan_preview(app: &mut RustGisApp, ctx: &egui::Context, layout: &Layout, id: u
     if *pitch != 0.0 {
         return None;
     }
-    let env = rustgis_engine::render::layout::series_env(layout, &app.session.project.maps);
+    let env = rustgis_engine::render::layout::series_env(layout, &app.session.project.maps).ok()?;
     let m = app.session.project.maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(map))?;
     let cam = frame_camera(m, *center, *scale, *bearing, *pitch);
     let k = 1.0 + 2.0 * PAN_OVERSCAN;
@@ -357,16 +416,122 @@ fn to_screen(page: Rect, s: f32, (x, y): (f64, f64)) -> Pos2 {
 }
 
 /// The layout to show, copied from the project only when it has changed since the last copy.
-fn shown_layout(app: &mut RustGisApp, li: usize) -> Option<std::rc::Rc<Layout>> {
+fn shown_layout(app: &mut RustGisApp, li: usize) -> Option<std::sync::Arc<Layout>> {
     let rev = app.session.revision;
     match &app.layout.shown {
         Some((i, r, l)) if *i == li && *r == rev => Some(l.clone()),
         _ => {
-            let l = std::rc::Rc::new(app.session.project.layouts.get(li).cloned()?);
+            let l = std::sync::Arc::new(app.session.project.layouts.get(li).cloned()?);
             app.layout.shown = Some((li, rev, l.clone()));
             Some(l)
         }
     }
+}
+
+/// Says the texts cut off on the page of the project's layout `li`, and keeps them for the
+/// Format pane.
+fn say_texts(
+    app: &mut RustGisApp,
+    ctx: &egui::Context,
+    li: usize,
+    losses: Vec<rustgis_engine::render::layout::TextLoss>,
+    note: Option<String>,
+) {
+    if note != app.layout.text_warning {
+        if let Some(note) = &note {
+            app.session.warn(note.clone());
+        }
+        app.layout.text_warning = note;
+    }
+    // The Format pane is drawn before the page: a count that changed shows on the next frame,
+    // without waiting for an input event.
+    let losses = Some((li, losses));
+    if app.layout.text_losses != losses {
+        app.layout.text_losses = losses;
+        ctx.request_repaint();
+    }
+}
+
+/// Handles the page of the layout named `name` not being drawn for `key`: the picture drawn
+/// before stays, Messages says why once, and the page is drawn again only once it changes or
+/// something lands, which may be what it was missing. One refused only because a tile archive was
+/// reloaded under it says nothing and is drawn again once its pause is over. `landed` is
+/// [`landings`] when its drawing started, which took `cost`.
+fn page_failed(
+    app: &mut RustGisApp,
+    ctx: &egui::Context,
+    name: &str,
+    key: PageKey,
+    landed: (u64, u64),
+    cost: std::time::Duration,
+    failed: rustgis_engine::cmd::layout::ViewFailed,
+) {
+    say_texts(app, ctx, key.1, failed.text_losses, failed.text_note);
+    app.layout.key = Some(key);
+    let wait = PageWait { landed, frames: true, drawn: None, pause: redraw_pause(cost) };
+    if failed.error == rustgis_engine::render::ARCHIVE_CHANGED {
+        // A reload may land nothing the view watches. `redraw_due` takes any landings other than
+        // the page's as news, and neither generation in [`landings`], counted up from 0, reaches
+        // `u64::MAX`: so the page is drawn again once its pause is over.
+        app.layout.page_wait = Some(PageWait { landed: (u64::MAX, u64::MAX), ..wait });
+        return;
+    }
+    app.layout.page_wait = Some(wait);
+    if app.layout.page_error.as_ref() != Some(&failed.error) {
+        let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", name), ("error", &failed.error)]);
+        app.session.notify(said, true);
+        app.layout.page_error = Some(failed.error);
+    }
+}
+
+/// Shows `drawn`, the page of the project's layout `li` drawn for `key`, and says what
+/// is said of it. `landed` is [`landings`] when its drawing started, at `started`.
+fn show_page(
+    app: &mut RustGisApp,
+    ctx: &egui::Context,
+    li: usize,
+    key: PageKey,
+    landed: (u64, u64),
+    started: web_time::Instant,
+    drawn: rustgis_engine::cmd::layout::ViewPage,
+) {
+    let pm = &drawn.pixmap;
+    let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
+    match &mut app.layout.texture {
+        Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+        None => app.layout.texture = Some(ctx.load_texture("layout", img, egui::TextureOptions::LINEAR)),
+    }
+    app.layout.key = Some(key);
+    app.layout.page_error = None;
+    say_frame_shadows(app, &drawn.shadows);
+    say_texts(app, ctx, li, drawn.text_losses, drawn.text_note);
+    if drawn.section_note != app.layout.section_warning {
+        // (The command that added or moved one has just said so.)
+        if let Some(note) = drawn.section_note.as_ref().filter(|n| app.session.notices.last().is_none_or(|last| last.text != **n)) {
+            app.session.warn(note.clone());
+        }
+        app.layout.section_warning = drawn.section_note;
+    }
+    if let Some(notices) = drawn.pictures {
+        say_pictures(app, notices);
+        app.layout.pictures_checked = Some((li, key.0));
+    }
+    if drawn.profiles != app.layout.profile_warning {
+        // (An export of this page may have just said the same; it isn't said twice.)
+        for note in drawn.profiles.iter().filter(|n| !app.layout.profile_warning.contains(n)) {
+            if app.session.notices.last().is_none_or(|last| last.text != *note) {
+                app.session.warn(note.clone());
+            }
+        }
+        app.layout.profile_warning = drawn.profiles;
+    }
+    // Tiles aren't waited for, so they don't hold the window (#3253): a frame drawn short of them
+    // or of cast shadows is drawn again as they land, and one short of legend pictures once they
+    // all have. Natively the streamed layers' reads are still waited for. Waiting for the frames
+    // draws it again anyway: the legends are asked about once they are whole.
+    let (frames, legends) = (drawn.frames, !drawn.frames && drawn.legends);
+    let pause = redraw_pause(started.elapsed());
+    app.layout.page_wait = (legends || frames).then_some(PageWait { landed, frames, drawn: None, pause });
 }
 
 /// The layout view: the active layout's page with its elements, rulers and guides, drawn from a
@@ -381,12 +546,15 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         app.layout.selected = None;
     }
     // Selecting an element shows its properties in the Format pane (#516). The pane is drawn
-    // before the page, so it shows them from the next frame.
-    let selected = app.layout.selected.map(|id| (li, id));
+    // before the page, so it shows them from the next frame. In the layout's window the pane is
+    // always there, beside the sheet: the main window's right pane stays as it is.
+    let selected = app.layout.selected.map(|id| (layout.instance_id(), id));
     if selected != app.layout.formatted {
         app.layout.formatted = selected;
         if selected.is_some() {
-            app.ui.open_right(crate::RightPane::Format);
+            if !window::detached(app) {
+                app.ui.open_right(crate::RightPane::Format);
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -398,7 +566,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 0.0, if t.dark { Color32::from_gray(38) } else { Color32::from_rgb(0xD9, 0xDD, 0xE3) });
     let (page, s) = page_rect(&app.layout, area, &layout);
-    interact(app, ui, &resp, &layout, li, page, s);
+    // Where the page draws an anchored element, not the box stored, is where it is hit and moved.
+    let Some(placed) = placed_layout(app, li) else { return };
+    interact(app, ui, &resp, &placed, li, page, s);
     // The right-click menu of the selected element: a right-click on empty page cleared the
     // selection, so none opens there, nor while a drawing tool is picked. Before the page is
     // drawn, as its rows change the layout.
@@ -410,7 +580,16 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // The properties, a drag or the menu may have just changed the layout: draw the page as it is
     // now, or the texture would be keyed to the new revision but show the old layout (#325).
     let Some(layout) = shown_layout(app, li) else { return };
+    let Some(placed) = placed_layout(app, li) else { return };
     let (page, s) = page_rect(&app.layout, area, &layout);
+    // The picture stays when a page can't be drawn, so it goes with its layout, whatever its name:
+    // never another's, nor another project's. So does why it couldn't be, as last said.
+    if app.layout.pictured != layout.instance_id() {
+        app.layout.pictured = layout.instance_id();
+        app.layout.texture = None;
+        app.layout.key = None;
+        app.layout.page_error = None;
+    }
 
     // Render the page at screen resolution when it changes.
     let ppp = ui.ctx().pixels_per_point();
@@ -423,75 +602,36 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // Read before drawing: something landing while it draws is a reason to draw again.
     let landed = landings();
     let now = ui.input(|i| i.time);
-    let due = app.layout.page_wait.is_some_and(|w| {
-        redraw_due(w, landed, now, || rustgis_engine::render::layout::legends_pending(&layout, &app.session.project.maps))
-    });
-    if (app.layout.key != Some(key) || due) && size[0] > 2 && size[1] > 2 {
-        let info = page_info(app, li);
-        let (drawn, said) = rustgis_engine::render::shadows_said(|| {
-            rustgis_engine::render::layout::render_pending(&layout, &mut app.session.project.maps, dpi, &info)
+    if let Some(w) = &mut app.layout.page_wait {
+        w.drawn.get_or_insert(now);
+    }
+    // Not under a drag or a frame's zoom still to be applied, which it would only make stutter.
+    let busy = app.layout.drag.is_some() || app.layout.frame_zoom.is_some();
+    let due = !busy
+        && app.layout.page_wait.is_some_and(|w| {
+            redraw_due(w, landed, now, || rustgis_engine::render::layout::legends_pending(&layout, &app.session.project.maps))
         });
-        if let Ok((pm, pending)) = drawn {
-            let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
-            match &mut app.layout.texture {
-                Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
-                None => app.layout.texture = Some(ui.ctx().load_texture("layout", img, egui::TextureOptions::LINEAR)),
-            }
-            app.layout.key = Some(key);
-            // Natively a frame's tiles were waited for, so drawing it again would wait again; only
-            // cast shadows still being worked out (`said.to_come`) come back as they land. Legend
-            // pictures are never waited for here, on any platform: `pending.legends` draws the page
-            // again once they have all landed (below).
-            let web = cfg!(target_arch = "wasm32");
-            let frames = (web && pending.frames) || said.to_come;
-            say_frame_shadows(app, &said);
-            let losses = rustgis_engine::render::layout::text_losses(&layout, &app.session.project.maps, dpi, &info);
-            let clipped = losses.iter().map(|l| (l.id, l.name.clone())).collect::<Vec<_>>();
-            let note = rustgis_engine::render::layout::clipped_text_notice(&layout, &clipped);
-            if note != app.layout.text_warning {
-                if let Some(note) = &note {
-                    app.session.warn(note.clone());
-                }
-                app.layout.text_warning = note;
-            }
-            let gaps = rustgis_engine::render::layout::sections_not_drawn(&layout, &app.session.project.maps);
-            let note = rustgis_engine::render::layout::sections_notice(&gaps.into_iter().map(|g| (g, 1)).collect(), 1);
-            if note != app.layout.section_warning {
-                // (The command that added or moved one has just said so.)
-                if let Some(note) = note.as_ref().filter(|n| app.session.notices.last().is_none_or(|last| last.text != **n)) {
-                    app.session.warn(note.clone());
-                }
-                app.layout.section_warning = note;
-            }
-            if app.layout.pictures_checked != Some((li, key.0)) {
-                say_pictures_not_drawn(app, &layout);
-                app.layout.pictures_checked = Some((li, key.0));
-            }
-            // From what the drawing read, not read again.
-            let notes = pending.profiles.into_iter().map(|n| (n, 1)).collect();
-            let said = rustgis_engine::render::layout::profiles_notice(&notes, 1);
-            if said != app.layout.profile_warning {
-                // (An export of this page may have just said the same; it isn't said twice.)
-                for note in said.iter().filter(|n| !app.layout.profile_warning.contains(n)) {
-                    if app.session.notices.last().is_none_or(|last| last.text != *note) {
-                        app.session.warn(note.clone());
-                    }
-                }
-                app.layout.profile_warning = said;
-            }
-            // The Format pane is drawn before the page: a count that changed shows on the next
-            // frame, without waiting for an input event.
-            let losses = Some((li, losses));
-            if app.layout.text_losses != losses {
-                app.layout.text_losses = losses;
-                ui.ctx().request_repaint();
-            }
-            // Waiting for the frames draws it again anyway: the legends are asked about once
-            // they are whole.
-            let legends = !frames && pending.legends;
-            app.layout.page_wait = (legends || frames).then_some(PageWait { landed, frames, drawn: now });
+    let blocked = layout.series_index(&app.session.project.maps).err().map(|error| match error.source_error {
+        Some(cause) => crate::i18n::fmt("Map series index layer '{layer}': {error}", &[("layer", error.layer), ("error", &cause)]),
+        None => crate::i18n::fmt(rustgis_engine::map::layout::INCOMPLETE_SERIES_INDEX, &[("layer", error.layer)]),
+    });
+    if blocked.is_some() {
+        app.layout.texture = None;
+        app.layout.key = None;
+        app.layout.series = None;
+        app.layout.page_wait = None;
+        app.layout.page_error = None;
+        app.layout.text_losses = None;
+    } else if (app.layout.key != Some(key) || due) && size[0] > 2 && size[1] > 2 {
+        let info = page_info(app, li);
+        let pictures = app.layout.pictures_checked != Some((li, key.0));
+        let started = web_time::Instant::now();
+        match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
+            Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
+            Err(failed) => page_failed(app, ui.ctx(), &layout.name, key, landed, started.elapsed(), failed),
         }
     }
+    // A page that failed waits too: nothing else may wake the interface when something lands.
     if app.layout.page_wait.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
@@ -532,7 +672,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             };
             let uv = Rect::from_min_max(src((e.x, e.y)), src((e.x + e.w, e.y + e.h)));
             let clip = painter.with_clip_rect(frame);
-            clip.rect_filled(frame, 0.0, Color32::WHITE);
+            // The page under it in its own colour (#2950), as a see-through frame shows once redrawn.
+            clip.rect_filled(frame, 0.0, layout.paper.map_or(Color32::WHITE, crate::theme::c32));
             match &app.layout.pan_preview {
                 // A pan: the frame's map with the overscan around it, moved with the pointer, so
                 // what comes into view is map, not the page beside the frame.
@@ -575,7 +716,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     }
     // The dragged element's outline where it will land, and the lines it snapped to.
     if let Some(p) = pointer
-        && let Some((dragged, r, sx, sy)) = drag_landing(&app.layout, ui, &layout, s, to_mm(page, s, p))
+        && let Some((dragged, r, sx, sy)) = drag_landing(&app.layout, ui, &placed, s, to_mm(page, s, p))
     {
         if let Some(x) = sx {
             vline(to_screen(page, s, (x, 0.0)).x, SNAP_COLOR);
@@ -584,10 +725,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             hline(to_screen(page, s, (0.0, y)).y, SNAP_COLOR);
         }
         // Turned as the element being dragged is.
-        let rot = layout.element(dragged).map_or(0.0, |e| e.rotation());
+        let rot = placed.element(dragged).map_or(0.0, |e| e.rotation());
         painter.add(egui::Shape::closed_line(turned_corners(page, s, r, rot).to_vec(), Stroke::new(1.5, accent)));
     }
-    if let Some(e) = app.layout.selected.and_then(|id| layout.element(id)) {
+    if let Some(e) = app.layout.selected.and_then(|id| placed.element(id)) {
         let r = Rect::from_min_max(to_screen(page, s, (e.x, e.y)), to_screen(page, s, (e.x + e.w, e.y + e.h)));
         // A turned text's box turned with it.
         let [lt, rt, rb, lb] = turned_corners(page, s, (e.x, e.y, e.w, e.h), e.rotation());
@@ -595,7 +736,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         // The handle under the pointer, or being dragged, is filled.
         let active = match app.layout.drag {
             Some(Drag::Resize(id, h, _)) if id == e.id => Some(h),
-            None => pointer.and_then(|p| handle_at(app, &layout, page, s, p)).map(|(_, h)| h),
+            None => pointer.and_then(|p| handle_at(app, &placed, page, s, p)).map(|(_, h)| h),
             _ => None,
         };
         if e.locked {
@@ -609,9 +750,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             }
             // A line's rotation handle: a round knob on a stem above it, filled while it's under
             // the pointer or turning.
-            if let Some((_, knob, _)) = rotate_handle(app, &layout, page, s) {
+            if let Some((_, knob, _)) = rotate_handle(app, &placed, page, s) {
                 let on = matches!(app.layout.drag, Some(Drag::Rotate(..)))
-                    || (app.layout.drag.is_none() && pointer.is_some_and(|p| rotate_at(app, &layout, page, s, p).is_some()));
+                    || (app.layout.drag.is_none() && pointer.is_some_and(|p| rotate_at(app, &placed, page, s, p).is_some()));
                 painter.line_segment([pos2(r.center().x, r.top()), knob], Stroke::new(1.2, accent));
                 painter.circle(knob, HANDLE * 0.6, if on { accent } else { Color32::WHITE }, Stroke::new(1.5, accent));
             }
@@ -657,6 +798,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         rulers(&painter, area, page, s, &layout, pointer, &t);
         RULER
     };
+    // The page is short of something still on its way (`page_wait`): a busy mark in the view's
+    // corner, so it doesn't pass for the whole page.
+    if app.layout.page_wait.is_some() && app.layout.page_error.is_none() {
+        busy_mark(ui, area.right_top() + vec2(-20.0, inset + 20.0));
+    }
     // Status: page size, zoom and hint.
     let hint = match app.layout.tool {
         Some("polygon") => tl!("Click the frame's corners · double-click to finish · Esc to stop").to_string(),
@@ -678,15 +824,17 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     let bg = Rect::from_min_size(pos2(area.min.x + inset + 10.0, area.max.y - g.size().y - 14.0), g.size() + vec2(14.0, 8.0));
     painter.rect_filled(bg, CornerRadius::same(10), t.ribbon.gamma_multiply(0.9));
     painter.galley(bg.min + vec2(7.0, 4.0), g, t.text_dim);
-    if layout.series.is_some()
-        && let Some((total, name)) = series_label(app, li)
-    {
-        let page_no = layout.series.as_ref().map_or(0, |s| s.page);
-        let label = crate::i18n::fmt(
+    let wrap_width = if blocked.is_some() { (area.width() - inset - 36.0).max(0.0) } else { f32::INFINITY };
+    let label = blocked.or_else(|| {
+        let page_no = layout.series.as_ref()?.page;
+        let (total, name) = series_label(app, li)?;
+        Some(crate::i18n::fmt(
             "Page {n} of {total}: {name}",
             &[("n", &(page_no + 1).to_string()), ("total", &total.to_string()), ("name", &name)],
-        );
-        let g = painter.layout_no_wrap(label, semibold(12.0), t.text);
+        ))
+    });
+    if let Some(label) = label {
+        let g = painter.layout(label, semibold(12.0), t.text, wrap_width);
         let bg = Rect::from_min_size(pos2(area.min.x + inset + 10.0, area.min.y + inset + 10.0), g.size() + vec2(16.0, 10.0));
         painter.rect_filled(bg, CornerRadius::same(10), t.ribbon);
         painter.galley(bg.min + vec2(8.0, 5.0), g, t.text);
@@ -703,7 +851,7 @@ fn series_label(app: &mut RustGisApp, li: usize) -> Option<(usize, String)> {
         return Some((*n, name.clone()));
     }
     let page = app.session.project.layouts.get(li).and_then(|l| l.series.as_ref()).map_or(0, |s| s.page);
-    let (n, name) = rustgis_engine::cmd::layout::series_info(&app.session, li, page)?;
+    let (n, name) = rustgis_engine::cmd::layout::series_info(&app.session, li, page).ok()??;
     app.layout.series = Some((li, rev, n, name.clone()));
     Some((n, name))
 }
@@ -717,34 +865,91 @@ pub fn page_info(app: &mut RustGisApp, li: usize) -> rustgis_engine::render::lay
 
 /// Saves the text typed into fields the Format pane didn't draw this frame: the selection or the
 /// layout changed, or the pane was closed or hidden, before the field could notice it lost focus.
-/// Runs once a frame, after the panes and the view.
+/// A text kept after a refusal is dropped with its field. A legend's label box goes only with its
+/// legend, as its row can be closed or filtered out while the legend stays shown, and its text is
+/// kept while the legend's is still the one it was typed over, so an accepted one isn't (#3436).
+/// Runs once a frame, after the panes, the view and the layout's window.
 pub(crate) fn save_drafts(app: &mut RustGisApp) {
     follow_project(app);
     let shown = app.layout.drawn.take();
-    let stale: Vec<_> = app.layout.typing.keys().filter(|(l, id, _)| Some((*l, *id)) != shown).copied().collect();
-    for key in stale {
-        let Some(text) = app.layout.typing.remove(&key) else { continue };
-        let (l, id, field) = key;
-        let current = app.session.project.layouts.get(l).and_then(|x| x.element(id)).and_then(|e| match (field, &e.kind) {
-            ("name", _) => Some(e.name.clone()),
-            ("text", ElementKind::Text { text, .. }) => Some(text.clone()),
-            ("title", ElementKind::Legend { title, .. } | ElementKind::Colorbar { title, .. }) => Some(title.clone()),
-            ("subtitle", ElementKind::Legend { subtitle, .. }) => Some(subtitle.clone()),
-            ("title", ElementKind::Chart { title, .. }) => title.clone(),
-            ("unitLabel", ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
+    save_typed(app, shown);
+    // What save_typed has no value for goes with an element no longer shown.
+    app.layout.typing.retain(|(l, id, _), _| Some((*l, *id)) == shown);
+    // A refused text goes with the field that showed it, a legend label's with its legend: then it
+    // is dropped, never sent again, one just saved for such an element too.
+    let layouts = &app.session.project.layouts;
+    app.layout.sent.retain(|(l, id, field), sent| {
+        let drawn = std::mem::take(&mut sent.drawn);
+        let kept = match field {
+            format::Field::Own(_) => drawn,
+            format::Field::Label { layer, class } => layouts
+                .get(*l)
+                .and_then(|x| x.element(*id))
+                .is_some_and(|e| format::legend_text(&e.kind, layer, class.as_deref()) == sent.was),
+        };
+        kept && Some((*l, *id)) == shown
+    });
+}
+
+/// Saves the text typed into the fields of every element but `shown` (all of them when `shown` is
+/// `None`), as far as their values are known here.
+fn save_typed(app: &mut RustGisApp, shown: Option<(usize, u32)>) {
+    let stale = app.layout.typing.keys().filter(|(l, id, _)| Some((*l, *id)) != shown).cloned().collect();
+    save_fields(app, stale);
+}
+
+/// Saves the text typed into the label boxes of legend `id` that aren't in `drawn`: a row closed
+/// or filtered out takes its boxes while the legend stays shown (#3436).
+fn save_hidden_labels(app: &mut RustGisApp, li: usize, id: u32, drawn: &std::collections::HashSet<format::Field>) {
+    let hidden = app
+        .layout
+        .typing
+        .keys()
+        .filter(|(l, i, field)| (*l, *i) == (li, id) && matches!(field, format::Field::Label { .. }) && !drawn.contains(field))
+        .cloned()
+        .collect();
+    save_fields(app, hidden);
+}
+
+/// Saves the text typed into the fields `keys`, as far as their values are known here.
+fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
+    use format::Field;
+    for key in keys {
+        let (l, id, field) = &key;
+        let current = app.session.project.layouts.get(*l).and_then(|x| x.element(*id)).and_then(|e| match (field, &e.kind) {
+            (Field::Own("name"), _) => Some(e.name.clone()),
+            (Field::Own("text"), ElementKind::Text { text, .. }) => Some(text.clone()),
+            (Field::Own("title"), ElementKind::Legend { title, .. } | ElementKind::Colorbar { title, .. }) => Some(title.clone()),
+            (Field::Own("subtitle"), ElementKind::Legend { subtitle, .. }) => Some(subtitle.clone()),
+            (Field::Own("title"), ElementKind::Chart { title, .. }) => title.clone(),
+            (Field::Own("unitLabel"), ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
+            (Field::Label { layer, class }, kind @ ElementKind::Legend { .. }) => Some(format::legend_text(kind, layer, class.as_deref())),
+            (Field::Own("crs"), ElementKind::MapFrame { grid: Some(g), .. }) => Some(g.crs.clone().unwrap_or_default()),
+            (field, ElementKind::MapFrame { sections, .. }) => {
+                format::section_place(field).and_then(|i| sections.get(i)).map(|s| s.name.clone())
+            }
             _ => None,
         });
-        if current.is_some_and(|c| c != text) {
-            // An emptied unit label gives the unit's abbreviation back, as the field does.
-            let value = if field == "unitLabel" && text.is_empty() { Value::Null } else { json!(text) };
-            let _ = app.run("layout.update", json!({"layout": l, "element": id, field: value}));
+        // A field with no value here (a chart's automatic title, a section line that is gone, a
+        // grid that is off) stays being typed.
+        let Some(current) = current else { continue };
+        let Some(text) = app.layout.typing.remove(&key) else { continue };
+        // The CRS box sends its text trimmed, so an untouched box sends nothing.
+        let text = if matches!(field, Field::Own("crs")) { text.trim().to_string() } else { text };
+        if let Some(text) = format::send(app, &key, &current, text) {
+            let mut p = format::field_change(&key.2, &current, text);
+            p["layout"] = json!(key.0);
+            p["element"] = json!(key.1);
+            let _ = app.run("layout.update", p);
         }
     }
 }
 
-/// Saves all text being typed, the field the Format pane shows included: for a command that
-/// draws the page before the pane runs this frame (the ribbon is drawn first).
+/// Saves the text being typed, the field the Format pane shows included: for a command that
+/// draws the page before the pane runs this frame (the ribbon is drawn first), and as the layout's
+/// window moves or its system window loses the keys (`window::Window`). A chart's
+/// automatic title has no value in [`save_typed`] and stays being typed.
 pub(crate) fn commit_drafts(app: &mut RustGisApp) {
-    app.layout.drawn = None;
-    save_drafts(app);
+    follow_project(app);
+    save_typed(app, None);
 }

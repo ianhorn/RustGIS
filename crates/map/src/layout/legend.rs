@@ -1,6 +1,7 @@
 //! The legend's limits and columns.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// The most layers a legend leaves out, and the most it orders (#3279).
 pub const MAX_LEGEND_EXCLUDED: usize = 1000;
@@ -13,6 +14,33 @@ pub const MAX_LEGEND_LABEL_CHARS: usize = 200;
 
 /// The longest subtitle a legend keeps, in characters (#3324).
 pub const MAX_LEGEND_SUBTITLE_CHARS: usize = 200;
+
+/// The size of a legend's line and polygon patches at its default text size, in points (#3559):
+/// the width and height they have always been drawn at, and what each may be set to. They grow and
+/// shrink with the legend's text size, as its rows do.
+pub const LEGEND_PATCH_WIDTH_PT: f64 = 16.0;
+pub const LEGEND_PATCH_HEIGHT_PT: f64 = 9.0;
+/// The narrowest and widest a legend's names and labels may be broken to, in mm (#3854).
+pub const LEGEND_WRAP_RANGE: std::ops::RangeInclusive<f64> = 5.0..=2000.0;
+
+pub const LEGEND_PATCH_WIDTH_RANGE: std::ops::RangeInclusive<f64> = 4.0..=100.0;
+pub const LEGEND_PATCH_HEIGHT_RANGE: std::ops::RangeInclusive<f64> = 3.0..=100.0;
+
+pub(super) fn legend_patch_width() -> f64 {
+    LEGEND_PATCH_WIDTH_PT
+}
+
+pub(super) fn is_legend_patch_width(width: &f64) -> bool {
+    *width == LEGEND_PATCH_WIDTH_PT
+}
+
+pub(super) fn legend_patch_height() -> f64 {
+    LEGEND_PATCH_HEIGHT_PT
+}
+
+pub(super) fn is_legend_patch_height(height: &f64) -> bool {
+    *height == LEGEND_PATCH_HEIGHT_PT
+}
 
 /// A legend's own labels for its layers' classes (#3187): by the layer's name (any case), the
 /// label the layer gives a class, and the text this legend shows instead.
@@ -97,6 +125,95 @@ impl<'de> Deserialize<'de> for ClassLabels {
                         match text {
                             Value::String(text) => {
                                 kept.insert(class, text);
+                            }
+                            _ => read.damaged = true,
+                        }
+                    }
+                    read.by_layer.insert(layer, kept);
+                }
+            }
+            _ => read.damaged = true,
+        }
+        Ok(read)
+    }
+}
+
+/// The classes a legend leaves out though the map draws them (#3735): by the layer's name (any
+/// case) and the label the layer gives each class, as [`ClassLabels`] names them.
+///
+/// A file's value of another shape is read keeping its good entries and marked `damaged`, so the
+/// read never fails; [`Layout::clamp`] clears the mark and counts the element.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HiddenClasses {
+    pub by_layer: BTreeMap<String, BTreeSet<String>>,
+    damaged: bool,
+}
+
+impl HiddenClasses {
+    /// No class left out.
+    pub const NONE: HiddenClasses = HiddenClasses { by_layer: BTreeMap::new(), damaged: false };
+
+    pub fn is_empty(&self) -> bool {
+        self.by_layer.is_empty()
+    }
+
+    /// The classes left out of the layer named `name`, in any case.
+    pub fn of(&self, name: &str) -> Option<&BTreeSet<String>> {
+        self.by_layer.get(name).or_else(|| self.by_layer.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| c))
+    }
+
+    /// Brought into range, as [`ClassLabels`] are: layers left with no class go, one entry per
+    /// layer in any case, at most [`MAX_LEGEND_LABELS`] classes in all. A class's name is never
+    /// cut: it would no longer match. Whether anything was cut.
+    pub(super) fn clamp(&mut self) -> bool {
+        // Cleared, not counted here: `Layout::clamp` counts the element as adjusted because the
+        // mark differs from the copy it took before.
+        self.damaged = false;
+        let mut cut = false;
+        let mut seen = std::collections::HashSet::new();
+        let mut room = MAX_LEGEND_LABELS;
+        self.by_layer.retain(|name, classes| {
+            if classes.is_empty() {
+                return false;
+            }
+            if room == 0 || !seen.insert(name.to_ascii_lowercase()) {
+                cut = true;
+                return false;
+            }
+            while classes.len() > room {
+                classes.pop_last();
+                cut = true;
+            }
+            room -= classes.len();
+            true
+        });
+        cut
+    }
+}
+
+impl Serialize for HiddenClasses {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.by_layer.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for HiddenClasses {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<HiddenClasses, D::Error> {
+        use serde_json::Value;
+        let mut read = HiddenClasses::default();
+        match Value::deserialize(d)? {
+            Value::Null => {}
+            Value::Object(layers) => {
+                for (layer, classes) in layers {
+                    let Value::Array(classes) = classes else {
+                        read.damaged = true;
+                        continue;
+                    };
+                    let mut kept = BTreeSet::new();
+                    for class in classes {
+                        match class {
+                            Value::String(class) => {
+                                kept.insert(class);
                             }
                             _ => read.damaged = true,
                         }
@@ -210,6 +327,14 @@ pub enum LegendSizes {
 impl LegendSizes {
     pub const ALL: [LegendSizes; 2] = [LegendSizes::Rows, LegendSizes::Nested];
 
+    /// What the Format pane calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            LegendSizes::Rows | LegendSizes::Invalid => "One row each",
+            LegendSizes::Nested => "Nested on one base",
+        }
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             LegendSizes::Rows | LegendSizes::Invalid => "rows",
@@ -249,6 +374,83 @@ impl<'de> Deserialize<'de> for LegendSizes {
             None | Some(serde_json::Value::Null) => LegendSizes::default(),
             Some(serde_json::Value::String(s)) => LegendSizes::from_name(&s).unwrap_or(LegendSizes::Invalid),
             Some(_) => LegendSizes::Invalid,
+        })
+    }
+}
+
+/// The shape of the patch of a polygon, raster class or geometry-less row (#3835), within the
+/// patch's width and height.
+///
+/// `Invalid` is what a file's unknown name or wrong kind of value is read as; it is never kept:
+/// [`Layout::clamp`] sends it to the default and counts the element, and a save leaves it out, as
+/// it does the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LegendPatchShape {
+    /// The whole patch.
+    #[default]
+    Rectangle,
+    /// The whole patch, its corners rounded by a quarter of its shorter side.
+    Rounded,
+    /// A circle as wide as the patch's shorter side, in its middle.
+    Circle,
+    /// A value read from a file that is not a name; repaired to the default on load.
+    #[doc(hidden)]
+    Invalid,
+}
+
+impl LegendPatchShape {
+    pub const ALL: [LegendPatchShape; 3] = [LegendPatchShape::Rectangle, LegendPatchShape::Rounded, LegendPatchShape::Circle];
+
+    /// What the Format pane calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            LegendPatchShape::Rectangle | LegendPatchShape::Invalid => "Rectangle",
+            LegendPatchShape::Rounded => "Rounded",
+            LegendPatchShape::Circle => "Circle",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            LegendPatchShape::Rectangle | LegendPatchShape::Invalid => "rectangle",
+            LegendPatchShape::Rounded => "rounded",
+            LegendPatchShape::Circle => "circle",
+        }
+    }
+
+    /// `rectangle`, `rounded` or `circle` in any case, trimmed.
+    pub fn from_name(s: &str) -> Option<LegendPatchShape> {
+        let s = s.trim();
+        LegendPatchShape::ALL.into_iter().find(|v| v.code().eq_ignore_ascii_case(s))
+    }
+
+    /// This value, or the default where it is [`LegendPatchShape::Invalid`].
+    pub fn kept(self) -> LegendPatchShape {
+        if self == LegendPatchShape::Invalid { LegendPatchShape::default() } else { self }
+    }
+
+    /// Whether a save leaves it out: a rectangle, or a value that is not a name, which reads back
+    /// as one.
+    pub fn is_rectangle(&self) -> bool {
+        self.kept() == LegendPatchShape::Rectangle
+    }
+}
+
+impl Serialize for LegendPatchShape {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.kept().code())
+    }
+}
+
+impl<'de> Deserialize<'de> for LegendPatchShape {
+    /// A name as [`LegendPatchShape::from_name`] reads it; null as the default; anything else as
+    /// `Invalid`, so the read never fails and `Layout::clamp` repairs and counts it.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<LegendPatchShape, D::Error> {
+        let v: Option<serde_json::Value> = Deserialize::deserialize(d)?;
+        Ok(match v {
+            None | Some(serde_json::Value::Null) => LegendPatchShape::default(),
+            Some(serde_json::Value::String(s)) => LegendPatchShape::from_name(&s).unwrap_or(LegendPatchShape::Invalid),
+            Some(_) => LegendPatchShape::Invalid,
         })
     }
 }

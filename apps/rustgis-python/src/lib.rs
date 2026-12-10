@@ -121,23 +121,18 @@ struct Losses {
 }
 
 impl Losses {
-    /// Sets aside the losses `session` gave since the last call, for the calling thread, while
-    /// their notices are still in its queue (after every call, so before `take_notices` drains
-    /// it). One the queue no longer keeps (past its last 200) is set aside as one entry per code
-    /// that says how many.
+    /// Sets aside the losses `session` gave since the last call, for the calling thread. It runs
+    /// after each native call; the notice mark and the counts taken then keep the tally right
+    /// whatever has drained the queue since. One the queue no longer keeps (past its last 200) is
+    /// set aside as one entry per code that says how many ([`Session::losses_not_kept`]).
     fn collect(&mut self, session: &Session) {
         let thread = std::thread::current().id();
         let kept: Vec<(LossCode, String)> =
             session.notices_since(self.mark).iter().filter_map(|n| n.loss().map(|code| (code, n.text.clone()))).collect();
-        for &(code, given) in session.losses_given() {
-            let was = self.given.iter().find(|(c, _)| *c == code).map_or(0, |(_, n)| *n);
-            let held = kept.iter().filter(|(c, _)| *c == code).count() as u64;
-            let lost = given.saturating_sub(was).saturating_sub(held);
-            if lost > 0 {
-                let spec = code.spec();
-                let text = format!("{lost} further {} notice(s) were not kept", spec.id);
-                self.pending.push((thread, (spec.kind.id().into(), spec.id.into(), text)));
-            }
+        for (code, lost) in session.losses_not_kept(self.mark, &self.given) {
+            let spec = code.spec();
+            let text = format!("{lost} further {} notice(s) were not kept", spec.id);
+            self.pending.push((thread, (spec.kind.id().into(), spec.id.into(), text)));
         }
         self.pending.extend(kept.into_iter().map(|(code, text)| (thread, (code.spec().kind.id().into(), code.spec().id.into(), text))));
         self.mark = session.notice_mark();
@@ -181,6 +176,33 @@ impl Engine {
             self.with_session(py, |session| session.run(id, &params).map(|value| value.to_string()).map_err(|e| format!("{id}: {e}")));
         self.flush(py);
         result.map_err(RustGISError::new_err)
+    }
+
+    /// Writes a startup setting, optionally conditioned on the generation of its last write.
+    #[pyo3(signature = (key, params, expected=None))]
+    fn _write_setting(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        params: &str,
+        expected: Option<u64>,
+    ) -> PyResult<Option<rustgis_engine::data::SettingWrite>> {
+        let params: Value = serde_json::from_str(params).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let value = params.get(key).ok_or_else(|| PyValueError::new_err("missing process setting"))?;
+        let command = match key {
+            "threads" => "gp.threads",
+            "mib" => "gp.readBudget",
+            _ => return Err(RustGISError::new_err("unknown process setting")),
+        };
+        let written = with_native(py, || rustgis_engine::cmd::workflows::write_process_setting(command, value, expected))
+            .map_err(|e| RustGISError::new_err(format!("{command}: {e}")))?;
+        // As `gp.readBudget` itself does, a cap the memory can't give in full goes in the notices.
+        if command == "gp.readBudget"
+            && let Some(note) = rustgis_engine::data::source::read_budget::lowered_note()
+        {
+            self.with_session(py, |session| session.notify(note, false));
+        }
+        Ok(written)
     }
 
     /// The map as a PNG: `width` and `height` in pixels (the view's own size when left out) at

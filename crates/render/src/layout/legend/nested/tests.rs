@@ -23,19 +23,28 @@ fn circles(min: f32, max: f32, edge: f32) -> Map {
 fn options(sizes: LegendSizes) -> LegendOptions<'static> {
     static LABELS: BTreeMap<String, String> = BTreeMap::new();
     static CLASSES: std::sync::LazyLock<ClassLabels> = std::sync::LazyLock::new(Default::default);
+    static HIDDEN: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
     LegendOptions {
         hide_other: false,
         show_no_data: false,
         names: false,
         exclude: &[],
         layer_order: &[],
+        column_breaks: &[],
+        one_row: false,
         labels: &LABELS,
         class_labels: &CLASSES,
+        hidden_classes: &HIDDEN,
         counts: None,
         scale: 1e6,
         size: 1.0,
         text_size: rustgis_map::layout::LEGEND_TEXT_PT,
         sizes,
+        patch: Default::default(),
+        face: Default::default(),
+        styles: Default::default(),
+        halo: Default::default(),
+        wrap: None,
     }
 }
 
@@ -159,6 +168,8 @@ fn classes_stay_rows_over_a_size_block() {
         other_fills: Vec::new(),
         expression: None,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     };
     l.size_by = Some(rustgis_map::symbol_by::SizeBy {
         field: "n".into(),
@@ -207,6 +218,8 @@ fn a_size_of_zero_takes_no_ink_and_gets_no_edge() {
         other_fills: Vec::new(),
         expression: None,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     };
     l.size_by = Some(rustgis_map::symbol_by::SizeBy {
         field: "n".into(),
@@ -286,7 +299,14 @@ fn every_mark_stands_on_the_base_and_its_leader_meets_its_top() {
                 let mut pm = Pixmap::new(800, 800).unwrap();
                 pm.fill(tiny_skia::Color::WHITE);
                 crate::canvas::with_canvas(&mut pm, |c| {
-                    draw(c, (0.0, 0.0, 400.0), (l, &block), (opacity, 1e6), (1.0, 4.0), (500.0, none));
+                    draw(
+                        c,
+                        (0.0, 0.0, 400.0, 0.0),
+                        (l, &block),
+                        (opacity, 1e6),
+                        (1.0, (super::super::Pass::Ink, Default::default(), 4.0)),
+                        (500.0, none, none, Default::default(), Default::default()),
+                    );
                 });
                 let rows: Vec<u32> = (0..800).filter(|&y| (0..800).any(|x| pm.pixel(x, y).unwrap().green() < 235)).collect();
                 let (top, bottom) = (rows[0] as f32, rows[rows.len() - 1] as f32 + 1.0);
@@ -380,4 +400,88 @@ fn a_mark_that_does_not_show_gets_no_edge() {
     assert_eq!(edged(&entry.symbol, &[], 1.0, INK).0, entry.symbol);
     let LegendRow::Sizes(_, plain) = block(l, vec![entry], 1e6) else { panic!() };
     assert_eq!(plain[0].1.height(), 0.0);
+}
+
+#[test]
+fn a_nested_blocks_labels_are_drawn_in_the_legends_face() {
+    if !crate::fonts::serif_available() {
+        return;
+    }
+    let map = circles(8.0, 40.0, 0.0);
+    let draw = |face: crate::text::Face| {
+        let mut pm = Pixmap::new(200, 200).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap();
+            let opts = LegendOptions { face, ..options(LegendSizes::Nested) };
+            legend_missing(c, r, &map, (("", ""), 1, LegendFit::Manual), None, opts, INK, 1.0);
+        });
+        pm
+    };
+    let serif = draw(crate::text::Face { serif: true, ..Default::default() });
+    assert!(draw(Default::default()).data() != serif.data());
+}
+
+#[test]
+fn a_nested_blocks_labels_take_the_label_levels_weight_and_colour() {
+    use rustgis_map::layout::{LegendLevel, LegendStyles};
+    let map = circles(8.0, 40.0, 0.0);
+    let draw = |label: LegendLevel| {
+        let mut pm = Pixmap::new(200, 200).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap();
+            let opts = LegendOptions { styles: LegendStyles { label, ..Default::default() }, ..options(LegendSizes::Nested) };
+            legend_missing(c, r, &map, (("", ""), 1, LegendFit::Manual), None, opts, INK, 1.0);
+        });
+        pm
+    };
+    let plain = draw(Default::default());
+    assert!(draw(LegendLevel { bold: Some(true), ..Default::default() }).data() != plain.data(), "bold");
+    let blue = draw(LegendLevel { color: Some(Rgba::rgb(0, 0, 220)), ..Default::default() });
+    let blues = |pm: &Pixmap| pm.pixels().iter().any(|p| p.blue() > 150 && p.red() < 90 && p.green() < 90);
+    assert!(blues(&blue) && !blues(&plain), "colour");
+}
+
+#[test]
+fn a_nested_blocks_larger_labels_take_taller_lines() {
+    use rustgis_map::layout::{LegendLevel, LegendStyles};
+    let map = circles(8.0, 40.0, 0.0);
+    let rows = legend_rows(&map, None, &options(LegendSizes::Nested));
+    let block = rows.iter().find_map(|row| if let LegendRow::Sizes(_, block) = row { Some(block) } else { None }).unwrap();
+    let sides = symbol_sides(&rows, 1e6);
+    for (size, line) in [(1.5, LINE * 1.5), (0.5, LINE)] {
+        let label = LegendLevel { size: Some(size), ..Default::default() };
+        let look = Look { styles: LegendStyles { label, ..Default::default() }, ..Look::default() };
+        let sizes = RowSizes::of(&rows, &sides, 1.0, look);
+        let m = Measured::new(&rows, &sides, &sizes);
+        assert!(m.heights.contains(&places(&heights(block), line).2), "{size}: {:?}", m.heights);
+    }
+}
+
+/// A block's labels take the legend's halo (#3722); its markers and leaders none.
+#[test]
+fn a_nested_blocks_labels_take_the_halo_and_its_markers_none() {
+    use rustgis_map::layout::TextHalo;
+    let map = circles(8.0, 40.0, 0.0);
+    let draw = |halo: TextHalo| {
+        let mut pm = Pixmap::new(200, 200).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap();
+            let opts = LegendOptions { halo, ..options(LegendSizes::Nested) };
+            legend_missing(c, r, &map, (("", ""), 1, LegendFit::Manual), None, opts, INK, 1.0);
+        });
+        pm
+    };
+    let magenta = Rgba::rgb(255, 0, 255);
+    let (plain, haloed) = (draw(Default::default()), draw(TextHalo { on: true, color: Some(magenta), width: 10.0, damaged: false }));
+    let inked = |p: &tiny_skia::PremultipliedColorU8| {
+        let is = |c: Rgba| p.red() == c.r() && p.green() == c.g() && p.blue() == c.b();
+        is(RED) || is(INK)
+    };
+    assert!(haloed.pixels().iter().any(|p| p.red() == 255 && p.green() == 0 && p.blue() == 255));
+    for (before, after) in plain.pixels().iter().zip(haloed.pixels()) {
+        assert!(!inked(before) || before == after, "{before:?} became {after:?}");
+    }
 }

@@ -7,7 +7,7 @@ use rustgis_map::{Basemap, Bookmark, Map, Projection};
 use serde_json::{Value, json};
 
 use super::{f, ps};
-use crate::{CmdResult, CommandSpec as C, Session};
+use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 pub fn commands() -> Vec<C> {
     vec![
@@ -77,7 +77,7 @@ pub fn commands() -> Vec<C> {
         .view()
         .params(r#"{"scale": number}"#),
         C::new("map.basemap", "Basemap", "Home › Add", basemap).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r##"{"name": "paper"|"midnight"|"ocean"|"atlas"|"blank", "keepTiles"?: bool (keeps the web tile basemaps over it), "color"?: "#RRGGBB" (blank: the paper's colour, drawn where a blank map draws white, the tilted view's sky included; null or #FFFFFF: white; default: as it was. Another basemap takes the paper off and keeps its own colours; a color given with it is said as a warning)}"##),
+            .params(r##"{"name": "paper"|"midnight"|"ocean"|"atlas"|"blank" (or "none"), "keepTiles"?: bool (keeps the web tile basemaps over it), "color"?: "#RRGGBB" (blank: the paper's colour, drawn where a blank map draws white, the tilted view's sky included; null: reset to default paper; default: as it was. Another basemap takes the paper off and keeps its own colours; a color given with it is said as a warning)}"##),
         C::new("map.graticule", "Graticule", "View › Display", graticule).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r##"{"on"?: bool (toggles when omitted, on when a type or crs is given, kept as it is when only onTop or color is given), "type"?: "degrees"|"measured"|"utm"|"mgrs", "crs"?: a projected system for the measured grid (EPSG:2056, WKT or a PROJ string; "" or null: the map's own when projected, else the UTM zone at the view's centre), "onTop"?: bool (the lines over the layers, under the labels; false or null: with the basemap, under the layers), "color"?: "#RRGGBB"|"#RRGGBBAA" ("" or null: the basemap's)}"##),
         C::new("map.reloadWebLayers", "Reload Web Layers", "View › Display", |_, _| {
@@ -95,6 +95,7 @@ pub fn commands() -> Vec<C> {
                 }
             }
             let m = s.map_mut();
+            let before = m.projection.code();
             let next = if given.is_empty() {
                 match ps(p, "type") {
                     Some(t) => Projection::from_code(t)?,
@@ -106,11 +107,18 @@ pub fn commands() -> Vec<C> {
             };
             m.set_projection(next);
             let out = json!({"projection": m.projection.code(), "label": m.projection.label()});
+            // Frames on this map now centred where its projection can't show the centre (a pole
+            // on Web Mercator) are drawn centred elsewhere: one counted notice for them all (#2684).
+            // Said only when the projection changed: setting it again changes no frame.
+            if out["projection"].as_str() != Some(before.as_str()) {
+                super::layout::say_unplaced_on_active_map(s);
+            }
             if s.auto_cache {
                 super::workspace::fill_cache(s);
             }
             Ok(out)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
         .params(r#"{"type"?: "mercator"|"globe"|preset id (with parameters: "robinson +lon_0=150")|"EPSG:<code>"|"ESRI:<code>" (toggles the globe when omitted), "lon_0"?: degrees (a preset's central meridian), "lat_1"?, "lat_2"?: degrees (a conic preset's standard parallels; these apply to the map's own preset when type is omitted)}"#),
         C::new("map.projections", "Projections", "View › View", |_, _| {
             let mut v = vec![json!({"id": "mercator", "label": "Web Mercator"}), json!({"id": "globe", "label": "Globe"})];
@@ -1141,7 +1149,7 @@ pub(crate) fn go_to_view(
     pitch: Option<f64>,
 ) -> Result<(), String> {
     let m = s.map();
-    let flat = m.flat();
+    let flat = m.flat().unnoted();
     let lonlat = match center {
         Some(c) => c,
         None => flat.inverse(m.camera.center).ok_or("the view shows no part of the Earth")?,
@@ -1308,9 +1316,12 @@ fn graticule(s: &mut Session, p: &Value) -> CmdResult {
 
 fn basemap(s: &mut Session, p: &Value) -> CmdResult {
     let n = s_name(p)?;
-    let basemap = Basemap::from_code(n).ok_or_else(|| format!("unknown basemap '{n}'"))?;
-    // The blank basemap's paper (#2532): absent keeps it, null takes it off (white).
+    // "none" is the word people reach for when they mean the basemap that draws only paper.
+    let basemap = if n.trim().eq_ignore_ascii_case("none") { Some(Basemap::Blank) } else { Basemap::from_code(n) };
+    let basemap = basemap.ok_or_else(|| unknown_basemap(n))?;
+    // Omit paper colour to keep it. Null restores the theme's canvas on screen and white in exports.
     let paper = super::opaque_color(p, "color")?;
+    s.basemap_choices = s.basemap_choices.wrapping_add(1);
     let m = s.map_mut();
     m.basemap = basemap;
     // A built-in basemap takes the place of the web basemaps (tile overlays stay).
@@ -1326,10 +1337,20 @@ fn basemap(s: &mut Session, p: &Value) -> CmdResult {
             return Ok(json!({"warning": warning}));
         }
     } else if let Some(paper) = paper {
-        // White is the blank basemap's own paper: nothing to keep, or to require of a reader.
-        m.paper = paper.filter(|c| *c != rustgis_map::Rgba::rgb(0xFF, 0xFF, 0xFF));
+        m.paper = paper;
     }
     Ok(Value::Null)
+}
+
+/// The refusal of an unknown basemap, naming the ones there are (#3742).
+fn unknown_basemap(n: &str) -> String {
+    let codes: Vec<&str> = Basemap::ALL.iter().map(|b| b.code()).collect();
+    let list = match codes.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        Some((last, _)) => (*last).to_string(),
+        None => String::new(),
+    };
+    format!("unknown basemap '{n}': {list} (\"none\" is blank)")
 }
 
 fn add_bookmark(s: &mut Session, p: &Value) -> CmdResult {
@@ -1394,7 +1415,7 @@ fn place_at(map: &Map, lonlat: Coord, ground: f64) -> Option<rustgis_map::Camera
     if !(ground.is_finite() && ground > 0.0) {
         return None;
     }
-    let flat = map.flat();
+    let flat = map.flat().unnoted();
     let center = flat.forward_checked(lonlat)?;
     let mut camera = map.camera;
     camera.center = center;
@@ -1581,7 +1602,11 @@ fn new_map(s: &mut Session, p: &Value) -> CmdResult {
         name = format!("{base}{i}");
     }
     let mut m = Map::new(name.clone());
-    (m.basemap, m.paper) = (s.map().basemap, s.map().paper);
+    if let Some(basemap) = s.new_map_basemap {
+        m.basemap = basemap;
+    } else {
+        (m.basemap, m.paper) = (s.map().basemap, s.map().paper);
+    }
     // Drawn in the project's coordinate system, where the active map is looking; one a map can't
     // be drawn in is said, and the map starts in Web Mercator as without one.
     if let Some(crs) = s.project.coordinate_system {

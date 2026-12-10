@@ -78,6 +78,8 @@ fn a_strict_run_stops_at_a_command_that_loses_data() {
     assert!(err.contains("stopped after edit.calculateField") && err.contains("changed.truncated (1 notice)"), "{err}");
     let printed = String::from_utf8_lossy(&out.stdout);
     assert!(!printed.contains("\"cores\""), "the command after it didn't run: {printed}");
+    // The command the run stopped after did run: its result is printed before the stop.
+    assert!(printed.trim_end().ends_with("\"rows\": 2\n}"), "the stopping command's result: {printed}");
 }
 
 /// A failed command still reports the losses its rollback can't take back (a counted omission):
@@ -134,4 +136,117 @@ fn explain_says_what_a_code_means_and_what_to_do_offline() {
     let unknown = explain(&["dropped.everything"]);
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("not a loss code"));
+}
+
+/// Previously plain notices must now stop a strict run and accept only their matching allowance.
+#[test]
+fn strict_classifies_csv_protection_and_xy_crs_assumptions() {
+    for (property, value, command, code) in [
+        ("=label", "safe", r#"data.convert={"format":"csv","layer":"points"}"#, "changed.field-name"),
+        ("label", "=SUM(A1)", r#"data.convert={"format":"csv","layer":"points"}"#, "changed.csv-guard"),
+        ("label", "safe", r#"gp.run={"tool":"xyTableToPoint","params":{"input":"points","x":"x","y":"y"}}"#, "assumed.crs"),
+    ] {
+        let mut properties = serde_json::json!({"x": 1, "y": 2});
+        properties[property] = serde_json::json!(value);
+        let geojson = serde_json::json!({"type":"FeatureCollection", "features":[{"type":"Feature", "geometry":{"type":"Point","coordinates":[1,2]}, "properties":properties}]});
+        let add = format!("layer.addDataText={}", serde_json::json!({"fileName":"points.geojson", "text":geojson.to_string()}));
+        for allow in [false, true] {
+            let mut args = vec!["--strict", "--cmd", &add, "--cmd", command];
+            if allow {
+                args.extend(["--allow", code]);
+            }
+            let out = cli(&args);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(if allow { 0 } else { 3 }), "{code}: {error}");
+            if !allow {
+                assert!(error.contains(code), "{error}");
+            }
+        }
+    }
+}
+
+/// A map exported in a tilted view whose extrusions cast none of their layer's drop shadow loses
+/// the effect: a strict run stops at the export with `dropped.effect` (#4109), unless allowed by
+/// that code or its kind. The same export with no tilt says no loss and passes.
+#[test]
+fn a_strict_run_stops_at_an_export_that_leaves_a_shadow_out() {
+    let dir = TempDir(std::env::temp_dir().join(format!("rustgis-cli-strict-effect-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let png = dir.0.join("map.png");
+    let square = serde_json::json!({"type":"FeatureCollection", "features":[{"type":"Feature", "properties":{},
+        "geometry":{"type":"Polygon","coordinates":[[[0.0,0.0],[0.01,0.0],[0.01,0.01],[0.0,0.01],[0.0,0.0]]]}}]});
+    let add = format!("layer.addDataText={}", serde_json::json!({"fileName":"blocks.geojson", "text":square.to_string()}));
+    let export = format!("share.exportMap={}", serde_json::json!({"path": png, "width": 160, "height": 120}));
+    let run = |pitch: f64, strict: &[&str]| {
+        let _ = std::fs::remove_file(&png);
+        let tilt = format!("map.setPitch={}", serde_json::json!({"pitch": pitch}));
+        let mut args = vec![
+            "--cmd",
+            &add,
+            "--cmd",
+            r#"layer.extrusion={"type":"height","height":500}"#,
+            "--cmd",
+            "layer.shadow={}",
+            "--cmd",
+            &tilt,
+            "--cmd",
+            &export,
+        ];
+        args.extend(strict);
+        let out = cli(&args);
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned(), png.exists())
+    };
+    let (code, err, wrote) = run(30.0, &["--strict"]);
+    assert_eq!((code, wrote), (Some(3), true), "the map is written, then the run stops: {err}");
+    assert!(err.contains("stopped after share.exportMap") && err.contains("dropped.effect (1 notice)"), "{err}");
+    assert!(err.contains("https://rustgis.app/user-guide/loss-codes/#dropped.effect"), "{err}");
+    for allow in ["dropped.effect", "dropped"] {
+        let (code, err, wrote) = run(30.0, &["--strict", "--allow", allow]);
+        assert_eq!((code, wrote), (Some(0), true), "{allow}: {err}");
+        assert!(err.contains("its extrusions cast no drop shadow in a tilted view"), "an allowed loss is still said: {err}");
+    }
+    let (code, err, _) = run(30.0, &["--strict", "--allow", "changed"]);
+    assert_eq!(code, Some(3), "another kind doesn't allow it: {err}");
+    let (code, err, wrote) = run(0.0, &["--strict"]);
+    assert_eq!((code, wrote), (Some(0), true), "no tilt: {err}");
+}
+
+/// A layout whose legend row has its layer's drop shadow moved mostly past it loses part of the
+/// effect: a strict run stops at the layout's export with `dropped.effect` (#4109), unless allowed.
+/// A shadow that stays within its row says no loss and passes.
+#[test]
+fn a_strict_run_stops_at_a_legend_that_cuts_a_shadow_off() {
+    let dir = TempDir(std::env::temp_dir().join(format!("rustgis-cli-strict-legend-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let png = dir.0.join("page.png");
+    let square = serde_json::json!({"type":"FeatureCollection", "features":[{"type":"Feature", "properties":{},
+        "geometry":{"type":"Polygon","coordinates":[[[0.0,0.0],[0.01,0.0],[0.01,0.01],[0.0,0.01],[0.0,0.0]]]}}]});
+    let add = format!("layer.addDataText={}", serde_json::json!({"fileName":"parks.geojson", "text":square.to_string()}));
+    let export = format!("layout.export={}", serde_json::json!({"path": png, "dpi": 72}));
+    let run = |dy: f64, strict: &[&str]| {
+        let _ = std::fs::remove_file(&png);
+        let shadow = format!("layer.shadow={}", serde_json::json!({"dx": 0, "dy": dy}));
+        let mut args = vec![
+            "--cmd",
+            &add,
+            "--cmd",
+            &shadow,
+            "--cmd",
+            // The "map" template has a frame and a legend of the map's layers.
+            r#"layout.new={"name":"Page","template":"map"}"#,
+            "--cmd",
+            &export,
+        ];
+        args.extend(strict);
+        let out = cli(&args);
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned(), png.exists())
+    };
+    let (code, err, wrote) = run(9.0, &["--strict"]);
+    assert_eq!((code, wrote), (Some(3), true), "the page is written, then the run stops: {err}");
+    assert!(err.contains("stopped after layout.export") && err.contains("dropped.effect (1 notice)"), "{err}");
+    let (code, err, wrote) = run(9.0, &["--strict", "--allow", "dropped.effect"]);
+    assert_eq!((code, wrote), (Some(0), true), "{err}");
+    assert!(err.contains("its drop shadow's offset moves it mostly outside its legend rows"), "an allowed loss is still said: {err}");
+    let (code, err, wrote) = run(2.0, &["--strict"]);
+    assert_eq!((code, wrote), (Some(0), true), "a shadow within its row: {err}");
 }

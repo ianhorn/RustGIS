@@ -117,9 +117,9 @@ _GeoLibre: docs/features.md › Layers, styling, and labels; docs/user-guide/sty
   which QGIS's rule-based renderers import, scale ranges as `@map_scale`; display filters are
   per-scale clauses; a rule renderer edited as rules is missing
   (_Roadmap: style and map_).
-- [ ] **Heatmap and point-clustering renderers**. Partial: hexagon/square aggregation; kernel density
-  is implemented as an analysis tool, while dynamic heatmap and point-clustering renderers remain outstanding
-  (_Roadmap: style and map_).
+- [x] **Heatmap and point-clustering renderers**: hexagon/square aggregation, heat maps, clusters
+  and point displacement (Style › Aggregation › Heat Map, Clusters and Displacement, worked out for
+  every view); kernel density is also an analysis tool (_Roadmap: style and map_).
 - [x] **More classification methods**: standard deviation, geometric interval, manual breaks.
 - [ ] **Symbol library**: a marker library, custom SVG/PNG markers, fill patterns, pie/donut/bar
   diagrams, arrow lines, inverted-polygon masks, geometry generators. Partial: 5 marker shapes,
@@ -195,7 +195,7 @@ model-builder.md, segmentation.md, obia.md_
   import): left to GeoLibre, which has SAM and ONNX models built in and an OBIA workbench with
   eCognition import. RustGIS has pixel classification.
 - [ ] **Visual Model Builder canvas**: a node graph with validation and export to code. Partial:
-  ModelBuilder with a node canvas and models from history.
+  Model Designer with a node canvas and models from history.
 - [x] **Re-run or copy history as code; batch runs over a folder**: history copied as code, batch
   runs over layers and folders (`gp.batch`).
 - [ ] **Viewshed from public terrain tiles (no DEM needed)**. Partial: needs a loaded elevation

@@ -5,8 +5,8 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
+use rustgis_data::Geometry;
 use rustgis_data::raster::Raster;
-use rustgis_data::{Feature, Geometry};
 use rustgis_geom::{Coord, Extent, MERCATOR_R, lonlat_to_merc};
 use rustgis_map::view::TerrainEncoding;
 use rustgis_map::{Camera, Map};
@@ -437,7 +437,7 @@ fn ring_length(r: &[Coord]) -> f64 {
 /// What a water layer's lakes and levels were read from: rebuilt when any of it changes.
 #[derive(Clone)]
 struct Key {
-    rows: Weak<Vec<Feature>>,
+    rows: Weak<rustgis_data::Table>,
     /// The rows the layer draws ([`drawn_rows`]): `None` for all of them.
     drawn: Option<Vec<bool>>,
     layer: String,
@@ -490,18 +490,17 @@ fn polygons(layer: &rustgis_map::Layer, level: Option<&str>, drawn: Option<&[boo
     // Its conversion to longitude/latitude, made once for its polygons (none: a system that can't
     // be converted, of which the map draws nothing either).
     let to = layer.dataset.shown_conversion().ok();
-    for (row, ft) in layer.dataset.features.iter().enumerate() {
+    for (row, ft) in layer.dataset.features.rows().enumerate() {
         if drawn.is_some_and(|d| !d.get(row).copied().unwrap_or(false)) {
             continue;
         }
         // In longitude/latitude, whatever system the layer holds its coordinates in; a polygon
         // that can't be given there holds no water, as the map draws none of it.
-        let Some(lonlat) = ft.geometry.as_ref().zip(to.as_ref()).and_then(|(g, to)| rustgis_data::Dataset::converted_to_lonlat(to, g))
-        else {
+        let Some(lonlat) = ft.geometry().zip(to.as_ref()).and_then(|(g, to)| rustgis_data::Dataset::converted_to_lonlat(to, g)) else {
             continue;
         };
         let Geometry::Polygon(parts) = &*lonlat else { continue };
-        let given = field.and_then(|i| ft.attrs.get(i)).and_then(rustgis_data::Value::as_f64).filter(|v| v.is_finite());
+        let given = field.and_then(|i| ft.value(i).as_f64()).filter(|v| v.is_finite());
         for rings in parts {
             let rings: Vec<Vec<Coord>> = rings.iter().map(|r| r.iter().map(|c| lonlat_to_merc(*c)).collect()).collect();
             polygons.push((rings, given));
@@ -567,7 +566,7 @@ fn drawn_rows(map: &Map, layer: &rustgis_map::Layer, camera: &Camera) -> Option<
 /// `Ground::of` runs a few times a frame, and each reads them over every row, so they are read
 /// again only when one of these changes.
 struct KeptKey {
-    rows: Weak<Vec<Feature>>,
+    rows: Weak<rustgis_data::Table>,
     fields: Vec<rustgis_data::Field>,
     query: Option<String>,
     /// The time binding's field and window.
@@ -962,7 +961,7 @@ mod tests {
         assert!((f.height(at(0.25, 0.0)).unwrap() - shore).abs() < 0.05 * shore);
         // An edited layer is read again: the lake moved off the slope leaves it on the ground.
         let l = m.layers.iter_mut().find(|l| l.name == "lagos").unwrap();
-        l.dataset.features.clear();
+        l.dataset.features.truncate_rows(0);
         let g = Ground::of(&m, &camera).unwrap();
         assert_eq!(g.height(at(0.25, 0.0)), g.raw_height(at(0.25, 0.0)).map(|h| h * 2.0));
         // No water layer of that name: the ground as before.
@@ -990,9 +989,9 @@ mod tests {
         lagos(&mut m).definition_query = Some("nivel > 0".into());
         assert_eq!(flat(&m), (false, true, 0), "the query keeps the reservoir only");
         // The rows the query kept are kept for the next view, not for edited features.
-        lagos(&mut m).dataset.features[0].attrs[0] = rustgis_data::Value::Float(3000.0);
+        lagos(&mut m).dataset.features.set_value(0, 0, rustgis_data::Value::Float(3000.0));
         assert_eq!(flat(&m), (true, true, 0), "the pond given a level: the query keeps it");
-        lagos(&mut m).dataset.features[0].attrs[0] = rustgis_data::Value::Null;
+        lagos(&mut m).dataset.features.set_value(0, 0, rustgis_data::Value::Null);
         assert_eq!(flat(&m), (false, true, 0));
         lagos(&mut m).definition_query = None;
         assert_eq!(flat(&m), (true, true, 1), "the query taken off: the water read again");
@@ -1388,6 +1387,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow: 0.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.0,
                 rock: None,
                 ambient: None,
@@ -1396,6 +1396,10 @@ mod tests {
                 aerial: 0.0,
                 terrain_type: 0.0,
                 flats: None,
+                generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
+                adapt: 0.0,
             };
         };
         let camera = rustgis_map::Camera { center: lonlat_to_merc(Coord::new(0.35, -0.05)), res: 300.0, bearing: 0.0, pitch: 0.0 };
@@ -1447,6 +1451,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -1455,6 +1460,10 @@ mod tests {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         camera.center = lonlat_to_merc(Coord::new(0.35, -0.3));
         let view = crate::View { width: 300.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
@@ -1502,6 +1511,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -1510,6 +1520,10 @@ mod tests {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         let camera = rustgis_map::Camera { center: lonlat_to_merc(Coord::new(0.25, -0.1)), res: 300.0, bearing: 0.0, pitch: 0.0 };
         let view = crate::View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
@@ -1540,6 +1554,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -1548,6 +1563,10 @@ mod tests {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         let camera = rustgis_map::Camera { center: lonlat_to_merc(Coord::new(0.35, -0.05)), res: 300.0, bearing: 0.0, pitch: 0.0 };
         let view = crate::View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
@@ -1589,6 +1608,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -1597,6 +1617,10 @@ mod tests {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         m.view.terrain.as_mut().unwrap().water.as_mut().unwrap().glint = glint;
         camera.center = lonlat_to_merc(Coord::new(0.35, -0.3));

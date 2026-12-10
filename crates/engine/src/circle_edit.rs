@@ -82,7 +82,7 @@ impl CircleSpec {
 impl Session {
     /// Imported or independently edited polygons never acquire circle constraints automatically.
     pub fn circle_spec(&self, layer: u32, row: usize) -> Option<CircleSpec> {
-        let g = self.map().layer(layer)?.dataset.features.get(row)?.geometry.as_ref()?;
+        let g = self.map().layer(layer)?.dataset.features.geometry(row)?;
         self.constructions.get(Cache::key(self, layer, row)?, g)?.spec.circle_spec().cloned()
     }
 }
@@ -124,7 +124,12 @@ fn parsed(p: &Value, previous_frame: Option<&Frame>) -> Result<CircleSpec, Strin
 fn row(p: &Value) -> Result<usize, String> {
     p.get("row").and_then(Value::as_u64).and_then(|r| usize::try_from(r).ok()).ok_or_else(|| "row is required".into())
 }
-/// Synchronous: a single feature, with sampling capped at 2048 edges.
+pub(crate) fn prospective(s: &Session, p: &Value) -> Result<Geometry, String> {
+    let id = s.layer_id(p)?;
+    check_layer(s, id)?;
+    parsed(p, None)?.built()?.stored(s, id)
+}
+/// Geometry construction is capped at 2048 edges; in-place elevation uses the read queue.
 pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     reject_table(p)?;
     let id = s.layer_id(p)?;
@@ -152,7 +157,7 @@ pub(crate) fn remember(s: &mut Session, id: u32, row: usize, spec: CircleSpec) -
     if key.3 == u64::MAX {
         return Err("feature IDs have reached their limit; create a fresh layer for circles".into());
     }
-    let g = s.map().layer(id).and_then(|l| l.dataset.features.get(row)?.geometry.clone()).ok_or("circle geometry is missing")?;
+    let g = s.map().layer(id).and_then(|l| l.dataset.features.geometry(row)).cloned().ok_or("circle geometry is missing")?;
     if !spec.built()?.as_stored(s, id, &g)? {
         return Err("an edit rule changed the circle geometry".into());
     }
@@ -167,8 +172,7 @@ pub(crate) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     let row = row(p)?;
     let key = Cache::key(s, id, row).ok_or("no such feature")?;
-    let g =
-        s.map().layer(id).and_then(|l| l.dataset.features.get(row)).and_then(|f| f.geometry.as_ref()).ok_or("missing circle geometry")?;
+    let g = s.map().layer(id).and_then(|l| l.dataset.features.geometry(row)).ok_or("missing circle geometry")?;
     let before = s
         .constructions
         .get(key, g)
@@ -199,7 +203,7 @@ pub(crate) fn delete_circle(s: &mut Session, p: &Value) -> CmdResult {
         return Err("the feature changed during this edit".into());
     }
     let layer = s.map_mut().layer_mut(id).ok_or("no layer")?;
-    let before = layer.dataset.features.remove(row);
+    let before = layer.dataset.features.remove_row(row).ok_or("no such feature")?;
     layer.selection = layer.selection.iter().copied().filter(|r| *r != row).map(|r| if r > row { r - 1 } else { r }).collect();
     layer.touch_geometry();
     crate::cmd::design::apply(s, id, vec![crate::cmd::design::Change { before: Some(before), row: None }])?;
@@ -412,7 +416,7 @@ mod tests {
         let b = spec();
         assert!(s.run("edit.addCircle", &json!({"circle":b,"attributes":{"missing":"lost"}})).is_err());
         assert!(s.map().layer(id).unwrap().dataset.features.is_empty());
-        s.map_mut().layer_mut(id).unwrap().dataset.features.push(rustgis_data::Feature {
+        s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(rustgis_data::Feature {
             id: u64::MAX,
             geometry: Some(b.geometry().unwrap()),
             attrs: vec![],
@@ -622,7 +626,7 @@ mod tests {
                 writable: true,
                 condition: None,
                 limit: 0,
-                versions: layer.dataset.features.iter().map(|f| (f.id, RowVersion { version: 1, hash: row_hash(f) })).collect(),
+                versions: layer.dataset.features.rows().map(|f| (f.id(), RowVersion { version: 1, hash: row_hash(f) })).collect(),
             });
             layer.selection = vec![1];
             s.run("edit.delete", &json!({})).unwrap();

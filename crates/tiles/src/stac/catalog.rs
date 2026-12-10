@@ -405,7 +405,10 @@ impl Walk {
 
     /// Takes the answer for `url` (handed out by [`Walk::next_url`]).
     pub fn land(&mut self, url: &str, answer: Result<Vec<u8>, String>) {
-        self.land_fetched(url, answer.map(|bytes| crate::cache::Fetched { bytes, origin: crate::address::Origin::named(url) }));
+        self.land_fetched(
+            url,
+            answer.map(|bytes| crate::cache::Fetched { validators: Default::default(), bytes, origin: crate::address::Origin::named(url) }),
+        );
     }
 
     /// Like [`Walk::land`], carrying the observed post-redirect [`crate::address::Origin`] and reach.
@@ -543,6 +546,22 @@ fn collection_item(v: &Value, from: &str) -> Option<Value> {
 /// them off the frame): the walk, finished.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn walk_blocking(root: &str, filter: Filter, limit: usize) -> Walk {
+    walk_blocking_with(root, filter, limit, false)
+}
+
+/// A document read anonymously answers with its address wrapped ([`crate::s3::anonymous`]): its
+/// links resolve against the plain address, and each is wrapped again when it is read.
+#[cfg(not(target_arch = "wasm32"))]
+fn plain_origin(r: Result<crate::cache::Fetched, String>) -> Result<crate::cache::Fetched, String> {
+    r.map(|mut f| {
+        f.origin = f.origin.without_anonymous();
+        f
+    })
+}
+
+/// [`walk_blocking`], suppressing implicit S3 and web-service credentials when `anonymous` is true.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn walk_blocking_with(root: &str, filter: Filter, limit: usize, anonymous: bool) -> Walk {
     let mut w = Walk::new(root, filter, limit);
     loop {
         // A few documents at a time, each on its own thread.
@@ -550,17 +569,21 @@ pub fn walk_blocking(root: &str, filter: Filter, limit: usize) -> Walk {
         if urls.is_empty() {
             break;
         }
-        let read = |u: String, public: bool| {
+        // Each thread carries the command's request context (as `dated::read_all` does).
+        let still = crate::cache::current_still();
+        let read_one = |u: String, public: bool| {
             let ceiling = if public { crate::address::Reach::Public } else { crate::address::Reach::Local };
+            let fetch_u = if anonymous { crate::s3::anonymous_once(&u) } else { u.clone() };
             let r = crate::cache::download_blocking_with_origin_within(
-                &u,
+                &fetch_u,
                 crate::cache::MAX_DOWNLOAD,
                 std::time::Duration::from_secs(60),
                 &[],
                 ceiling,
             );
-            (u, r)
+            (u, plain_origin(r))
         };
+        let read = |u: String, public: bool| crate::cache::with_optional_still(still.clone(), || read_one(u, public));
         let answers: Vec<(String, Result<crate::cache::Fetched, String>)> = std::thread::scope(|s| {
             let handles: Vec<_> = urls
                 .into_iter()
@@ -593,6 +616,61 @@ pub fn walk_blocking(root: &str, filter: Filter, limit: usize) -> Walk {
 mod tests {
     use super::*;
 
+    /// #3299: the threads of a blocking walk carry the command's request context, so a walk for a
+    /// scope without reserved authority never signs with an implicit connection.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_blocking_walk_signs_nothing_in_a_context_marked_unsigned() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    // The whole request head: a read may return only part of it.
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                        }
+                    }
+                    log.lock().unwrap_or_else(|e| e.into_inner()).push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                    let body = br#"{"type":"Catalog","id":"c","links":[]}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(body);
+                }
+            })
+            .unwrap();
+        crate::s3::connect(crate::s3::Connection {
+            name: "walk-unsigned".into(),
+            endpoint: Some(base.clone()),
+            region: String::new(),
+            buckets: vec![],
+            credentials: Some(crate::s3::Credentials {
+                access_key_id: "WALKUNSIGNEDKEY".into(),
+                secret_access_key: "walk-unsigned-secret".into(),
+                session_token: None,
+            }),
+        })
+        .unwrap();
+        let root = format!("{base}/catalog.json");
+        let signed = |seen: &std::sync::Mutex<Vec<String>>| {
+            let asked: Vec<String> = std::mem::take(&mut *seen.lock().unwrap_or_else(|e| e.into_inner()));
+            assert!(asked.iter().any(|r| r.contains("/catalog.json")), "the catalog was never asked for: {asked:?}");
+            asked.iter().any(|r| r.contains("authorization:"))
+        };
+        walk_blocking_with(&root, Filter::default(), 5, false);
+        assert!(signed(&seen), "outside the mark the walk signs");
+        crate::cache::without_implicit_signing(true, || walk_blocking_with(&root, Filter::default(), 5, false));
+        assert!(!signed(&seen), "inside the mark it doesn't");
+        crate::s3::disconnect("walk-unsigned");
+    }
+
     /// Answers a walk from a map of documents (missing ones fail).
     fn run(w: &mut Walk, docs: &[(&str, Value)]) {
         while let Some(u) = w.next_url() {
@@ -606,6 +684,29 @@ mod tests {
         json!({"type": "Feature", "id": id, "bbox": bbox, "geometry": null,
             "properties": {"datetime": date, "phase": phase, "eo:cloud_cover": 10},
             "assets": {"visual": {"href": format!("./{id}.tif"), "type": "image/tiff; application=geotiff"}}})
+    }
+
+    /// A catalog read anonymously comes back from an address wrapped for it: its relative child
+    /// links still resolve, against the plain address.
+    #[test]
+    fn an_anonymous_read_resolves_relative_links() {
+        let root = "https://x.org/catalog.json";
+        let doc = json!({"type": "Catalog", "id": "r", "links": [{"rel": "child", "href": "./b/collection.json"}]});
+        let mut w = Walk::new(root, Filter::default(), 50);
+        let (u, _) = w.next_request().unwrap();
+        assert_eq!(u, root);
+        let origin = crate::address::Origin::with_observed_reach(root, crate::address::Reach::Public).unwrap();
+        let wrapped = crate::address::Origin { url: crate::s3::anonymous(root), ..origin };
+        w.land_fetched(
+            &u,
+            plain_origin(Ok(crate::cache::Fetched {
+                validators: Default::default(),
+                bytes: doc.to_string().into_bytes(),
+                origin: wrapped,
+            })),
+        );
+        assert_eq!(w.next_request().map(|(u, _)| u).as_deref(), Some("https://x.org/b/collection.json"));
+        assert_eq!(w.failed, 0);
     }
 
     #[test]
@@ -850,7 +951,7 @@ mod tests {
         assert_eq!(listing.refused, 1);
         let mut walk = Walk::new(origin.url(), Filter::default(), 50);
         let url = walk.next_url().unwrap();
-        walk.land_fetched(&url, Ok(crate::cache::Fetched { bytes: body, origin }));
+        walk.land_fetched(&url, Ok(crate::cache::Fetched { validators: Default::default(), bytes: body, origin }));
         assert!(walk.finished());
         assert!(!walk.complete());
         assert_eq!(walk.refused(), 3);

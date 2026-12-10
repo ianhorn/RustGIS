@@ -28,6 +28,8 @@ const DEFAULTS: &[(&str, &str, &str)] = &[
     ("Mod+Y", "edit.redo", ""),
     ("Mod+Shift+Z", "edit.redo", ""),
     ("Mod+T", "table.open", ""),
+    // Export Features for the active layer: the dialog asks for the format and the file.
+    ("Mod+E", "ui.exportLayer", ""),
     ("Mod+F1", "ui.ribbon", ""),
     ("Mod+Equals", "map.zoomIn", ""),
     ("Mod+Plus", "map.zoomIn", ""),
@@ -71,16 +73,6 @@ pub const MAP_TOOLS: &[(&str, &str)] = &[
     ("circle", "Circle"),
     ("cutPolygon", "Cut Polygon"),
     ("reshape", "Reshape"),
-];
-
-/// Labels of the `ui.*` commands that have a shortcut but no entry in Command Search.
-const UI_LABELS: &[(&str, &str)] = &[
-    ("ui.commandSearch", "Command Search"),
-    ("ui.convertShape", "Convert Polygon to Shape…"),
-    ("ui.open", "Open Project…"),
-    ("ui.save", "Save Project"),
-    ("ui.saveAs", "Save Project As…"),
-    ("ui.ribbon", "Collapse or Expand the Ribbon"),
 ];
 
 /// A key with its modifiers.
@@ -189,6 +181,16 @@ impl std::fmt::Display for Chord {
     }
 }
 
+/// The id a command has now, for one a saved setting may hold under an older id.
+pub(crate) fn current_id(id: &str) -> &str {
+    crate::uicmds::ui_command(id).and_then(|command| command.alias_of).unwrap_or(id)
+}
+
+/// The name of a `ui.*` command that has one, untranslated.
+pub(crate) fn ui_label(id: &str) -> Option<&'static str> {
+    crate::uicmds::ui_command(id).and_then(|command| command.label)
+}
+
 /// A key combination that runs a command.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Binding {
@@ -269,10 +271,11 @@ impl Keymap {
         }
         let mut readable = true;
         for record in changes {
-            let Ok(change) = serde_json::from_value::<Change>(record) else {
+            let Ok(mut change) = serde_json::from_value::<Change>(record) else {
                 readable = false;
                 continue;
             };
+            change.command = current_id(&change.command).to_owned();
             let Some(chord) = Chord::parse(&change.keys) else {
                 readable = false;
                 continue;
@@ -316,7 +319,7 @@ impl Keymap {
             return false;
         }
         self.bindings.retain(|b| b.chord != chord);
-        self.bindings.push(Binding { chord, command: command.to_owned(), params });
+        self.bindings.push(Binding { chord, command: current_id(command).to_owned(), params });
         true
     }
 
@@ -395,13 +398,7 @@ pub fn label(app: &RustGisApp, command: &str, params: &Value) -> String {
     if let Some(c) = rustgis_engine::plugins::command(command) {
         return c.plugin.manifest.translate(app.lang().code(), &c.decl.label).to_string();
     }
-    let ui = UI_LABELS.iter().copied().chain(crate::chrome::UI_COMMANDS.iter().map(|&(id, label, _)| (id, label)));
-    for (id, label) in ui {
-        if id == command {
-            return tl!(label).to_string();
-        }
-    }
-    command.to_string()
+    ui_label(command).map_or_else(|| command.to_string(), |label| tl!(label).to_string())
 }
 
 #[cfg(test)]

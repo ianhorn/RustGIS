@@ -33,21 +33,23 @@ Map operations are commands you can script from the command line, Python or the 
     GeoJSON, Shapefile, GeoPackage, GeoParquet, GeoTIFF, LiDAR and Zarr; on the desktop, File
     Geodatabases and live PostGIS, MySQL, MariaDB and SQL Server; STAC catalogs, Overture Maps and
     open-data portals; saved connections and QGIS projects. Each layer keeps its own coordinate
-    system.
+    system, and whatever a read leaves out or assumes is said with a [loss code](user-guide/loss-codes.md).
     [Data](user-guide/data.md) · [Web Data](user-guide/web-data.md) · [Formats](user-guide/data-formats.md)
 
 -   **Cartography and 3D**
 
-    Graduated colours, symbols and labels by expression, picture markers, diagrams, curved labels,
-    layouts with charts as vector PDF and SVG, and map series; a 3D globe, terrain and extrusions,
-    and maps of the Moon, Mars and other worlds.
+    Graduated colours, symbols and labels by expression, picture markers, diagrams, heat maps,
+    labels that keep clear of other layers, shaded relief with cast shadows, presets and tone
+    curves; a Publication Layout Wizard with mosaic sheets, layouts with charts, treemaps,
+    profiles and legends as vector PDF and SVG, QGIS print layouts imported, and map series; a 3D
+    globe, terrain and extrusions, and maps of the Moon, Mars and other worlds.
     [Cartography](user-guide/cartography.md) · [Maps](user-guide/maps.md) · [Layouts](user-guide/layouts.md)
 
 -   **Analysis**
 
     Overlay and proximity tools, run in the background on several cores on the desktop; batch runs,
-    ModelBuilder, SQL selection, network service areas, imagery tools, kriging, zonal statistics,
-    data-cube trends, and over 1,000 tools through the optional GeoLibre/Whitebox suite.
+    Model Designer, SQL selection, network service areas, imagery tools, kriging, zonal statistics,
+    data-cube trends, texture shading and elevation model checks, and over 1,000 tools through the optional GeoLibre/Whitebox suite.
     [Analysis](user-guide/analysis.md) · [Expressions](user-guide/expressions.md)
 
 -   **Editing**
@@ -67,8 +69,11 @@ Map operations are commands you can script from the command line, Python or the 
 -   **AI Assistant**
 
     Ask about your data or tell the map what to do; it can look at the map and the pictures you
-    attach. Choose a model provider or sign in with ChatGPT; add skills, or hand tasks to a coding
-    agent on the desktop. File, network and plugin operations wait for your approval.
+    attach, and mention layers by name. Choose a model provider or sign in with ChatGPT; add
+    skills, or connect a coding agent on the desktop and pick its model in the chat pane. File,
+    network and plugin operations wait for your approval: the assistant, agent windows and
+    connected agents each have their own setting, with the same Ask, Project folder and Full
+    access levels. Undo takes back a reply's project edits together.
     [AI Assistant](user-guide/assistant.md) · [Skills](user-guide/assistant.md#skills)
 
 -   **Scriptable and extensible**
@@ -107,8 +112,8 @@ Map operations are commands you can script from the command line, Python or the 
 </figure>
 
 <figure markdown="span">
-  [![ModelBuilder: a model of buffer, clip and dissolve after a run](https://assets.rustgis.app/images/modelbuilder.webp)](https://assets.rustgis.app/images/modelbuilder.webp){ target="_blank" rel="noopener" title="Open the full-size image" }
-  <figcaption><strong>ModelBuilder.</strong> Chain tools on a node canvas and run them in one go.</figcaption>
+  [![Model Designer: a model of buffer, clip and dissolve after a run](https://assets.rustgis.app/images/modelbuilder.webp)](https://assets.rustgis.app/images/modelbuilder.webp){ target="_blank" rel="noopener" title="Open the full-size image" }
+  <figcaption><strong>Model Designer.</strong> Chain tools on a node canvas and run them in one go.</figcaption>
 </figure>
 
 <figure markdown="span">

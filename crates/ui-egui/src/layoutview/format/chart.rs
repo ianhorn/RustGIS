@@ -5,7 +5,8 @@ use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::Ui;
 use rustgis_engine::map::layout::{
-    ChartOrder, Element, ElementKind, Layout, MAX_CHART_BARS, MAX_CHART_DECIMALS, Orientation, TextAlign, chart_stack_refusal,
+    ChartForm, ChartOrder, Element, ElementKind, Layout, MAX_CHART_BARS, MAX_CHART_DECIMALS, Orientation, TextAlign, chart_form_refusal,
+    chart_stack_refusal,
 };
 use rustgis_engine::map::report::StatKind;
 use serde_json::{Value, json};
@@ -36,10 +37,10 @@ pub(super) fn chart_rows(
         label_align,
         classes,
         stack,
-        mirror,
-        max,
         hide_labels,
         bar_outline,
+        form,
+        percent,
         ..
     } = &e.kind
     else {
@@ -101,8 +102,24 @@ pub(super) fn chart_rows(
         }
     }
     ui.end_row();
+    // The shape it draws its values as (#2860): a form whose shapes add up to a whole is offered
+    // only where they do. The rows below that only bars read are hidden in another form.
+    let drawn = e.kind.chart_form().unwrap_or_default();
+    let input_label = ui.label(tl!("Form"));
+    let items: Vec<_> = ChartForm::ALL
+        .into_iter()
+        .filter(|f| chart_form_refusal(*f, group.as_deref(), *statistic).is_none())
+        // A stored form it can't take (from a file) is drawn as bars: Bars isn't marked, so picking
+        // it stores what it draws.
+        .map(|f| (tl!(f.label()).to_string(), f == drawn && f == *form, json!(f.code())))
+        .collect();
+    if let Some(v) = choice(ui, ("chart_form", id), input_label.id, tl!(drawn.label()), &items) {
+        update(app, json!({"form": v}));
+    }
+    ui.end_row();
+    let bars_only = drawn == ChartForm::Bars;
     // Grouped, summing or counting: stacked by another field (#2487 part 3b).
-    if group.is_some() && matches!(statistic, StatKind::Sum | StatKind::Count) {
+    if bars_only && group.is_some() && matches!(statistic, StatKind::Sum | StatKind::Count) {
         let input_label = ui.label(tl!("Stack by"));
         // Only the fields it can stack by: not the one it groups by.
         let takes = |v: &Value| v.as_str().is_none_or(|f| f.is_empty() || chart_stack_refusal(group.as_deref(), *statistic, f).is_none());
@@ -112,12 +129,14 @@ pub(super) fn chart_rows(
         }
         ui.end_row();
     }
-    let input_label = ui.label(tl!("Order"));
-    let items: Vec<_> = ChartOrder::ALL.into_iter().map(|o| (tl!(o.label()).to_string(), o == *order, json!(o.code()))).collect();
-    if let Some(v) = choice(ui, ("chart_order", id), input_label.id, tl!(order.label()), &items) {
-        update(app, json!({"order": v}));
+    if bars_only {
+        let input_label = ui.label(tl!("Order"));
+        let items: Vec<_> = ChartOrder::ALL.into_iter().map(|o| (tl!(o.label()).to_string(), o == *order, json!(o.code()))).collect();
+        if let Some(v) = choice(ui, ("chart_order", id), input_label.id, tl!(order.label()), &items) {
+            update(app, json!({"order": v}));
+        }
+        ui.end_row();
     }
-    ui.end_row();
     let input_label = ui.label(tl!("Bars"));
     let mut n = *bars as u64;
     let drag = Dragged::lend(ui, drag_key("bars"), &mut n);
@@ -138,7 +157,7 @@ pub(super) fn chart_rows(
     ui.end_row();
     // How it draws its bars (#2487).
     let vertical = *orientation == Orientation::Vertical;
-    if let Some(o) = orientation_row(ui, *orientation) {
+    if bars_only && let Some(o) = orientation_row(ui, *orientation) {
         update(app, json!({"orientation": o}));
     }
     // Its own title is typed below; picking it starts from the title it is given.
@@ -156,7 +175,7 @@ pub(super) fn chart_rows(
                 };
                 // Its own title being typed is dropped, so the field losing its
                 // focus, now or with the selection, doesn't bring it back.
-                app.layout.typing.remove(&(li, id, "title"));
+                app.layout.typing.remove(&(li, id, Field::Own("title")));
                 update(app, json!({"title": value}));
             }
         }
@@ -185,6 +204,15 @@ pub(super) fn chart_rows(
             update(app, json!({"decimals": v}));
         }
         ui.end_row();
+        // Shares of the whole, written on a form whose shapes are its parts (#2860 part 2).
+        if drawn.is_whole() {
+            let input_label = ui.label(tl!("As percentages"));
+            let mut on = *percent;
+            if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
+                update(app, json!({"percent": on}));
+            }
+            ui.end_row();
+        }
     }
     // Each bar in its features' colour on the map; the colour below for the rest (#2487).
     let input_label = ui.label(tl!("Color by class"));
@@ -201,47 +229,9 @@ pub(super) fn chart_rows(
         update(app, json!({"barColor": crate::theme::rgba(c).hex()}));
     }
     ui.end_row();
-    // Facing another chart (#2487 part 4): its labels left out, its bars the other
-    // way round, on a scale it shares.
-    let input_label = ui.label(tl!("Hide labels"));
-    let mut on = *hide_labels;
-    if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
-        update(app, json!({"hideLabels": on}));
+    if bars_only {
+        facing_rows(app, ui, layout, li, e, update);
     }
-    ui.end_row();
-    let input_label = ui.label(tl!("Mirror"));
-    let mut on = *mirror;
-    if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
-        update(app, json!({"mirror": on}));
-    }
-    ui.end_row();
-    let input_label = ui.label(tl!("Maximum"));
-    ui.horizontal(|ui| {
-        // As the chart reads it: a maximum not above 0, from a file, isn't used.
-        let fixed = rustgis_engine::map::layout::chart_max(*max);
-        let mut auto = fixed.is_none();
-        if ui.checkbox(&mut auto, tl!("Automatic")).labelled_by(input_label.id).changed() {
-            // Fixed, it starts from where its bars reach, so none runs past it yet.
-            let reach = || {
-                let (m, env) = rustgis_engine::render::layout::frame_page_env(layout, &app.session.project.maps, *frame)?;
-                let data = e.kind.chart_data_of(m.layer_by_name(layer)?, &env)?;
-                Some(rustgis_engine::render::layout::chart_span(&data).1).filter(|v| *v > 0.0)
-            };
-            let to = if auto { json!("auto") } else { json!(reach().unwrap_or(100.0)) };
-            update(app, json!({"max": to}));
-        }
-        if let Some(m) = fixed {
-            let mut v = m;
-            let drag = Dragged::lend(ui, drag_key("chart_max"), &mut v);
-            let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(1e-6..=1e15).speed(m * 0.01))
-                .labelled_by(input_label.id);
-            if drag.settled(ui, &r, &mut v) && v != m {
-                update(app, json!({"max": v}));
-            }
-        }
-    });
-    ui.end_row();
     // A line round each bar (#2487 part 4b): its colour and width once drawn.
     let input_label = ui.label(tl!("Bar outline"));
     ui.horizontal(|ui| {
@@ -282,7 +272,7 @@ pub(super) fn chart_rows(
     });
     ui.end_row();
     // Columns have their labels centred under them.
-    if !vertical && !*hide_labels {
+    if bars_only && !vertical && !*hide_labels {
         ui.label(tl!("Labels"));
         ui.horizontal(|ui| {
             let right = *label_align == TextAlign::Right;
@@ -294,4 +284,56 @@ pub(super) fn chart_rows(
         });
         ui.end_row();
     }
+}
+
+/// A chart's rows for facing another (#2487 part 4), which only bars read.
+fn facing_rows(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li: usize, e: &Element, update: &dyn Fn(&mut RustGisApp, Value)) {
+    let ElementKind::Chart { frame, layer, mirror, max, hide_labels, .. } = &e.kind else { return };
+    let drag_key = |field: &str| number_key(li, e.id, field);
+    // Facing another chart (#2487 part 4): its labels left out, its bars the other
+    // way round, on a scale it shares.
+    let input_label = ui.label(tl!("Hide labels"));
+    let mut on = *hide_labels;
+    if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
+        update(app, json!({"hideLabels": on}));
+    }
+    ui.end_row();
+    let input_label = ui.label(tl!("Mirror"));
+    let mut on = *mirror;
+    if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
+        update(app, json!({"mirror": on}));
+    }
+    ui.end_row();
+    let input_label = ui.label(tl!("Maximum"));
+    ui.horizontal(|ui| {
+        // As the chart reads it: a maximum not above 0, from a file, isn't used.
+        let fixed = rustgis_engine::map::layout::chart_max(*max);
+        let mut auto = fixed.is_none();
+        if ui.checkbox(&mut auto, tl!("Automatic")).labelled_by(input_label.id).changed() {
+            // Fixed, it starts from where its bars reach, so none runs past it yet.
+            let reach = || -> Result<Option<f64>, String> {
+                let Some((m, env)) = rustgis_engine::render::layout::frame_page_env(layout, &app.session.project.maps, *frame)? else {
+                    return Ok(None);
+                };
+                let data = m.layer_by_name(layer).and_then(|layer| e.kind.chart_data_of(layer, &env));
+                Ok(data.map(|data| rustgis_engine::render::layout::chart_span(&data).1).filter(|v| *v > 0.0))
+            };
+            let to = if auto { Ok(json!("auto")) } else { reach().map(|reach| json!(reach.unwrap_or(100.0))) };
+            match to {
+                Ok(to) => update(app, json!({"max": to})),
+                Err(error) => app.session.notify(error, true),
+            }
+        }
+        if let Some(m) = fixed {
+            let mut v = m;
+            let drag = Dragged::lend(ui, drag_key("chart_max"), &mut v);
+            let r = ui
+                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(1e-6..=1e15).speed(m * 0.01))
+                .labelled_by(input_label.id);
+            if drag.settled(ui, &r, &mut v) && v != m {
+                update(app, json!({"max": v}));
+            }
+        }
+    });
+    ui.end_row();
 }

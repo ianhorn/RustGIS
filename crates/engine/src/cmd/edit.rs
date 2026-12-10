@@ -4,17 +4,17 @@
 use rustgis_data::loss::LossCode;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
 use serde_json::{Value as Json, json};
-use std::borrow::Cow;
 
 use super::{need_layer_or_table, ps};
 use crate::notice_text::NoticeText;
-use crate::{CmdResult, CommandSpec as C, Session};
+use crate::{CmdResult, CommandSpec as C, OffTheWindow, Session};
 
 pub fn commands() -> Vec<C> {
     let box_roles: &[crate::ParamRole] =
         &[crate::ParamRole { key: "box", role: crate::Role::Opaque }, crate::ParamRole { key: "attributes", role: crate::Role::Opaque }];
     vec![
         C::new("edit.previewShapeConversion", "Preview Shape Conversion", "Edit › Features", crate::shape_conversion::preview).inputs(crate::shape_conversion::preview_inputs)
+            .read_ahead("Preview Shape Conversion", true, |s, p, _| Ok(crate::shape_conversion::ahead(s, p).into()))
             .roles(&[crate::ParamRole {key:"frame",role:crate::Role::Opaque}]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view()
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"kind":"circle|rotatedBox","request"?:number (preview correlation only),"image"?:GeoTIFF layer name|id,"frame"?:construction grid as edit.addBox.box.frame (otherwise the layer's own grid when it is held in a projected EPSG system, else Web Mercator; give {"epsg":3857} for Web Mercator)}"#),
         C::new("edit.applyShapeConversion", "Apply Shape Conversion", "Edit › Features", crate::shape_conversion::apply).inputs(crate::shape_conversion::apply_inputs)
@@ -22,29 +22,43 @@ pub fn commands() -> Vec<C> {
             .when(crate::shape_conversion::need_editing).params(r#"{"preview":result of edit.previewShapeConversion,"confirm":true}"#),
         C::new("edit.calculateGeometry", "Calculate Geometry", "Attribute Table", crate::geometry_calc::run).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::design::need_editable)
-            .params(r#"{"layer"?, "field": string, "create": bool, "overwrite": bool, "property": string, "unit": string, "epsg"?: number, "scope": "all"|"selected"}"#),
+            .params(r#"{"layer"?, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "create": bool, "overwrite": bool, "property": string, "unit": string, "epsg"?: number (x/y with unit projected: the system they are given in; area, perimeter, length: measured planar in this projected system, a geographic one refused; left out: on the WGS 84 ellipsoid), "scope": "all"|"selected"}"#),
         C::new("edit.addPoint", "Create Point by Coordinates", "Edit › Features", add_point).inputs(point_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"x": number or degrees text, "y": number or degrees text, "crs"?: coordinate system|"map"|layer name (omitted: longitude/latitude, including degrees text), "layer"?: name|id (otherwise the active loaded point layer, or a new Points layer), "name"?: text (requires a text field named name in an existing layer)}"#),
+            .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
+            .params(r#"{"x": number or degrees text, "y": number or degrees text, "crs"?: coordinate system|"map"|layer name (omitted: longitude/latitude, including degrees text), "layer"?: name|id (otherwise the active loaded point layer, or a new Points layer), "newLayer"?: bool (true: create a new Points layer regardless of selection; incompatible with layer), "name"?: text (requires a text field named name in an existing layer)}"#),
         C::new("edit.addFeature", "Create Feature", "Edit › Features", add_feature).inputs(super::design::new_feature_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+            .table_edit("Add Row", add_feature)
+            .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table: adds a row, without geometry or template), "geometry": GeoJSON geometry (lon/lat; left out for a table), "attributes"?: {field: value}, "template"?: feature template}"#),
-        C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection),
-        C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection_or_graphics)
+            .table_edit("Delete Rows", delete)
+            .params(r#"{"table"?: name|id (a standalone table: deletes its "rows"; left out, every layer's selected features are deleted), "rows"?: [number|[first, last]] (with "table": the rows to delete, numbered from 0 as the read_features tool's _row; [first, last] is a run of rows, both deleted)}"#),
+        C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
+            .table_edit("Edit Attribute", set_value)
             .when(super::design::need_editable_or_table)
-            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "row": number, "field": string, "value": any}"#),
-        C::new("edit.addField", "Add Field", "Data › Data Design › Fields", add_field).roles(&[]).effects(crate::policy::Effects::NONE)
+            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "row": number, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "value": any, "classStyle"?: bool (a layer text field: ensure the applied class has a Unique Values colour rule, in the same undoable transaction)}"#),
+        C::new("edit.addField", "Add Field", "Data › Data Design › Fields", add_field).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
+            .table_edit("Add Field", add_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "name": string, "type": "long"|"double"|"text"|"boolean"|"date"|"datetime"}"#),
         C::new("edit.deleteField", "Delete Field", "Data › Data Design › Fields", delete_field).roles(&[]).effects(crate::policy::Effects::NONE)
+            .table_edit("Delete Field", delete_field)
             .when(need_layer_or_table)
-            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string}"#),
+            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused)}"#),
+        C::new("edit.fieldAlias", "Rename Column", "Attribute Table", field_alias).roles(&[]).effects(crate::policy::Effects::NONE)
+            .when(need_layer_or_table)
+            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "alias"?: string|null (the column's display name, at most 255 characters; the field keeps its name; empty, null or left out shows the name again)}"#),
         C::new("edit.convertField", "Convert Field to Dates", "Attribute Table", convert_field).roles(&[]).effects(crate::policy::Effects::NONE)
+            .table_edit("Convert Field", convert_field)
             .when(need_layer_or_table)
-            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string, "type": "date"|"datetime", "format"?: "iso" (default)|strftime numeric pattern|"excel1900"|"excel1904", "pivotYear"?: first year of the 100-year window for %y}"#),
+            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "type": "date"|"datetime", "format"?: "iso" (default)|strftime numeric pattern|"excel1900"|"excel1904", "pivotYear"?: first year of the 100-year window for %y}"#),
         C::new("edit.calculateField", "Calculate Field", "Attribute Table", calculate_field).roles(&[]).effects(crate::policy::Effects::NONE)
+            .table_edit("Calculate Field", calculate_field)
             .when(super::design::need_editable_or_table)
-            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer: every row), "field": string, "expression": expression (fields, 'text', numbers, + - * / % ^ ||, functions: see the Expressions page)}"#),
+            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer: every row), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "expression": expression (fields, 'text', numbers, + - * / % ^ ||, functions: see the Expressions page)}"#),
         C::new("edit.addBox", "Add Rotated Box", "Edit › Features", crate::box_edit::add).inputs(crate::box_edit::new_box_inputs).roles(box_roles).effects(crate::policy::Effects::NONE)
+            .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?: name|id, "box": {"center":[x,y],"width":number,"height":number,"angle":clockwise degrees,"frame"?:{"epsg":number,"width":pixels,"height":pixels,"affine":[x0,xc,xr,y0,yc,yr]}},"attributes"?:{field:value},"template"?:string}"#),
         C::new("edit.updateBox", "Update Rotated Box", "Edit › Features", crate::box_edit::update).roles(&[crate::ParamRole { key: "box", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"box":as edit.addBox}"#),
@@ -53,6 +67,7 @@ pub fn commands() -> Vec<C> {
         C::new("edit.boxInfo", "Box Construction", "Edit › Features", crate::box_edit::info).roles(&[]).effects(crate::policy::Effects::NONE).view()
             .params(r#"{"layer"?:name|id,"row":number}"#),
         C::new("edit.addCircle", "Add Circle", "Edit › Features", crate::circle_edit::add).inputs(crate::circle_edit::new_circle_inputs).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }, crate::ParamRole { key: "attributes", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
+            .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?: name|id, "circle": {"center":[x,y],"radius":number,"tolerance"?:number (default 0.25 grid units),"frame"?:{"epsg":number,"width":pixels,"height":pixels,"affine":[x0,xc,xr,y0,yc,yr]}},"attributes"?:{field:value},"template"?:string}"#),
         C::new("edit.updateCircle", "Update Circle", "Edit › Features", crate::circle_edit::update).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"circle":as edit.addCircle}"#),
@@ -69,8 +84,14 @@ pub fn accepts_coordinate_point(l: &rustgis_map::Layer) -> bool {
 }
 
 /// A loaded point layer can accept a single point without reading or materializing a source.
-fn point_target(input: &impl super::InputSource, p: &Json) -> Result<Option<u32>, String> {
+pub(crate) fn point_target(input: &impl super::InputSource, p: &Json) -> Result<Option<u32>, String> {
     let s = input.input_context();
+    if p.get("newLayer").and_then(super::bool_value) == Some(true) {
+        if p.get("layer").is_some_and(|v| !v.is_null()) {
+            return Err("newLayer and layer cannot be combined".into());
+        }
+        return Ok(None);
+    }
     let explicit = match p.get("layer") {
         None | Some(Json::Null) => false,
         Some(Json::String(_) | Json::Number(_)) => true,
@@ -88,7 +109,7 @@ fn point_target(input: &impl super::InputSource, p: &Json) -> Result<Option<u32>
 fn point_inputs(input: &super::InputContext<'_>, p: &Json) -> Result<super::Inputs, String> {
     let target = point_target(input, p)?;
     let mut inputs = super::Inputs::layers(target.and_then(|id| input.map().layer(id)).map(|l| (input.map(), l)));
-    inputs.uses_default = p.get("layer").is_none_or(Json::is_null);
+    inputs.uses_default = p.get("newLayer").and_then(super::bool_value) != Some(true) && p.get("layer").is_none_or(Json::is_null);
     super::design::include_new_feature_surface(input, &mut inputs);
     // Match typed_place's resolution order: map, a layer name, then a literal system.
     // The planner already binds private selector state to the displayed approval.
@@ -123,7 +144,7 @@ fn add_point(s: &mut Session, p: &Json) -> CmdResult {
     }
     // Combined positions are rejected above; the X/Y path produces no approximation notice.
     let (at, _) = super::navigate::typed_place(s.map(), p, false)?;
-    let target = point_target(s, p)?;
+    let target = if super::surface::coordinate_fallback(s) { None } else { point_target(s, p)? };
     let name = match p.get("name") {
         None | Some(Json::Null) => "",
         Some(Json::String(t)) => t.trim(),
@@ -155,13 +176,35 @@ fn add_point(s: &mut Session, p: &Json) -> CmdResult {
         let result = add_geometry(s, id, &json!({"attributes":attributes}), Geometry::Point(at))?;
         if target.is_none() {
             // The UI explains the fallback before submission; non-UI callers need it too.
-            s.notify("Created a Points layer because no loaded point layer was selected", false);
+            s.notify(
+                if p.get("newLayer").and_then(super::bool_value) == Some(true) {
+                    "Created a new Points layer"
+                } else {
+                    "Created a Points layer because no loaded point layer was selected"
+                },
+                false,
+            );
         }
         Ok(json!({"layer":id,"row":result.get("row")}))
     };
     // Existing-layer refusals are rolled back by add_geometry without a row snapshot.
     // Fallback also restores the layer it created if a plugin handles the error.
     if target.is_none() { s.savepoint("Create Point by Coordinates", create) } else { create(s) }
+}
+
+/// The coordinate point as it will be stored, including the template layer's system.
+pub(super) fn point_geometry(s: &Session, p: &Json) -> Result<(Option<u32>, rustgis_data::raster::Crs, Geometry), String> {
+    let (at, _) = super::navigate::typed_place(s.map(), p, false)?;
+    let target = point_target(s, p)?;
+    if let Some(id) = target {
+        return Ok((target, s.map().layer(id).ok_or("no layer")?.dataset.coord_crs(), stored_geometry(s, id, Geometry::Point(at))?));
+    }
+    let mut ds = rustgis_data::Dataset::new("Points", GeometryType::Point, Vec::new());
+    if let Some(crs) = s.project.coordinate_system {
+        ds.hold_as(crs, (crs != rustgis_data::raster::Crs::LonLat).then_some(crs))?;
+    }
+    let g = ds.edit_from_lonlat(Geometry::Point(at), &rustgis_data::HeldPlaces::default())?;
+    Ok((None, ds.coord_crs(), g))
 }
 
 /// What an edit command changes: a layer, or a standalone table (by its position among the
@@ -219,10 +262,30 @@ fn data_mut(s: &mut Session, t: Target) -> Result<&mut Dataset, String> {
     }
 }
 
-/// Field `name`'s index in the data of `t`: the first matching it ignoring case, as expressions
-/// and queries find fields.
+/// Field `name`'s index in the data of `t` ([`field_in`]).
 fn field_of(s: &Session, t: Target, name: &str) -> Result<usize, String> {
-    data(s, t)?.field_index(name).ok_or_else(|| format!("no field named '{name}'"))
+    field_in(&data(s, t)?.fields, name)?.ok_or_else(|| format!("no field named '{name}'"))
+}
+
+/// The field a command that changes a field's values, or the field itself, names
+/// ([`rustgis_data::find_field`]): an edit never lands on a field the caller didn't name (#1955).
+/// What a layer keeps by a field's name is read otherwise ([`kept_field`]).
+pub(crate) use rustgis_data::find_field as field_in;
+
+/// The field `what`, kept by a field's name (design, a diagram, a size, a report…), will read for
+/// `name`: the first field so named ignoring case ([`Dataset::field_index`]). Refused when the layer
+/// has more than one field so named, even if one is named exactly so, since it would read the
+/// first of them whichever was meant (#1955).
+pub(crate) fn kept_field(ds: &Dataset, name: &str, what: &'static str) -> Result<Option<usize>, String> {
+    if ds.has_case_twin(name) {
+        let twins: Vec<String> = ds.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(name)).map(|f| format!("'{}'", f.name)).collect();
+        return Err(NoticeText::format(
+            "'{name}' names {twins} ignoring case, and {what} reads its field by name ignoring case, so it would use the first: copy the first into a field of another name (Add Field, then Calculate Field) and delete it, or rename one in the source data",
+            [("name", name.to_string().into()), ("twins", twins.join(" and ").into()), ("what", NoticeText::term(what))],
+        )
+        .english());
+    }
+    Ok(ds.field_index(name))
 }
 
 /// A table's rows change only while editing is on, as a layer's features do
@@ -264,17 +327,24 @@ fn fits(s: &Session, id: u32, g: &Geometry) -> Result<(), String> {
 
 /// Inserts an already validated construction through the same attributes, templates and rules.
 pub(crate) fn add_geometry(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
+    let g = stored_geometry(s, id, g)?;
+    insert(s, id, p, g)
+}
+
+/// Prospective geometry, without inserting or retaining the target's rows.
+pub(crate) fn stored_geometry(s: &Session, id: u32, g: Geometry) -> Result<Geometry, String> {
     // A place snapped to a stored one stays as stored.
     let held = super::design::held_places(s, id, &[], &[&g]);
     fits(s, id, &g)?;
     // Given in longitude/latitude, written in the layer's own coordinates.
-    let g = s.map().layer(id).ok_or("no layer")?.dataset.edit_from_lonlat(g, &held)?;
-    insert(s, id, p, g)
+    s.map().layer(id).ok_or("no layer")?.dataset.edit_from_lonlat(g, &held)
 }
 
 /// Inserts `g`, in layer `id`'s own coordinates, with a feature template's defaults and the given
 /// attributes, as one edit.
 fn insert(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
+    let points = if super::surface::needs_points(s) { vec![g.label_point()] } else { Vec::new() };
+    let samples = super::surface::sample(s, id, points)?;
     let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
     // A feature template's defaults, then the given attributes.
     let template = match ps(p, "template") {
@@ -289,7 +359,7 @@ fn insert(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
     let row = l.dataset.features.len();
     let fields = l.dataset.fields.len();
     l.dataset.push(Some(g), attrs);
-    if let Err(error) = super::design::apply(s, id, vec![super::design::Change { before: None, row: Some(row) }]) {
+    if let Err(error) = super::design::apply_sampled(s, id, vec![super::design::Change { before: None, row: Some(row) }], samples) {
         // Design only writes the new row, apart from appending an elevation column of nulls
         // to older rows. Remove both on refusal without retaining another full row vector.
         if let Some(l) = s.map_mut().layer_mut(id) {
@@ -341,11 +411,11 @@ struct LeftOut {
     taken: Vec<String>,
 }
 
-/// Each field's value in `"attributes"`, by field. A key gives one field: the one named exactly
-/// so, else the only field named so ignoring case (ambiguous keys are refused); the keys named
-/// exactly go first, so `Name` fills `Name` even when `name` comes first. A key naming no field,
-/// or a field another key gives, is left out and said ([`notify_left_out`]). Non-object values
-/// other than null are refused before any row is inserted.
+/// Each field's value in `"attributes"`, by field. A key gives one field ([`field_in`]: the one
+/// named exactly so, else the only field named so ignoring case; ambiguous keys are refused); the
+/// keys named exactly go first, so `Name` fills `Name` even when `name` comes first. A key naming
+/// no field, or a field another key gives, is left out and said ([`notify_left_out`]). Non-object
+/// values other than null are refused before any row is inserted.
 fn given_attributes<'a>(fields: &[Field], p: &'a Json) -> Result<(Vec<Option<&'a Json>>, LeftOut), String> {
     let mut given = vec![None; fields.len()];
     let mut left = LeftOut::default();
@@ -354,20 +424,16 @@ fn given_attributes<'a>(fields: &[Field], p: &'a Json) -> Result<(Vec<Option<&'a
         Some(Json::Object(attributes)) => attributes,
         Some(_) => return Err("attributes is an object of field names and values".into()),
     };
-    let exact = |k: &str| fields.iter().position(|f| f.name == k);
-    for (k, v) in attributes.iter().filter(|(k, _)| exact(k).is_some()) {
-        match exact(k).and_then(|i| given.get_mut(i)) {
-            Some(slot @ None) => *slot = Some(v),
-            _ => left.taken.push(k.clone()),
-        }
+    let mut keys = Vec::with_capacity(attributes.len());
+    for (k, v) in attributes {
+        let i = field_in(fields, k).map_err(|e| format!("attributes: {e}"))?;
+        let inexact = !i.and_then(|i| fields.get(i)).is_some_and(|f| f.name == *k);
+        keys.push((inexact, k, v, i));
     }
-    for (k, v) in attributes.iter().filter(|(k, _)| exact(k).is_none()) {
-        let mut matches = fields.iter().enumerate().filter(|(_, f)| f.name.eq_ignore_ascii_case(k));
-        let first = matches.next().map(|(i, _)| i);
-        if matches.next().is_some() {
-            return Err(format!("attribute '{k}' matches more than one field: use an exact field name"));
-        }
-        match first.map(|i| given.get_mut(i)) {
+    // Stable: the keys named exactly first, each kind in the order given.
+    keys.sort_by_key(|(inexact, ..)| *inexact);
+    for (_, k, v, i) in keys {
+        match i.map(|i| given.get_mut(i)) {
             None => left.no_field.push(k.clone()),
             Some(Some(slot @ None)) => *slot = Some(v),
             Some(_) => left.taken.push(k.clone()),
@@ -603,6 +669,9 @@ pub(crate) struct WriteLosses {
     unread: usize,
     /// Each kind of error met, in the order met: how many rows, and the first [`LISTED_ROWS`].
     errors: Vec<(rustgis_data::query::Fault, usize, Vec<usize>)>,
+    /// Rows without a cell for the field, whose result was left out: how many, and the first
+    /// [`LISTED_ROWS`].
+    unwritten: (usize, Vec<usize>),
     /// Each row and kind of loss counted, for an edit that may write a row more than once
     /// ([`once_per_row`]); none where each row is written once (Calculate Field), so nothing
     /// grows with the rows.
@@ -617,6 +686,8 @@ enum Loss {
     Cut(Cut),
     Unread,
     Error(rustgis_data::query::Fault),
+    /// The row has no cell for the field.
+    Unwritten,
 }
 
 impl Loss {
@@ -632,6 +703,7 @@ impl Loss {
             Loss::Cut(Cut::Rounded) => PreviewLoss::Rounded,
             Loss::Unread => PreviewLoss::Unheld,
             Loss::Error(fault) => PreviewLoss::Error(fault),
+            Loss::Unwritten => return None,
         })
     }
 }
@@ -709,9 +781,21 @@ impl WriteLosses {
                     }
                     None => self.errors.push((fault, 1, vec![row])),
                 },
+                Loss::Unwritten => {}
             }
         }
         value
+    }
+
+    /// Counts row `row`'s result as left out: the row has no cell for the field.
+    pub(crate) fn unwritten(&mut self, row: usize) {
+        if !self.first(row, Loss::Unwritten) {
+            return;
+        }
+        self.unwritten.0 += 1;
+        if self.unwritten.1.len() < LISTED_ROWS {
+            self.unwritten.1.push(row);
+        }
     }
 
     /// What a tally of one row's write says, as a preview names it, in the order [`held`] gives
@@ -746,6 +830,27 @@ impl WriteLosses {
             out.push((
                 LossCode::DroppedValue,
                 format!("{english}: '{field}' is null in {}, whose result isn't a {} value", rows(self.unread), ty.label()).into(),
+            ));
+        }
+        let (n, listed) = &self.unwritten;
+        if *n > 0 {
+            let numbers: Vec<String> = listed.iter().map(|r| r.saturating_add(1).to_string()).collect();
+            let key = match (*n, *n > listed.len()) {
+                (1, _) => "{by}: 1 row has no value for '{field}', so the result was left out there (row {rows})",
+                (_, false) => "{by}: {count} rows have no value for '{field}', so the result was left out there (rows {rows})",
+                (_, true) => "{by}: {count} rows have no value for '{field}', so the result was left out there (rows {rows}…)",
+            };
+            out.push((
+                LossCode::DroppedCalculationResult,
+                NoticeText::format(
+                    key,
+                    [
+                        ("by", by.clone()),
+                        ("field", field.to_string().into()),
+                        ("count", n.to_string().into()),
+                        ("rows", numbers.join(", ").into()),
+                    ],
+                ),
             ));
         }
         for (fault, n, listed) in &self.errors {
@@ -846,9 +951,6 @@ fn convert(v: Value, ty: FieldType) -> (Value, Cut, Option<f64>) {
             Ok(i) => (Value::Int(i), Cut::None, None),
             Err(_) => match (decimal_text(t.trim()), t.trim().parse::<f64>()) {
                 (Some((v, cut)), Ok(f)) => (v, cut, Some(f)),
-                // A word the decimal reader takes ("inf", "NaN") isn't a number written as text:
-                // null, and said so, as not a number.
-                // A fraction the decimal rounded away (`2.0000000000000000001e0`) is still one.
                 // A fraction the decimal rounded away (`2.0000000000000000001e0`) is still one, and
                 // digits past those it holds (`9007199254740993e0`) are rounded.
                 (None, Ok(f)) if f.is_finite() || t.bytes().any(|b| b.is_ascii_digit()) => match whole(f) {
@@ -856,6 +958,8 @@ fn convert(v: Value, ty: FieldType) -> (Value, Cut, Option<f64>) {
                     (v @ Value::Int(_), Cut::None, x) if !rustgis_data::io::double_holds(t.trim()) => (v, Cut::Rounded, x),
                     held => held,
                 },
+                // A word the decimal reader takes ("inf", "NaN") isn't a number written as text:
+                // null, and said so, as not a number.
                 (None, Ok(f)) if f.is_infinite() => (Value::Null, Cut::NotFinite, None),
                 (None, Ok(_)) => (Value::Null, Cut::NotANumber, None),
                 _ => (Value::parse(&t, ty), Cut::None, None),
@@ -912,7 +1016,26 @@ fn decimal_text(t: &str) -> Option<(Value, Cut)> {
     })
 }
 
-fn delete(s: &mut Session, _: &Json) -> CmdResult {
+fn delete(s: &mut Session, p: &Json) -> CmdResult {
+    // Only a call naming a table takes a prepared table result: a layer's Delete never lands one
+    // waiting for the table's own.
+    if p.get("table").is_some_and(|t| !t.is_null()) {
+        if let Some(result) = land_table_edit(s, p, "edit.delete") {
+            return result;
+        }
+        return delete_rows(s, p);
+    }
+    if p.get("rows").is_some_and(|r| !r.is_null()) {
+        return Err("rows are deleted from a standalone table (\"table\"); a layer's selected features are deleted without rows".into());
+    }
+    // Graphics are annotations: with editing off only they are deleted, and only where they have no
+    // design for [`super::design::apply`] to enforce. Anything else selected still needs editing:
+    // the command's conditions say so first, and this refuses the same way for a caller that
+    // reaches `delete` without them.
+    let editing = s.map().editing.settings.enabled;
+    if !editing && s.map().layers.iter().any(|l| !l.selection.is_empty() && !super::design::deletes_without_editing(l)) {
+        return Err("editing is turned off (Edit › Edit)".into());
+    }
     let mut n = 0;
     let mut removed: Vec<(u32, Vec<super::design::Change>)> = Vec::new();
     for l in &mut s.map_mut().layers {
@@ -924,8 +1047,8 @@ fn delete(s: &mut Session, _: &Json) -> CmdResult {
         sel.dedup();
         let mut changes = Vec::new();
         for r in sel.into_iter().rev() {
-            if r < l.dataset.features.len() {
-                changes.push(super::design::Change { before: Some(l.dataset.features.remove(r)), row: None });
+            if let Some(before) = l.dataset.features.remove_row(r) {
+                changes.push(super::design::Change { before: Some(before), row: None });
                 n += 1;
             }
         }
@@ -933,9 +1056,98 @@ fn delete(s: &mut Session, _: &Json) -> CmdResult {
         removed.push((l.id, changes));
     }
     for (id, changes) in removed {
-        super::design::apply(s, id, changes)?;
+        if editing {
+            super::design::apply(s, id, changes)?;
+        }
     }
     s.notify(format!("Deleted {n} features"), false);
+    Ok(json!({"deleted": n}))
+}
+
+/// Bounds temporary storage for disjoint row ranges and their queued parameter copies.
+pub fn table_delete_run_limit() -> usize {
+    // Allow for several JSON parameter copies and two worker range lists.
+    rustgis_data::memory::planned(8 << 20, 16 << 20, 1) / 512
+}
+
+/// `edit.delete` with `"table"`: deletes the `"rows"` of a standalone table, while editing is on.
+/// A table's selection is the attribute table's own, so the rows to delete come with the call.
+/// A row is a number, or a run of rows `[first, last]` (both deleted), so that a large selection
+/// (every row of a table) is sent as one run. A row named twice is deleted once; a row the table
+/// doesn't have, or a run backwards, refuses the whole call, and nothing is deleted. Runs on the
+/// desktop table worker ([`table_ahead`]): the rows named are marked in a byte a row, counted with
+/// progress and Cancel, then removed in one pass that can't be interrupted.
+fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
+    let t = write_target(s, p)?;
+    let Target::Table(_) = t else { return Err("rows are deleted from a standalone table (\"table\")".into()) };
+    editing_on(s)?;
+    let rows = match p.get("rows") {
+        None | Some(Json::Null) => return Err("rows is required: the row numbers to delete, such as [0, 3] or [[0, 9]]".into()),
+        Some(Json::Array(rows)) => rows,
+        Some(other) => return Err(format!("rows is a list of row numbers and [first, last] runs, such as [0, 3, [5, 9]], not {other}")),
+    };
+    if rows.len() > table_delete_run_limit() {
+        return Err("too many separate row ranges: delete in smaller groups; nothing was deleted".into());
+    }
+    let ds = data_mut(s, t)?;
+    let len = ds.features.len();
+    let row_at = |v: &Json| -> Result<usize, String> {
+        let r = v.as_u64().ok_or_else(|| format!("{v} isn't a row number: give whole numbers from 0; nothing was deleted"))?;
+        usize::try_from(r)
+            .ok()
+            .filter(|&r| r < len)
+            .ok_or_else(|| format!("the table has no row {v} (it has {len}, numbered from 0); nothing was deleted"))
+    };
+    // Every row and run checked before any is marked: one wrong refuses the whole call.
+    let mut runs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let run = match row {
+            Json::Array(pair) => match pair.as_slice() {
+                [first, last] => (row_at(first)?, row_at(last)?),
+                _ => return Err(format!("{row} isn't a run of rows: give [first, last]; nothing was deleted")),
+            },
+            one => {
+                let r = row_at(one)?;
+                (r, r)
+            }
+        };
+        if run.0 > run.1 {
+            return Err(format!("{row} runs backwards: give [first, last] with first ≤ last; nothing was deleted"));
+        }
+        runs.push(run);
+    }
+    // Runs that overlap or touch are merged first, so marking writes each row at most once
+    // however many times the call names it (a run repeated a hundred thousand times is one).
+    runs.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for (first, last) in runs {
+        match merged.last_mut() {
+            Some(prev) if first <= prev.1.saturating_add(1) => prev.1 = prev.1.max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    let mut keep = vec![true; len];
+    for (first, last) in merged {
+        if let Some(marked) = keep.get_mut(first..=last) {
+            marked.fill(false);
+        }
+    }
+    rustgis_data::progress::begin(len);
+    let mut n = 0usize;
+    for k in &keep {
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+        n += usize::from(!*k);
+    }
+    if n > 0 {
+        let mut kept = keep.into_iter();
+        ds.features.retain_rows(|_| kept.next().unwrap_or(true));
+    }
+    // Nothing named, nothing said.
+    match n {
+        0 => {}
+        1 => s.notify("Deleted 1 row".to_string(), false),
+        n => s.notify(format!("Deleted {n} rows"), false),
+    }
     Ok(json!({"deleted": n}))
 }
 
@@ -974,6 +1186,14 @@ fn numeric_loss(input: &Value, v: &Value, ty: FieldType) -> Option<CellLoss> {
 /// standalone table, as its field holds it ([`typed`]), saying what that lost. A table's first
 /// copy of shared rows runs on the desktop table worker ([`table_ahead`]).
 fn set_value(s: &mut Session, p: &Json) -> CmdResult {
+    let class_style = match p.get("classStyle") {
+        None => false,
+        Some(Json::Bool(on)) => *on,
+        Some(_) => return Err("classStyle must be true or false".into()),
+    };
+    if class_style && matches!(target(s, p)?, Target::Table(_)) {
+        return Err("automatic class styling requires a layer, not a standalone table".into());
+    }
     if let Some(result) = land_table_edit(s, p, "edit.setValue") {
         return result;
     }
@@ -993,9 +1213,7 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
             let v = typed(raw, ty)?;
             let loss = numeric_loss(&input, &v, ty);
             // Looked at before writing: a write copies rows shared with the Undo snapshot (#2431).
-            ds.features.get(row).and_then(|f| f.attrs.get(fi)).ok_or("no such row")?;
-            let cell = ds.features.get_mut(row).and_then(|f| f.attrs.get_mut(fi)).ok_or("no such row")?;
-            *cell = v;
+            ds.features.set_value(row, fi, v).ok_or("no such row")?;
             let table = ds.name.clone();
             if let Some(key) = loss {
                 notify_loss(s, key, &table, field, row);
@@ -1007,16 +1225,28 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
     let ty = l.dataset.fields.get(fi).map(|f| f.ty).ok_or("no field")?;
     let field = l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no field")?;
     let layer = l.dataset.name.clone();
+    if class_style && ty != FieldType::Text {
+        return Err("automatic class styling requires a text field".into());
+    }
+    if class_style && let Some(name) = raw.as_str() {
+        rustgis_map::symbology::validate_class_name(name)?;
+    }
     let v = typed(raw, ty)?;
     // Keep the existing finite coercion, but say when it discards information.
     let loss = numeric_loss(&input, &v, ty);
     // Looked at before writing: a write copies rows shared with the Undo snapshot (#2431).
-    l.dataset.features.get(row).and_then(|f| f.attrs.get(fi)).ok_or("no such row")?;
-    let f = l.dataset.features.get_mut(row).ok_or("no such row")?;
-    let before = f.clone();
-    let cell = f.attrs.get_mut(fi).ok_or("no such row")?;
-    *cell = v;
+    let f = l.dataset.features.row(row).ok_or("no such row")?;
+    f.values().nth(fi).ok_or("no such row")?;
+    let before = f.to_feature();
+    l.dataset.features.set_value(row, fi, v);
     super::design::apply(s, id, vec![super::design::Change { before: Some(before), row: Some(row) }])?;
+    if class_style {
+        let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
+        let Value::Text(value) = l.dataset.value(row, fi) else { return Err("a class needs a non-empty text value".into()) };
+        let value = value.clone();
+        // The command transaction rolls back both the cell and styling if either refuses.
+        super::layer::ensure_unique_class(l, &field, &value)?;
+    }
     if let Some(key) = loss {
         notify_loss(s, key, &layer, field, row);
     }
@@ -1051,10 +1281,15 @@ fn typed(raw: Json, ty: FieldType) -> Result<Value, String> {
     })
 }
 
-/// Adds an empty field of a type: long, double, text, boolean, date or datetime. Table rows
-/// are filled on the desktop worker ([`table_ahead`]), with progress and Cancel.
+/// Adds an empty field of a type: long, double, text, boolean, date or datetime. Layer and
+/// table rows are filled on the desktop field-edit worker ([`table_ahead`]), with progress
+/// and Cancel between rows. Existing column and geometry chunks stay shared.
 fn add_field(s: &mut Session, p: &Json) -> CmdResult {
-    if let Some(result) = land_table_edit(s, p, "edit.addField") {
+    let landed = match target(s, p)? {
+        Target::Layer(_) => land_layer_schema(s, p, "edit.addField"),
+        Target::Table(_) => land_table_edit(s, p, "edit.addField"),
+    };
+    if let Some(result) = landed {
         return result;
     }
     let t = write_target(s, p)?;
@@ -1075,17 +1310,10 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
     if ds.field_index(name).is_some() {
         return Err(format!("a field named '{name}' already exists"));
     }
-    let table = matches!(t, Target::Table(_));
     ds.fields.push(Field::new(name, ty));
-    if table {
-        rustgis_data::progress::begin(ds.features.len());
-    }
-    // A table's runs ahead on a worker, with progress and Cancel ([`table_ahead`]).
-    ds.features.try_add_columns(
-        1,
-        Value::Null,
-        || if table { rustgis_data::progress::step(1).map_err(|e| e.to_string()) } else { Ok(()) },
-    )?;
+    rustgis_data::progress::begin(ds.features.len());
+    // The new column is made with Cancel checked before each row; no shared row is copied.
+    ds.features.try_add_columns(1, Value::Null, || rustgis_data::progress::step(1).map_err(|e| e.to_string()))?;
     Ok(Json::Null)
 }
 
@@ -1094,15 +1322,16 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
 /// `2026-03-05T14:30:00+02:00`, or with a space for the `T`). A date field
 /// also takes a date-time at midnight without a zone. Values that aren't dates become null, said
 /// with their count and the first few, and undo brings them back; digits past the microsecond are
-/// rounded off, and said. A field with text and none of it a date is refused and stays text. Refused while a data design
-/// (domain, subtype, contingent values) names the field or a definition query or display filter
-/// would stop reading with it. Layer and table conversions run on the desktop worker
+/// rounded off, and said. A field with text and none of it a date is refused and stays text.
+/// Refused while a data design (a domain, subtypes, a subtype default, contingent values or a
+/// calculation rule) names the field, judged by the field the name reads (the first so named
+/// ignoring case), or a definition query or display filter would stop reading with it. Layer and table conversions run on the desktop worker
 /// ([`table_ahead`]), with progress and Cancel; a layer read in place is refused as every
 /// `edit.*` command is. The shared rows' first copy cannot be interrupted.
 fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     // A prepared result has one concrete type: do not consume it while probing another type.
     let landed = match target(s, p)? {
-        Target::Layer(_) => land_layer_dates(s, p),
+        Target::Layer(_) => land_layer_schema(s, p, "edit.convertField"),
         Target::Table(_) => land_table_edit(s, p, "edit.convertField"),
     };
     if let Some(result) = landed {
@@ -1175,12 +1404,17 @@ fn check_layer_dates(s: &Session, id: u32, fi: usize, ty: FieldType) -> Result<S
     if field.ty != FieldType::Text {
         return Err(format!("'{name}' is a {} field: only a text field converts to dates", field.ty.label()));
     }
+    // Design reads its field by name as the first so named ignoring case (#1955).
+    let names = |f: &str| l.dataset.reads_field(fi, f);
     let d = &l.design;
-    let designed = d.domains.iter().any(|x| x.field.eq_ignore_ascii_case(&name))
-        || d.subtypes.as_ref().is_some_and(|st| st.field.eq_ignore_ascii_case(&name))
-        || d.contingent.iter().any(|c| c.fields.iter().any(|f| f.eq_ignore_ascii_case(&name)));
+    let designed = d.domains.iter().any(|x| names(&x.field))
+        || d.subtypes.as_ref().is_some_and(|st| names(&st.field) || st.subtypes.iter().any(|s| s.defaults.iter().any(|(f, _)| names(f))))
+        || d.contingent.iter().any(|c| c.fields.iter().any(|f| names(f)))
+        || d.rules.iter().any(|r| r.kind == rustgis_map::design::RuleKind::Calculation && names(&r.field));
     if designed {
-        return Err(format!("'{name}' has a domain, subtypes or contingent values, which hold text: remove them first"));
+        return Err(format!(
+            "'{name}' has a domain, subtypes, subtype defaults, contingent values or a calculation rule, which hold or write text: remove them first"
+        ));
     }
     // Saving edits writes values, not column types: the table's column would stay text.
     if l.gpkg.is_some() {
@@ -1249,9 +1483,9 @@ fn to_dates(ds: &mut Dataset, fi: usize, ty: FieldType, reader: &rustgis_data::d
     let mut out = Dates { converted: 0, nulled: 0, rounded: 0, examples: Vec::new() };
     let mut dates = Vec::with_capacity(ds.features.len());
     rustgis_data::progress::begin(ds.features.len());
-    for f in &ds.features {
+    for f in ds.features.rows() {
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
-        let Some(v) = f.attrs.get(fi) else {
+        let Some(v) = f.values().nth(fi) else {
             dates.push(None);
             continue;
         };
@@ -1280,9 +1514,9 @@ fn to_dates(ds: &mut Dataset, fi: usize, ty: FieldType, reader: &rustgis_data::d
             out.examples.first().map_or("", String::as_str)
         ));
     }
-    for (f, date) in ds.features.iter_mut().zip(dates) {
-        if let (Some(v), Some(date)) = (f.attrs.get_mut(fi), date) {
-            *v = date;
+    for (row, date) in dates.into_iter().enumerate() {
+        if let Some(date) = date {
+            ds.features.set_value(row, fi, date);
         }
     }
     if let Some(f) = ds.fields.get_mut(fi) {
@@ -1291,10 +1525,37 @@ fn to_dates(ds: &mut Dataset, fi: usize, ty: FieldType, reader: &rustgis_data::d
     Ok(out)
 }
 
+/// The longest field alias `edit.fieldAlias` takes, in characters (GeoPackage's and the File
+/// Geodatabase's alias columns hold 255).
+const ALIAS_MAX: usize = 255;
+
+/// `edit.fieldAlias`: names the field's column for display (the attribute table's header, layout
+/// tables, search results) without renaming the field, so expressions, symbology, labels and the
+/// file keep reading it by its name. An empty alias, null, or the field's own name shows the name
+/// again. Only the field list changes, so a table's rows are never scanned and the edit runs on
+/// the frame for every caller.
+fn field_alias(s: &mut Session, p: &Json) -> CmdResult {
+    let t = target(s, p)?;
+    let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
+    let alias = match p.get("alias") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(a)) => Some(a.trim()),
+        Some(_) => return Err("alias is text, or null to show the field's name".into()),
+    };
+    if let Some(a) = alias
+        && a.chars().count() > ALIAS_MAX
+    {
+        return Err(format!("an alias is at most {ALIAS_MAX} characters"));
+    }
+    let field = data_mut(s, t)?.fields.get_mut(fi).ok_or("no such field")?;
+    field.alias = alias.filter(|a| !a.is_empty() && *a != field.name).map(str::to_string);
+    Ok(json!({"field": field.name, "alias": field.alias}))
+}
+
 /// `edit.deleteField`: removes a field and the references to it (symbology and its expressions
 /// by feature, labels and their expressions by feature, the data design, diagrams, the
-/// extrusion's height and base, the marker rotation), or refuses while the definition query, a
-/// display filter or the time slider reads it.
+/// extrusion's height and base, the marker rotation, a heat map's weight), or refuses while the
+/// definition query, a display filter or the time slider reads it.
 /// A standalone table's field just goes: nothing refers to it. Its rows are changed on the
 /// desktop worker ([`table_ahead`]), with progress and Cancel.
 fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
@@ -1308,12 +1569,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         if fi < ds.fields.len() {
             ds.fields.remove(fi);
             rustgis_data::progress::begin(ds.features.len());
-            for f in &mut ds.features {
-                rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
-                if fi < f.attrs.len() {
-                    f.attrs.remove(fi);
-                }
-            }
+            ds.features.try_remove_column(fi, || rustgis_data::progress::step(1)).map_err(|e| e.to_string())?;
         }
         return Ok(json!({"rulesRemoved": 0}));
     };
@@ -1337,6 +1593,21 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         return Err(format!("the layer is bound to the time slider by '{name}': unbind it first"));
     }
     let read_before = l.renderer.expression().is_some_and(|e| rustgis_data::query::parse_fields(e, &l.dataset).is_ok());
+    // The renderer's classes by an expression, and the attribute rules, that read the field, found
+    // while it is there: one that read it would otherwise go on to read a field named the same but
+    // for case, without a word (#1955).
+    let expression_read = l.renderer.expression().is_some_and(needs);
+    let rules_read: Vec<bool> = l
+        .design
+        .rules
+        .iter()
+        .map(|r| match r.kind {
+            rustgis_map::design::RuleKind::Calculation => Calculation::parse(&r.expression, &l.dataset).is_ok_and(|c| c.reads_field(fi)),
+            rustgis_map::design::RuleKind::Constraint => needs(&r.expression),
+        })
+        .collect();
+    // The heat map's weight that reads the field, found while it is there (#882 piece 8b).
+    let heat_read = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()).is_some_and(needs);
     // The symbol's expressions by feature that read the field, found while it is there (#2081).
     let by = &l.symbol_by;
     let by_read = [&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].map(|t| t.as_deref().is_some_and(needs));
@@ -1345,19 +1616,28 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         .chain(&l.labels.classes)
         .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle].map(|t| t.as_deref().is_some_and(needs)))
         .collect();
+    // And the label classes' clauses that read it: one that still parses without it would go on to
+    // read a field named the same but for case (#1955).
+    let clause_read: Vec<bool> =
+        std::iter::once(&l.labels.default).chain(&l.labels.classes).map(|c| c.where_.as_deref().is_some_and(needs)).collect();
     // A Default class still as the layer made it loses nothing by starting again: that restart isn't said.
     let default_untouched = l.labels.default == rustgis_map::LabelClass::default_for(&l.dataset);
+    // What the layer keeps by a field's name (renderer, labels, design, diagram…) read the deleted
+    // field when it names it in any case and the field is the first so named
+    // ([`Dataset::reads_field`]). A name that read a twin left keeps it; one that read the deleted
+    // field would go on to read the twin, so it goes too (#1955).
+    let read = l.dataset.reads_field(fi, &name);
+    // Whether a field named the same but for case is left: what named the deleted one would read it.
+    let twin_left = read && l.dataset.has_case_twin(&name);
+    let names_removed = |f: &str| read && f.eq_ignore_ascii_case(&name);
     let removed = l.dataset.fields.remove(fi).name;
-    for f in &mut l.dataset.features {
-        if fi < f.attrs.len() {
-            f.attrs.remove(fi);
-        }
-    }
+    l.dataset.features.remove_column(fi);
     // Nothing may keep referring to the deleted field.
     // (Classes by an expression that read until now go the same way.)
-    let unread = read_before && l.renderer.expression().is_some_and(|e| rustgis_data::query::parse_fields(e, &l.dataset).is_err());
+    let unread = expression_read
+        || read_before && l.renderer.expression().is_some_and(|e| rustgis_data::query::parse_fields(e, &l.dataset).is_err());
     let mut single = None;
-    if unread || l.renderer.field().is_some_and(|f| f.eq_ignore_ascii_case(&removed)) {
+    if unread || l.renderer.field().is_some_and(names_removed) {
         l.renderer = rustgis_map::Renderer::Single(l.renderer.base_symbol());
         single = Some(l.name.clone());
     }
@@ -1380,6 +1660,28 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             label_gone.push((format!("{}'s {}", c.name, and_list(&gone)), gone.len()));
         }
     }
+    // A class whose clause read it and would now read a field named the same but for case is
+    // turned off, so it labels nothing, as a class whose clause no longer reads labels nothing; its
+    // clause is kept to edit. Said once, naming the classes.
+    let mut clauses_gone = Vec::new();
+    let classes = std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut());
+    for (c, read) in classes.zip(&clause_read) {
+        if *read && c.where_.as_deref().is_some_and(|w| rustgis_data::query::parse_fields(w, &l.dataset).is_ok()) {
+            c.visible = false;
+            clauses_gone.push(c.name.clone());
+        }
+    }
+    let clause_note = (!clauses_gone.is_empty()).then(|| {
+        let key = if clauses_gone.len() == 1 {
+            "{layer}: the clause of its label class {classes} read the deleted field {field}, so the class is turned off"
+        } else {
+            "{layer}: the clause of its label classes {classes} read the deleted field {field}, so the classes are turned off"
+        };
+        NoticeText::format(
+            key,
+            [("layer", l.name.clone().into()), ("classes", clauses_gone.join(", ").into()), ("field", removed.clone().into())],
+        )
+    });
     let label_note = match label_gone.as_slice() {
         [] => None,
         [(one, n)] => {
@@ -1396,9 +1698,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // said; by a text expression that still reads, Default only loses the field. Another class on
     // it labels with Default's field instead. A class clause naming it no longer reads, and takes
     // no features, which go on to the next class: it is kept to edit, not dropped with its text
-    // symbol.
+    // symbol; a class whose clause would read its twin was turned off above.
     let mut restart_note = None;
-    if l.labels.default.field.eq_ignore_ascii_case(&removed) {
+    if names_removed(&l.labels.default.field) {
         let by_text = l.labels.default.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &l.dataset).is_ok());
         if by_text {
             l.labels.default.field.clear();
@@ -1416,35 +1718,75 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             });
         }
     }
-    l.labels.repoint_missing_fields(&l.dataset);
+    // Another class on the deleted field labels with Default's field instead, said (#1955). One
+    // whose text is an expression shows the same text either way.
+    let moved = l.labels.repoint_fields(&l.dataset, names_removed);
+    let moved_note = (!moved.is_empty()).then(|| {
+        let on = match l.labels.classes.iter().find(|c| moved.contains(&c.name)).map(|c| c.field.as_str()) {
+            Some(f) if !f.is_empty() => NoticeText::format("field {field}", [("field", f.to_string().into())]),
+            _ => NoticeText::term("no field"),
+        };
+        let key = if moved.len() == 1 {
+            "{layer}: its label class {classes} used the deleted field {field}, so it labels {on}"
+        } else {
+            "{layer}: its label classes {classes} used the deleted field {field}, so they label {on}"
+        };
+        NoticeText::format(
+            key,
+            [("layer", l.name.clone().into()), ("classes", moved.join(", ").into()), ("field", removed.clone().into()), ("on", on)],
+        )
+    });
     // A definition query that reads the field was refused above; one that already didn't read is
     // kept as it is, so its text isn't lost.
-    // Nor its data design: domains, subtypes, contingent values, and rules that used it.
+    // Nor its data design: domains, subtypes, subtype defaults, contingent values, and rules that
+    // used it, said once with what went (#1955).
     let d = &mut l.design;
-    d.domains.retain(|x| !x.field.eq_ignore_ascii_case(&removed));
-    if d.subtypes.as_ref().is_some_and(|st| st.field.eq_ignore_ascii_case(&removed)) {
+    let mut design_gone = Vec::new();
+    let domains = d.domains.len();
+    d.domains.retain(|x| !names_removed(&x.field));
+    match domains - d.domains.len() {
+        0 => {}
+        1 => design_gone.push(NoticeText::term("its domain")),
+        n => design_gone.push(NoticeText::format("{count} domains", [("count", n.to_string().into())])),
+    }
+    if d.subtypes.as_ref().is_some_and(|st| names_removed(&st.field)) {
         d.subtypes = None;
+        design_gone.push(NoticeText::term("the subtypes"));
     }
     if let Some(st) = &mut d.subtypes {
+        let mut defaults = 0;
         for sub in &mut st.subtypes {
-            sub.defaults.retain(|(f, _)| !f.eq_ignore_ascii_case(&removed));
+            let before = sub.defaults.len();
+            sub.defaults.retain(|(f, _)| !names_removed(f));
+            defaults += before - sub.defaults.len();
+        }
+        match defaults {
+            0 => {}
+            1 => design_gone.push(NoticeText::term("1 subtype default")),
+            n => design_gone.push(NoticeText::format("{count} subtype defaults", [("count", n.to_string().into())])),
         }
     }
-    d.contingent.retain(|c| !c.fields.iter().any(|f| f.eq_ignore_ascii_case(&removed)));
+    let quoted = |names: Vec<String>| names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+    let contingent: Vec<String> =
+        d.contingent.iter().filter(|c| c.fields.iter().any(|f| names_removed(f))).map(|c| c.name.clone()).collect();
+    d.contingent.retain(|c| !c.fields.iter().any(|f| names_removed(f)));
+    if !contingent.is_empty() {
+        design_gone.push(NoticeText::format("contingent values {names}", [("names", quoted(contingent).into())]));
+    }
     let ds = rustgis_data::Dataset::new(l.dataset.name.clone(), l.dataset.geometry_type, l.dataset.fields.clone());
-    // The rules that no longer read without the field are removed, by name, and said below.
-    let mut dropped: Vec<String> = Vec::new();
-    d.rules.retain(|r| {
-        let reads = !r.field.eq_ignore_ascii_case(&removed)
+    let reads_on = |r: &rustgis_map::design::AttributeRule| {
+        !names_removed(&r.field)
             && match r.kind {
                 rustgis_map::design::RuleKind::Calculation => Calculation::parse(&r.expression, &ds).is_ok(),
                 rustgis_map::design::RuleKind::Constraint => rustgis_data::query::parse_fields(&r.expression, &ds).is_ok(),
-            };
-        if !reads {
-            dropped.push(r.name.clone());
-        }
-        reads
-    });
+            }
+    };
+    // The rules that read the field (judged before it went) or no longer read without it are
+    // removed, by name, and said below.
+    let keep: Vec<bool> = d.rules.iter().zip(&rules_read).map(|(r, read)| !read && reads_on(r)).collect();
+    let mut dropped: Vec<String> = d.rules.iter().zip(&keep).filter(|(_, keep)| !**keep).map(|(r, _)| r.name.clone()).collect();
+    let mut kept = keep.iter();
+    d.rules.retain(|_| kept.next().copied().unwrap_or(true));
     let removed_rules = dropped.len();
     let rules_note = (!dropped.is_empty()).then(|| {
         dropped.sort();
@@ -1455,13 +1797,19 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             dropped.join(", ")
         )
     });
+    let design_note = (!design_gone.is_empty()).then(|| {
+        NoticeText::format(
+            "{layer}: its data design used the deleted field {field}, so it loses {parts}",
+            [("layer", l.name.clone().into()), ("field", removed.clone().into()), ("parts", and_text(design_gone))],
+        )
+    });
     // Nor its diagram: the field's slice or bar goes, the range of sums a scaled size grows over is
     // measured again without it, and a diagram left with no field goes too. Said once.
     let mut diagram_note = None;
     if let Some(dg) = &mut l.diagram
-        && dg.categories.iter().any(|c| c.field.eq_ignore_ascii_case(&removed))
+        && dg.categories.iter().any(|c| names_removed(&c.field))
     {
-        dg.categories.retain(|c| !c.field.eq_ignore_ascii_case(&removed));
+        dg.categories.retain(|c| !names_removed(&c.field));
         if dg.categories.is_empty() {
             l.diagram = None;
             diagram_note = Some(format!("{}: its diagram drew only the deleted field {removed}, so it is removed", l.name));
@@ -1479,7 +1827,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     if let Some(x) = &mut l.extrusion {
         let mut what = Vec::new();
         for (read, name) in [(&mut x.field, "height"), (&mut x.base_field, "base")] {
-            if read.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&removed)) {
+            if read.as_deref().is_some_and(names_removed) {
                 *read = None;
                 what.push(name);
             }
@@ -1491,12 +1839,18 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         }
     }
     let mut rotation_note = None;
-    if l.marker_rotation.as_ref().is_some_and(|r| r.field.eq_ignore_ascii_case(&removed)) {
+    if l.marker_rotation.as_ref().is_some_and(|r| names_removed(&r.field)) {
         l.marker_rotation = None;
         rotation_note = Some(format!("{}: its markers turned by the deleted field {removed}, so they are no longer turned", l.name));
     }
+    // Nor its heat map's weight: each point counts 1 again.
+    let mut heat_note = None;
+    if heat_read && let Some(h) = l.aggregation.as_mut().and_then(|a| a.heat.as_mut()) {
+        h.weight = None;
+        heat_note = Some(format!("{}: its heat map's weight read the deleted field {removed}, so each point counts 1", l.name));
+    }
     let mut size_note = None;
-    if l.size_by.as_ref().is_some_and(|b| b.field.eq_ignore_ascii_case(&removed)) {
+    if l.size_by.as_ref().is_some_and(|b| names_removed(&b.field)) {
         l.size_by = None;
         size_note = Some(format!("{}: its markers were sized by the deleted field {removed}, so they keep their class sizes", l.name));
     }
@@ -1526,8 +1880,23 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             Some(format!("{}: its symbol's {} expressions read the deleted field {removed}, so they are removed", l.name, and_list(many)))
         }
     };
-    for note in [extrusion_note, rotation_note, size_note, by_note, label_note, restart_note].into_iter().flatten() {
-        s.notify(note, false);
+    let plain = |note: Option<String>| note.map(NoticeText::from);
+    for note in [
+        plain(extrusion_note),
+        plain(rotation_note),
+        plain(heat_note),
+        plain(size_note),
+        plain(by_note),
+        plain(label_note),
+        clause_note,
+        plain(restart_note),
+        moved_note,
+        design_note,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        s.notify_text(note, false);
     }
     if let Some(note) = diagram_note {
         s.notify(note, false);
@@ -1540,7 +1909,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let layer_name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
     if let Some(w) = s.map_mut().view.terrain.as_mut().and_then(|t| t.water.as_mut())
         && w.layer.eq_ignore_ascii_case(&layer_name)
-        && w.level.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&removed))
+        && w.level.as_deref().is_some_and(names_removed)
     {
         w.level = None;
         s.notify(
@@ -1555,7 +1924,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         && t.water.as_ref().is_some_and(|w| w.layer.eq_ignore_ascii_case(&layer_name))
         && let Some(b) = t.block.as_mut()
         && let Some(bw) = b.water.as_mut()
-        && bw.field.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&removed))
+        && bw.field.as_deref().is_some_and(names_removed)
     {
         let note = match (bw.depth, bw.bed.clone()) {
             (Some(d), Some(bed)) => {
@@ -1584,7 +1953,85 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     if let Some(note) = rules_note {
         s.notify(note, false);
     }
+    // Nor the reports on the layer, when a twin is left that they would go on to read: what they
+    // named the deleted field by goes, said once a report (#1955). Only a report that reads this
+    // layer ([`super::report::names_layer`]); one whose layer name another map has too may be
+    // meant for that layer, which still has the field: kept as it is, and said.
+    if twin_left {
+        let mut report_notes = Vec::new();
+        let reads: Vec<(bool, bool)> = s
+            .project
+            .reports
+            .iter()
+            .map(|r| (super::report::names_layer(s, &r.layer, id), super::report::named_elsewhere(s, &r.layer)))
+            .collect();
+        for (r, (ours, elsewhere)) in s.project.reports.iter_mut().zip(reads) {
+            if !ours {
+                continue;
+            }
+            if elsewhere {
+                let names = r.fields.iter().chain(&r.groups).chain(r.stats.iter().map(|x| &x.field)).any(|f| names_removed(f))
+                    || [&r.sort, &r.picture_field, &r.attachments_field].into_iter().any(|f| f.as_deref().is_some_and(names_removed))
+                    || r.chart.as_ref().is_some_and(|c| names_removed(&c.category) || c.value.as_deref().is_some_and(names_removed));
+                if names {
+                    report_notes.push(NoticeText::format(
+                        "{report}: it names the deleted field {field}, which on this map it would read as its twin; another map has a layer named {layer} too, so the report is kept as it is",
+                        [("report", r.name.clone().into()), ("field", removed.clone().into()), ("layer", r.layer.clone().into())],
+                    ));
+                }
+                continue;
+            }
+            let mut gone = Vec::new();
+            let (fields, groups, stats) = (r.fields.len(), r.groups.len(), r.stats.len());
+            r.fields.retain(|f| !names_removed(f));
+            r.groups.retain(|f| !names_removed(f));
+            r.stats.retain(|x| !names_removed(&x.field));
+            for (before, after, one, many) in [
+                (fields, r.fields.len(), "a field", "{count} fields"),
+                (groups, r.groups.len(), "a group", "{count} groups"),
+                (stats, r.stats.len(), "a statistic", "{count} statistics"),
+            ] {
+                match before.saturating_sub(after) {
+                    0 => {}
+                    1 => gone.push(NoticeText::term(one)),
+                    n => gone.push(NoticeText::format(many, [("count", n.to_string().into())])),
+                }
+            }
+            for (slot, what) in [
+                (&mut r.sort, "its sort"),
+                (&mut r.picture_field, "its picture field"),
+                (&mut r.attachments_field, "its attachments field"),
+            ] {
+                if slot.as_deref().is_some_and(names_removed) {
+                    *slot = None;
+                    gone.push(NoticeText::term(what));
+                }
+            }
+            if r.chart.as_ref().is_some_and(|c| names_removed(&c.category) || c.value.as_deref().is_some_and(names_removed)) {
+                r.chart = None;
+                gone.push(NoticeText::term("its chart"));
+            }
+            if !gone.is_empty() {
+                report_notes.push(NoticeText::format(
+                    "{report}: it named the deleted field {field} in {parts}, so they are removed",
+                    [("report", r.name.clone().into()), ("field", removed.clone().into()), ("parts", and_text(gone))],
+                ));
+            }
+        }
+        for note in report_notes {
+            s.notify_text(note, false);
+        }
+    }
     Ok(json!({"rulesRemoved": removed_rules}))
+}
+
+/// [`and_list`] of translatable parts: `a`, `a and b`, `a, b and c`.
+fn and_text(mut parts: Vec<NoticeText>) -> NoticeText {
+    match parts.pop() {
+        None => String::new().into(),
+        Some(last) if parts.is_empty() => last,
+        Some(last) => NoticeText::format("{rest} and {last}", [("rest", NoticeText::list(parts)), ("last", last)]),
+    }
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -1596,21 +2043,18 @@ fn and_list(parts: &[&str]) -> String {
     }
 }
 
-/// Table writes use one admitted worker path, including the first copy of shared rows. The
-/// handler runs on a session containing only the input table, never the caller's layers or secrets.
-pub(crate) const TABLE_EDITS: &[(&str, &str, fn(&mut Session, &Json) -> CmdResult)] = &[
-    ("edit.setValue", "Edit Attribute", set_value),
-    ("edit.addFeature", "Add Row", add_feature),
-    ("edit.addField", "Add Field", add_field),
-    ("edit.deleteField", "Delete Field", delete_field),
-    ("edit.convertField", "Convert Field", convert_field),
-    ("edit.calculateField", "Calculate Field", calculate_field),
-];
+pub(crate) type TableHandler = fn(&mut Session, &Json) -> CmdResult;
+
+fn table_edit(command: &str) -> Option<(&'static str, &'static str, TableHandler)> {
+    let spec = super::spec(command)?;
+    let OffTheWindow::TableEdit { name, handler, .. } = spec.off_the_window else { return None };
+    Some((spec.id, name, handler))
+}
 
 /// The registered command and progress label for a table write. Layer invocations keep their
-/// existing path; the desktop uses this worker only when parameters name a standalone table.
+/// existing path except Add Field and date conversion, which also prepare loaded layer rows.
 pub fn table_edit_in_background(command: &str) -> Option<(&'static str, &'static str)> {
-    TABLE_EDITS.iter().find(|(id, ..)| *id == command).map(|(id, name, _)| (*id, *name))
+    table_edit(command).map(|(id, name, _)| (id, name))
 }
 
 /// One table edit's input and completed result. Shared rows let landing detect concurrent edits
@@ -1682,14 +2126,22 @@ pub(crate) fn script_table(
     answer
 }
 
+pub(super) fn prepare_table_edit(s: &mut Session, p: &Json, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    table_ahead(s, ctx.command, p).map(Into::into)
+}
+
 /// Prepares a pure table write after admission, with no caller state on the worker except the
 /// table and editing flag. Cancel is checked between rows and before/after the handler. The
 /// shared row storage's first copy and one expression evaluation cannot be interrupted.
 pub(crate) fn table_ahead(s: &Session, command: &str, p: &Json) -> Result<Option<super::reads::ReadWork>, String> {
     let Target::Table(i) = target(s, p)? else {
-        return if command == "edit.convertField" { layer_dates_ahead(s, p).map(Some) } else { Ok(None) };
+        return if matches!(command, "edit.convertField" | "edit.addField") {
+            layer_schema_ahead(s, command, p).map(Some)
+        } else {
+            Ok(None)
+        };
     };
-    let &(_, name, handler) = TABLE_EDITS.iter().find(|(id, ..)| *id == command).ok_or("not a table edit")?;
+    let (_, name, handler) = table_edit(command).ok_or("not a table edit")?;
     let table = s.project.tables.get(i).ok_or("no such table")?.clone();
     let (opened, id, input, p, editing) = (s.opened, table.id, table.dataset.clone(), p.clone(), s.map().editing.settings.enabled);
     Ok(Some(super::reads::ahead(name, command.into(), move || {
@@ -1709,8 +2161,8 @@ pub(crate) fn table_ahead(s: &Session, command: &str, p: &Json) -> Result<Option
     })))
 }
 
-/// A layer conversion installs only its rows and fields, after checking its identity and schema.
-struct LayerDates {
+/// A layer field edit installs only its rows and fields, after checking its identity and schema.
+struct LayerSchema {
     opened: u64,
     id: u32,
     instance: u64,
@@ -1720,19 +2172,22 @@ struct LayerDates {
 
 /// Captures shared rows only; the worker uses an isolated table session. Layer schema
 /// consumers are checked before capture and again at landing, without cloning edit archives.
-fn layer_dates_ahead(s: &Session, p: &Json) -> Result<super::reads::ReadWork, String> {
+fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::reads::ReadWork, String> {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no layer")?;
-    let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
-    let ty = match ps(p, "type").unwrap_or("").to_ascii_lowercase().as_str() {
-        "date" => FieldType::Date,
-        "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-        _ => return Err("type must be date or datetime".into()),
-    };
-    check_layer_dates(s, id, fi, ty)?;
+    if command == "edit.convertField" {
+        let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
+        let ty = match ps(p, "type").unwrap_or("").to_ascii_lowercase().as_str() {
+            "date" => FieldType::Date,
+            "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
+            _ => return Err("type must be date or datetime".into()),
+        };
+        check_layer_dates(s, id, fi, ty)?;
+    }
+    let (command, name, handler) = table_edit(command).ok_or("not a field edit")?;
     let (opened, instance, input) = (s.opened, layer.instance_id(), layer.dataset.clone());
     let (dataset, mut p) = (input.clone(), p.clone());
-    Ok(super::reads::ahead("Convert Field", "edit.convertField".into(), move || {
+    Ok(super::reads::ahead(name, command.into(), move || {
         let result = (|| {
             rustgis_data::progress::begin(0);
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -1740,19 +2195,19 @@ fn layer_dates_ahead(s: &Session, p: &Json) -> Result<super::reads::ReadWork, St
             let table = copy.project.put_table(dataset);
             p.as_object_mut().ok_or("parameters must be an object")?.remove("layer");
             p["table"] = json!(table);
-            let answer = convert_field(&mut copy, &p)?;
+            let answer = handler(&mut copy, &p)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let output = copy.project.table(table).ok_or("no table")?.dataset.clone();
             Ok((output, answer, copy.notices))
         })();
-        LayerDates { opened, id, instance, input, result }
+        LayerSchema { opened, id, instance, input, result }
     }))
 }
 
 /// Rejects stale worker output and rechecks current design constraints before installing one
-/// conversion as one undo step. Changes to unrelated map properties remain in place.
-fn land_layer_dates(s: &mut Session, p: &Json) -> Option<CmdResult> {
-    let ahead = super::reads::take::<LayerDates>(s, "edit.convertField")?;
+/// field edit as one undo step. Changes to unrelated map properties remain in place.
+fn land_layer_schema(s: &mut Session, p: &Json, command: &str) -> Option<CmdResult> {
+    let ahead = super::reads::take::<LayerSchema>(s, command)?;
     Some((|| {
         let id = s.layer_id(p)?;
         let layer = s.map().layer(id).ok_or("no layer")?;
@@ -1762,12 +2217,19 @@ fn land_layer_dates(s: &mut Session, p: &Json) -> Option<CmdResult> {
             || layer.dataset.fields != ahead.input.fields
             || !layer.dataset.features.shares(&ahead.input.features)
         {
-            return Err("the layer changed while it was converted: run the conversion again".into());
+            return Err(if command == "edit.convertField" {
+                "the layer changed while it was converted: run the conversion again"
+            } else {
+                "the layer changed while its field was added: run Add Field again"
+            }
+            .into());
         }
         let (output, answer, notices) = ahead.result?;
-        let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
-        let ty = output.fields.get(fi).ok_or("no field")?.ty;
-        check_layer_dates(s, id, fi, ty)?;
+        if command == "edit.convertField" {
+            let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
+            let ty = output.fields.get(fi).ok_or("no field")?.ty;
+            check_layer_dates(s, id, fi, ty)?;
+        }
         let layer = s.map_mut().layer_mut(id).ok_or("no layer")?;
         (layer.dataset.fields, layer.dataset.features) = (output.fields, output.features);
         // Each with its code, as a table's edit lands.
@@ -1803,22 +2265,141 @@ fn land_table_edit(s: &mut Session, p: &Json, command: &str) -> Option<CmdResult
 
 /// Evaluates and writes a table on its worker, checking Cancel between rows. An expression's
 /// evaluation on one row and the shared row storage's first copy cannot be interrupted;
-/// cancellation never installs partial output.
-fn calculate_table(input: &Dataset, p: &Json) -> Result<(Dataset, WriteLosses), String> {
-    let fi = input.field_index(ps(p, "field").ok_or("field is required")?).ok_or("no field")?;
+/// cancellation never installs partial output. Writes field `fi`.
+fn calculate_table(input: &Dataset, fi: usize, p: &Json) -> Result<(Dataset, WriteLosses), String> {
     let ty = input.fields.get(fi).map(|f| f.ty).ok_or("no field")?;
     let expr = ps(p, "expression").map(str::trim).filter(|e| !e.is_empty()).ok_or("expression is required")?;
     let calc = Calculation::parse(expr, input)?;
-    let (out, losses) = evaluate(&calc, input, (0..input.features.len()).collect(), ty)?;
+    let (out, mut losses) = evaluate(&calc, input, (0..input.features.len()).collect(), ty)?;
     let mut result = input.clone();
     rustgis_data::progress::begin(out.len());
     for (r, v) in out {
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
-        if let Some(c) = result.features.get_mut(r).and_then(|f| f.attrs.get_mut(fi)) {
-            *c = v;
+        if result.features.set_value(r, fi, v).is_none() {
+            losses.unwritten(r);
         }
     }
     Ok((result, losses))
+}
+
+/// Estimate a fixed-width layer calculation with bounded scratch and no binding copies.
+pub(crate) fn layer_calculation_bytes(
+    layer: &rustgis_map::Layer,
+    p: &Json,
+    budget: &mut crate::undo_memory::Budget,
+    below: u64,
+) -> rustgis_data::Result<Option<u64>> {
+    if layer.edit_versions().is_some() || layer.time.is_some() {
+        return Ok(None);
+    }
+    let ds = &layer.dataset;
+    let Some(field) = ps(p, "field").and_then(|name| field_in(&ds.fields, name).ok().flatten()) else { return Ok(None) };
+    if ds.fields.get(field).is_none_or(|field| field.ty == FieldType::Text) {
+        return Ok(None);
+    }
+    let n = if layer.selection.is_empty() { ds.features.len() } else { layer.selection.len() };
+    let buffer = |item: usize| crate::undo_memory::block(n.saturating_mul(item));
+    let rows = buffer(size_of::<usize>());
+    let results = buffer(size_of::<(usize, Value)>());
+    let changes = buffer(size_of::<super::design::Change<super::design::Before>>());
+    let result_buffers = rows.saturating_add(results);
+    let write_buffers = changes.saturating_add(results.max(rows));
+    if (result_buffers.max(write_buffers) as u64) >= below {
+        return Ok(None);
+    }
+    // The initial row indexes are consumed by evaluate. Layer rules collect their own after
+    // the result buffer is gone; the larger of the two can overlap the column and changes.
+    let column = ds.features.column_write_bytes(field, |piece| budget.piece_bytes(&piece));
+    let write_peak = column.saturating_add(write_buffers);
+    let Some(expression) = ps(p, "expression").filter(|_| (write_peak as u64) < below) else {
+        return Ok(None);
+    };
+    // Scan the expression's inputs only while a smaller estimate can still fit.
+    let scratch_limit = below.saturating_sub(result_buffers as u64);
+    let Some(scratch) = calculation_scratch(ds, expression.trim(), scratch_limit)? else {
+        return Ok(None);
+    };
+    Ok(Some(write_peak.max(result_buffers.saturating_add(scratch)) as u64))
+}
+
+/// Check the expression tree without running the area validation pass. The evaluator borrows or
+/// copies fixed-width values. Measurements process one geometry at a time.
+fn calculation_scratch(ds: &Dataset, text: &str, below: u64) -> rustgis_data::Result<Option<usize>> {
+    use rustgis_data::query::{Expr, Var, parse_fields};
+
+    // Limit full column scans on the thread admitting the calculation.
+    const MAX_NUMERIC_FIELDS: usize = 4;
+
+    fn numeric(e: &Expr, fields: &mut std::collections::BTreeSet<usize>, measure: &mut Option<rustgis_data::Measure>) -> bool {
+        match e {
+            Expr::Lit(Value::Null | Value::Int(_) | Value::Float(_) | Value::Bool(_)) => true,
+            Expr::Field(field) => {
+                fields.insert(*field);
+                fields.len() <= MAX_NUMERIC_FIELDS
+            }
+            Expr::Var(Var::RowNumber | Var::Id) => true,
+            Expr::Var(Var::Measure(kind, _)) => {
+                if *kind == rustgis_data::Measure::Area || measure.is_none() {
+                    *measure = Some(*kind);
+                }
+                true
+            }
+            Expr::Chain(first, rest) => numeric(first, fields, measure) && rest.iter().all(|(_, e)| numeric(e, fields, measure)),
+            _ => false,
+        }
+    }
+
+    let mut fields = std::collections::BTreeSet::new();
+    let mut measure = None;
+    // The legacy calculator can interpret these literals as existing fields.
+    if ["true", "false", "null"].iter().any(|name| ds.field_index(name).is_some())
+        || !parse_fields(text, ds).is_ok_and(|e| numeric(&e, &mut fields, &mut measure))
+    {
+        return Ok(None);
+    }
+    if measure == Some(rustgis_data::Measure::Area) {
+        // If area validation fails, a field literally named "$area" can win in the legacy
+        // calculator, as in "$area + 1". Its value can be text. Check whether the legacy
+        // calculator can read every operand before granting the reduced estimate.
+        let (lhs, _, rhs) = split_op(text);
+        if std::iter::once(lhs).chain(rhs).all(|operand| {
+            let operand = operand.trim();
+            operand.strip_prefix('\'').is_some_and(|quoted| quoted.ends_with('\''))
+                || operand.parse::<f64>().is_ok_and(f64::is_finite)
+                || Calc::field(ds, operand).is_some()
+        }) {
+            return Ok(None);
+        }
+    }
+    for field in fields {
+        if !ds.fields.get(field).is_some_and(|field| field.ty.is_numeric()) {
+            return Ok(None);
+        }
+        for (i, value) in ds.features.column(field).enumerate() {
+            if i.is_multiple_of(1024) {
+                rustgis_data::progress::check()?;
+            }
+            if !matches!(value, Value::Null | Value::Int(_) | Value::Float(_)) {
+                return Ok(None);
+            }
+        }
+    }
+    let mut scratch = 0;
+    if measure.is_some() {
+        let reproject = ds.coord_crs() != rustgis_data::raster::Crs::LonLat;
+        for (i, row) in ds.features.rows().enumerate() {
+            if i.is_multiple_of(1024) {
+                rustgis_data::progress::check()?;
+            }
+            if let Some(geometry) = row.geometry() {
+                scratch = scratch.max(geometry.wgs84_measure_scratch_bytes(reproject)?);
+                if scratch as u64 >= below {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(scratch))
 }
 
 /// Sets a field from an expression, on the selected rows or all of them (all of a standalone
@@ -1831,12 +2412,13 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     let t = write_target(s, p)?;
     let field = ps(p, "field").ok_or("field is required")?;
-    let fi = data(s, t)?.field_index(field).ok_or_else(|| format!("no field named '{field}'; use Add Field (edit.addField) first"))?;
+    let fi =
+        field_in(&data(s, t)?.fields, field)?.ok_or_else(|| format!("no field named '{field}'; use Add Field (edit.addField) first"))?;
     let expr = ps(p, "expression").map(str::trim).filter(|e| !e.is_empty()).ok_or("expression is required")?.to_string();
     let Target::Layer(id) = t else {
         editing_on(s)?;
         let (ty, field) = data(s, t)?.fields.get(fi).map(|f| (f.ty, f.name.clone())).ok_or("no field")?;
-        let (result, losses) = calculate_table(data(s, t)?, p)?;
+        let (result, losses) = calculate_table(data(s, t)?, fi, p)?;
         let n = result.features.len();
         data_mut(s, t)?.features = result.features;
         calculation_notices(s, &field, ty, &losses);
@@ -1847,22 +2429,27 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
     let calc = Calculation::parse(&expr, &l.dataset)?;
     let rows: Vec<usize> = if l.selection.is_empty() { (0..l.dataset.features.len()).collect() } else { l.selection.clone() };
     let n = rows.len();
-    let (out, losses) = evaluate(&calc, &l.dataset, rows, ty)?;
+    let (out, mut losses) = evaluate(&calc, &l.dataset, rows, ty)?;
     let mut changes = Vec::with_capacity(out.len());
-    let original = l.dataset.features.clone();
     let archiving = l.design.archive.is_some();
     for (r, v) in out {
-        if let Some(old) = original.get(r)
-            && let Some(f) = l.dataset.features.get_mut(r)
-        {
-            // An archive records each edit's immediate preimage, including repeated rows.
-            // Other checks can read the original rows already held by the transaction.
-            let before = if archiving { Cow::Owned(f.clone()) } else { Cow::Borrowed(old) };
-            if let Some(c) = f.attrs.get_mut(fi) {
-                *c = v;
-            }
-            changes.push(super::design::Change { before: Some(before), row: Some(r) });
+        let Some(row) = l.dataset.features.row(r) else { continue };
+        // An archive records each edit's whole immediate preimage, including repeated rows; the
+        // other checks need only the cell the edit changed.
+        let whole = archiving.then(|| row.to_feature());
+        let old = l.dataset.features.set_value(r, fi, v);
+        // A row without the field's cell is left as it was, said once the edit is kept, and still
+        // runs the layer's rules.
+        if old.is_none() {
+            losses.unwritten(r);
         }
+        let before = match (whole, old) {
+            (Some(row), _) => super::design::Before::Row(row),
+            (None, Some(value)) => super::design::Before::Cell { field: fi, value },
+            // The missing cell reads as null before and after: no copy of the row.
+            (None, None) => super::design::Before::Cell { field: fi, value: Value::Null },
+        };
+        changes.push(super::design::Change { before: Some(before), row: Some(r) });
     }
     super::design::apply_with(s, id, changes, false)?;
     let field = s.map().layer(id).and_then(|l| l.dataset.fields.get(fi)).map(|f| f.name.clone()).unwrap_or_default();
@@ -1948,7 +2535,8 @@ pub fn preview_calculation(
     // The layer's fields, which its rules are read against, and its constraint rules.
     let prepared = ruled.map(|d| {
         let metadata = rustgis_data::Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
-        let constraints = super::design::constraint_rules(d, &metadata);
+        // Those that no longer read are said by the edit itself, not by this preview.
+        let (constraints, _) = super::design::constraint_rules(d, &metadata);
         (d, metadata, constraints)
     });
     // What the layer's rules leave in `field` of `row` with `value` written (the value and what
@@ -1963,7 +2551,7 @@ pub fn preview_calculation(
         one.features.set_value(0, field, value.clone());
         let (cuts, _) = super::design::calculation_rules(d, &mut one, metadata, &[0], row);
         let written = cuts.iter().rfind(|(_, name, ..)| ds.field_index(name) == Some(field)).map(|(.., losses, _)| losses.previewed());
-        let refusal = super::design::refusal(d, &one, constraints, 0, Some(&before), row);
+        let refusal = super::design::refusal(d, &one, constraints, 0, Some(&super::design::Was::Row(before.as_row())), row);
         Some((written.map(|lost| (one.value(0, field).clone(), lost)), refusal))
     };
     Ok(rows
@@ -2029,6 +2617,14 @@ impl Calculation {
         }
     }
 
+    /// Whether it reads field `fi` (by its index in the dataset it was parsed against).
+    pub(crate) fn reads_field(&self, fi: usize) -> bool {
+        match self {
+            Calculation::Expr(e) => rustgis_data::query::reads_field(e, fi),
+            Calculation::Calc(c) => [Some(&c.a), c.b.as_ref()].into_iter().flatten().any(|t| matches!(t, Term::Field(i) if *i == fi)),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn eval(&self, ds: &rustgis_data::Dataset, r: usize) -> Value {
         self.eval_or_fault(ds, r).0
@@ -2069,6 +2665,10 @@ pub(crate) struct Calc {
 }
 
 impl Calc {
+    fn field(ds: &Dataset, name: &str) -> Option<usize> {
+        ds.field_index(name.trim_matches('!').trim_matches('"'))
+    }
+
     pub(crate) fn parse(expr: &str, ds: &rustgis_data::Dataset) -> Result<Calc, String> {
         let (lhs, op, rhs) = split_op(expr.trim());
         let term = |t: &str| -> Result<Term, String> {
@@ -2082,8 +2682,10 @@ impl Calc {
             {
                 return Ok(Term::Num(n));
             }
-            let name = t.trim_matches('!').trim_matches('"');
-            ds.field_index(name).map(Term::Field).ok_or_else(|| format!("no field named '{name}'"))
+            Self::field(ds, t).map(Term::Field).ok_or_else(|| {
+                let name = t.trim_matches('!').trim_matches('"');
+                format!("no field named '{name}'")
+            })
         };
         Ok(Calc { a: term(lhs)?, op, b: rhs.map(term).transpose()? })
     }
@@ -2285,6 +2887,910 @@ mod tests {
             let ds = data(&s, t).unwrap();
             assert_eq!(ds.value(0, ds.field_index("T2").unwrap()), &Value::Float(14.0));
         }
+    }
+
+    /// An edit by field name picks the field named exactly so, else the only one named so but
+    /// for case; a name matching case twins but neither exactly is refused, changing nothing
+    /// (#1955). On a layer and a standalone table, as the GeoJSON and CSV readers make twins.
+    #[test]
+    fn edits_by_field_name_pick_the_exact_field() {
+        let names = |s: &Session, t: Target| -> Vec<String> { data(s, t).unwrap().fields.iter().map(|f| f.name.clone()).collect() };
+        let row = |s: &Session, t: Target| -> Vec<Value> { data(s, t).unwrap().features[0].attrs.clone() };
+        for table in [false, true] {
+            let fresh = |fields: &[&str]| {
+                let mut s = Session::new(crate::Project::default());
+                let fields = fields.iter().map(|f| Field::new(*f, FieldType::Text)).collect();
+                let mut ds = Dataset::new("twins", GeometryType::None, fields);
+                let n = ds.fields.len();
+                ds.push(None, (0..n).map(|i| Value::Text(format!("2020-01-0{}", i + 1))).collect());
+                let target = if table {
+                    json!({"table": s.project.add_table(ds)})
+                } else {
+                    let id = s.map_mut().add_dataset(ds);
+                    json!({"layer": id})
+                };
+                let t = super::target(&s, &target).unwrap();
+                (s, target, t)
+            };
+            let with = |target: &Json, extra: Json| {
+                let mut p = target.clone();
+                for (k, v) in extra.as_object().unwrap() {
+                    p[k] = v.clone();
+                }
+                p
+            };
+            let date = |d: &str| Value::Text(d.into());
+
+            // The exact twin is the one changed.
+            let (mut s, target, t) = fresh(&["Name", "name"]);
+            s.run("edit.setValue", &with(&target, json!({"row": 0, "field": "name", "value": "CHANGED"}))).unwrap();
+            assert_eq!(row(&s, t), [date("2020-01-01"), date("CHANGED")], "setValue, table {table}");
+            s.run("edit.calculateField", &with(&target, json!({"field": "name", "expression": "'calc'"}))).unwrap();
+            assert_eq!(row(&s, t), [date("2020-01-01"), date("calc")], "calculateField, table {table}");
+            let (mut s, target, t) = fresh(&["Name", "name"]);
+            s.run("edit.convertField", &with(&target, json!({"field": "name", "type": "date"}))).unwrap();
+            let types: Vec<FieldType> = data(&s, t).unwrap().fields.iter().map(|f| f.ty).collect();
+            assert_eq!(types, [FieldType::Text, FieldType::Date], "convertField, table {table}");
+            let (mut s, target, t) = fresh(&["Name", "name"]);
+            s.run("edit.deleteField", &with(&target, json!({"field": "name"}))).unwrap();
+            assert_eq!(names(&s, t), ["Name"], "deleteField, table {table}");
+
+            // A unique name but for case still finds its field.
+            let (mut s, target, t) = fresh(&["Name", "other"]);
+            s.run("edit.setValue", &with(&target, json!({"row": 0, "field": "NAME", "value": "CHANGED"}))).unwrap();
+            assert_eq!(row(&s, t), [date("CHANGED"), date("2020-01-02")], "unique setValue, table {table}");
+            s.run("edit.calculateField", &with(&target, json!({"field": "NAME", "expression": "'calc'"}))).unwrap();
+            assert_eq!(row(&s, t), [date("calc"), date("2020-01-02")], "unique calculateField, table {table}");
+            s.run("edit.deleteField", &with(&target, json!({"field": "NAME"}))).unwrap();
+            assert_eq!(names(&s, t), ["other"], "unique deleteField, table {table}");
+
+            // A name matching both twins but neither exactly is refused, and nothing changes.
+            let (mut s, target, t) = fresh(&["Name", "name"]);
+            for (command, extra) in [
+                ("edit.setValue", json!({"row": 0, "field": "NAME", "value": "CHANGED"})),
+                ("edit.calculateField", json!({"field": "NAME", "expression": "'calc'"})),
+                ("edit.convertField", json!({"field": "NAME", "type": "date"})),
+                ("edit.deleteField", json!({"field": "NAME"})),
+            ] {
+                let error = s.run(command, &with(&target, extra)).unwrap_err();
+                assert_eq!(
+                    error, "field name 'NAME' is ambiguous: case-insensitive collision between 'Name' and 'name'; use an exact field name",
+                    "{command}, table {table}"
+                );
+                assert_eq!(names(&s, t), ["Name", "name"], "{command}, table {table}");
+                assert_eq!(row(&s, t), [date("2020-01-01"), date("2020-01-02")], "{command}, table {table}");
+                let types: Vec<FieldType> = data(&s, t).unwrap().fields.iter().map(|f| f.ty).collect();
+                assert_eq!(types, [FieldType::Text, FieldType::Text], "{command}, table {table}");
+            }
+        }
+    }
+
+    /// What a layer keeps by a field's name is read from the first field so named ignoring case,
+    /// whichever twin's name it stores. Deleting that field takes and says what read it; deleting
+    /// its twin, which nothing read, leaves all of it and says nothing (#1955).
+    #[test]
+    fn deleting_a_case_twin_takes_what_read_it() {
+        for stored in ["Name", "name"] {
+            for (deleted, read) in [("name", false), ("Name", true)] {
+                let mut s = Session::new(crate::Project::default());
+                let fields = ["Name", "name", "n"].map(|f| Field::new(f, FieldType::Double)).to_vec();
+                let mut ds = Dataset::new("twins", GeometryType::Point, fields);
+                let at = Geometry::Point(rustgis_data::Coord::new(3.0, 4.0));
+                ds.push(Some(at), vec![Value::Float(1.0), Value::Float(2.0), Value::Float(3.0)]);
+                let id = s.map_mut().add_dataset(ds);
+                s.run("layer.symbology", &json!({"layer": id, "type": "unique", "field": "n"})).unwrap();
+                // (layer.diagram refuses a twin's name now: the slice is put there as a project
+                // from before would have it.)
+                s.run("layer.diagram", &json!({"layer": id, "kind": "pie", "fields": ["n"]})).unwrap();
+                let l = s.map_mut().layer_mut(id).unwrap();
+                if let Some(dg) = &mut l.diagram
+                    && let Some(mut slice) = dg.categories.first().cloned()
+                {
+                    slice.field = stored.into();
+                    dg.categories.insert(0, slice);
+                }
+                if let rustgis_map::Renderer::Unique { field, .. } = &mut l.renderer {
+                    *field = stored.into();
+                }
+                l.labels.default.field = stored.into();
+                l.labels.enabled = true;
+                let mut other = l.labels.default.clone();
+                other.name = "Other".into();
+                // One whose text is an expression that still reads goes the same way.
+                let mut by_text = other.clone();
+                by_text.name = "Expr".into();
+                by_text.by.text = Some("n * 2".into());
+                l.labels.classes.extend([other, by_text]);
+                let kind = rustgis_map::design::DomainKind::Range { min: 0.0, max: 10.0 };
+                l.design.domains.push(rustgis_map::design::Domain { field: stored.into(), kind });
+                let mark = s.notice_mark();
+                s.run("edit.deleteField", &json!({"layer": id, "field": deleted})).unwrap();
+                let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+                let l = s.map().layer(id).unwrap();
+                let slices: Vec<&str> = l.diagram.as_ref().unwrap().categories.iter().map(|c| c.field.as_str()).collect();
+                let case = format!("'{stored}' stored, '{deleted}' deleted: {said:?}");
+                if read {
+                    assert_eq!(l.renderer.field(), None, "{case}");
+                    assert!(l.design.domains.is_empty(), "{case}");
+                    assert_eq!(slices, ["n"], "{case}");
+                    for part in [
+                        "its classes read the deleted field Name",
+                        "the deleted field Name, so it starts again",
+                        // Expr's text comes from its expression, which still reads: not said.
+                        "its label class Other used the deleted field Name, so it labels field name",
+                        "its diagram drew the deleted field Name",
+                        "its data design used the deleted field Name, so it loses its domain",
+                    ] {
+                        assert!(said.iter().any(|n| n.contains(part)), "{part}: {case}");
+                    }
+                    assert_eq!(l.labels.classes.iter().map(|c| c.field.as_str()).collect::<Vec<_>>(), ["name", "name"], "{case}");
+                } else {
+                    assert_eq!(l.renderer.field(), Some(stored), "{case}");
+                    assert!(l.labels.enabled && l.labels.default.field == stored, "{case}");
+                    assert_eq!(l.labels.classes.iter().map(|c| c.field.as_str()).collect::<Vec<_>>(), [stored, stored], "{case}");
+                    assert_eq!(l.design.domains.iter().map(|d| d.field.as_str()).collect::<Vec<_>>(), [stored], "{case}");
+                    assert_eq!(slices, [stored, "n"], "{case}");
+                    assert!(said.iter().all(|n| !n.contains("deleted field")), "{case}");
+                }
+            }
+        }
+    }
+
+    /// A column renamed by `edit.fieldAlias` shows its alias while the field keeps its name, on a
+    /// layer and a standalone table; an empty alias, null or the field's own name shows the name
+    /// again; Undo and Redo take it back and forth; it is saved with the project; and a bad call
+    /// changes nothing.
+    #[test]
+    fn a_renamed_column_keeps_its_field_name() {
+        for table in [false, true] {
+            let mut s = Session::new(crate::Project::default());
+            let fields =
+                vec![Field::new("pop", FieldType::Integer), Field::new("Name", FieldType::Text), Field::new("name", FieldType::Text)];
+            let mut ds = Dataset::new("towns", GeometryType::None, fields);
+            ds.push(None, vec![Value::Int(5), Value::Text("a".into()), Value::Text("b".into())]);
+            let target = if table { json!({"table": s.project.add_table(ds)}) } else { json!({"layer": s.map_mut().add_dataset(ds)}) };
+            let t = super::target(&s, &target).unwrap();
+            let with = |extra: Json| {
+                let mut p = target.clone();
+                for (k, v) in extra.as_object().unwrap() {
+                    p[k] = v.clone();
+                }
+                p
+            };
+            let shown = |s: &Session| -> Vec<String> { data(s, t).unwrap().fields.iter().map(|f| f.display().to_string()).collect() };
+            let names = |s: &Session| -> Vec<String> { data(s, t).unwrap().fields.iter().map(|f| f.name.clone()).collect() };
+
+            let answer = s.run("edit.fieldAlias", &with(json!({"field": "pop", "alias": "  Population  "}))).unwrap();
+            assert_eq!(answer, json!({"field": "pop", "alias": "Population"}), "table {table}");
+            assert_eq!(shown(&s), ["Population", "Name", "name"], "table {table}");
+            assert_eq!(names(&s), ["pop", "Name", "name"], "table {table}");
+
+            // Saved with the project, and read back.
+            let saved = crate::Project::from_json(&serde_json::to_string(&s.project).unwrap()).unwrap();
+            let reopened = match t {
+                Target::Layer(id) => saved.maps[0].layer(id).map(|l| l.dataset.fields[0].display().to_string()),
+                Target::Table(i) => saved.tables.get(i).map(|t| t.dataset.fields[0].display().to_string()),
+            };
+            assert_eq!(reopened.as_deref(), Some("Population"), "table {table}");
+
+            // Undo shows the name again; Redo the alias.
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(shown(&s), ["pop", "Name", "name"], "undo, table {table}");
+            s.run("edit.redo", &json!({})).unwrap();
+            assert_eq!(shown(&s), ["Population", "Name", "name"], "redo, table {table}");
+
+            // An empty alias, null, a missing alias or the field's own name clears it.
+            for clear in [json!({"alias": "   "}), json!({"alias": null}), json!({}), json!({"alias": "pop"})] {
+                s.run("edit.fieldAlias", &with(json!({"field": "pop", "alias": "Population"}))).unwrap();
+                let mut p = with(clear.clone());
+                p["field"] = json!("pop");
+                s.run("edit.fieldAlias", &p).unwrap();
+                assert_eq!(data(&s, t).unwrap().fields[0].alias, None, "{clear}, table {table}");
+            }
+
+            // The exact case twin is renamed; one matching neither exactly, an unknown field, an
+            // alias that isn't text or one too long are refused, changing nothing.
+            s.run("edit.fieldAlias", &with(json!({"field": "name", "alias": "Second"}))).unwrap();
+            assert_eq!(shown(&s), ["pop", "Name", "Second"], "twin, table {table}");
+            for bad in [
+                json!({"field": "NAME", "alias": "X"}),
+                json!({"field": "nothing", "alias": "X"}),
+                json!({"field": "pop", "alias": 5}),
+                json!({"field": "pop", "alias": "x".repeat(ALIAS_MAX + 1)}),
+                json!({"alias": "X"}),
+            ] {
+                assert!(s.run("edit.fieldAlias", &with(bad.clone())).is_err(), "{bad}, table {table}");
+                assert_eq!(shown(&s), ["pop", "Name", "Second"], "{bad}, table {table}");
+            }
+            s.run("edit.fieldAlias", &with(json!({"field": "pop", "alias": "é".repeat(ALIAS_MAX)}))).unwrap();
+        }
+    }
+
+    /// Converting and calculating geometry into a field named the same as another but for case
+    /// work on the field named; the design guard follows the field design applies to; and design
+    /// is refused on twins, which it couldn't tell apart (#1955).
+    #[test]
+    fn field_commands_and_case_twins() {
+        let mut s = Session::new(crate::Project::default());
+        let fields = vec![
+            Field::new("Name", FieldType::Text),
+            Field::new("name", FieldType::Text),
+            Field::new("X", FieldType::Double),
+            Field::new("x", FieldType::Double),
+        ];
+        let mut ds = Dataset::new("twins", GeometryType::Point, fields);
+        let text = |t: &str| Value::Text(t.into());
+        ds.push(
+            Some(Geometry::Point(rustgis_data::Coord::new(3.0, 4.0))),
+            vec![text("a"), text("2020-01-02"), Value::Float(0.0), Value::Float(0.0)],
+        );
+        let id = s.map_mut().add_dataset(ds);
+        let domains = |s: &Session| -> Vec<String> { s.map().layer(id).unwrap().design.domains.iter().map(|d| d.field.clone()).collect() };
+        // A domain stored as "name" applies to `Name`, the first so named: `name` may become
+        // dates, `Name` may not.
+        let kind = rustgis_map::design::DomainKind::Coded(vec![(text("a"), "A".into())]);
+        s.map_mut().layer_mut(id).unwrap().design.domains.push(rustgis_map::design::Domain { field: "name".into(), kind });
+        s.run("edit.convertField", &json!({"layer": id, "field": "name", "type": "date"})).unwrap();
+        let error = s.run("edit.convertField", &json!({"layer": id, "field": "Name", "type": "date"})).unwrap_err();
+        assert!(error.contains("has a domain"), "{error}");
+        let types: Vec<FieldType> = s.map().layer(id).unwrap().dataset.fields.iter().map(|f| f.ty).collect();
+        assert_eq!(types, [FieldType::Text, FieldType::Date, FieldType::Double, FieldType::Double]);
+        // Calculate Geometry fills `x`, not `X`.
+        let p = json!({"layer": id, "field": "x", "property": "x", "unit": "deg", "scope": "all", "overwrite": true});
+        s.run("edit.calculateGeometry", &p).unwrap();
+        let ds = &s.map().layer(id).unwrap().dataset;
+        assert_eq!((ds.value(0, 2), ds.value(0, 3)), (&Value::Float(0.0), &Value::Float(3.0)));
+        // A domain on either twin, by any case, is refused, and nothing changes.
+        for field in ["X", "x", "NAME"] {
+            let error = s.run("data.domain", &json!({"layer": id, "field": field, "min": 0, "max": 5})).unwrap_err();
+            assert!(
+                error.contains("ignoring case, and a domain reads its field by name ignoring case, so it would use the first"),
+                "{field}: {error}"
+            );
+            assert_eq!(domains(&s), ["name"]);
+        }
+    }
+
+    /// Design that names a field with a case twin (a calculation rule, contingent values, a subtype
+    /// default) is refused, as domains are; a label class on a deleted field without a twin moves
+    /// as before, without a word; Calculate Geometry replies with the field as it is named (#1955).
+    #[test]
+    fn case_twins_in_design_labels_and_replies() {
+        let mut s = Session::new(crate::Project::default());
+        let fields = vec![
+            Field::new("X", FieldType::Double),
+            Field::new("x", FieldType::Double),
+            Field::new("code", FieldType::Integer),
+            Field::new("Lon", FieldType::Double),
+        ];
+        let mut ds = Dataset::new("twins", GeometryType::Point, fields);
+        let at = Geometry::Point(rustgis_data::Coord::new(3.0, 4.0));
+        ds.push(Some(at), vec![Value::Float(0.0), Value::Float(0.0), Value::Int(1), Value::Float(0.0)]);
+        let id = s.map_mut().add_dataset(ds);
+        for (command, p) in [
+            ("data.attributeRule", json!({"layer": id, "name": "r", "kind": "calculation", "field": "x", "expression": "1"})),
+            ("data.contingentValues", json!({"layer": id, "name": "c", "fields": ["code", "X"], "combos": [[1, 0]]})),
+            ("data.subtypes", json!({"layer": id, "field": "code", "subtypes": [{"code": 1, "name": "one", "defaults": {"x": 2}}]})),
+        ] {
+            let error = s.run(command, &p).unwrap_err();
+            assert!(error.contains("so it would use the first: copy the first into a field of another name (Add Field, then Calculate Field) and delete it, or rename one in the source data"), "{command}: {error}");
+        }
+        let d = &s.map().layer(id).unwrap().design;
+        assert!(d.rules.is_empty() && d.contingent.is_empty() && d.subtypes.is_none());
+        // The reply names the field written as it is named.
+        let p = json!({"layer": id, "field": "LON", "property": "x", "unit": "deg", "scope": "all", "overwrite": true});
+        assert_eq!(s.run("edit.calculateGeometry", &p).unwrap()["field"], "Lon");
+        // No twin: a class on the deleted field moves to Default's, as before, and now says so.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.labels.default.field = "code".into();
+        let mut other = l.labels.default.clone();
+        other.name = "Other".into();
+        other.field = "Lon".into();
+        l.labels.classes.push(other);
+        let mark = s.notice_mark();
+        s.run("edit.deleteField", &json!({"layer": id, "field": "Lon"})).unwrap();
+        assert_eq!(s.map().layer(id).unwrap().labels.classes[0].field, "code");
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said, ["twins: its label class Other used the deleted field Lon, so it labels field code"]);
+    }
+
+    /// An attribute rule or the renderer's class expression that read a deleted field is removed and
+    /// said, judged by the field it read before the deletion: with fields `Pop` and `pop`, `pop`
+    /// reads `Pop`, and deleting `Pop` would otherwise leave it reading `pop` (#1955). One that
+    /// read another field is kept, and nothing is said.
+    #[test]
+    fn a_deleted_case_twin_takes_the_rules_and_classes_that_read_it() {
+        for (fields, deleted, read) in [(["Pop", "pop", "n"], "Pop", true), (["Pop", "a", "n"], "a", false)] {
+            let mut s = Session::new(crate::Project::default());
+            let mut ds = Dataset::new("twins", GeometryType::Point, fields.map(|f| Field::new(f, FieldType::Double)).to_vec());
+            ds.push(
+                Some(Geometry::Point(rustgis_data::Coord::new(3.0, 4.0))),
+                vec![Value::Float(5.0), Value::Float(0.0), Value::Float(1.0)],
+            );
+            let id = s.map_mut().add_dataset(ds);
+            s.run("data.attributeRule", &json!({"layer": id, "name": "big", "kind": "constraint", "field": "n", "expression": "pop > 1"}))
+                .unwrap();
+            s.run(
+                "data.attributeRule",
+                &json!({"layer": id, "name": "twice", "kind": "calculation", "field": "n", "expression": "pop * 2"}),
+            )
+            .unwrap();
+            s.run("layer.symbology", &json!({"layer": id, "type": "unique", "expression": "pop * 2"})).unwrap();
+            let mark = s.notice_mark();
+            let reply = s.run("edit.deleteField", &json!({"layer": id, "field": deleted})).unwrap();
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            let l = s.map().layer(id).unwrap();
+            let rules: Vec<&str> = l.design.rules.iter().map(|r| r.name.as_str()).collect();
+            if read {
+                assert_eq!(reply["rulesRemoved"], 2, "{said:?}");
+                assert!(rules.is_empty(), "{rules:?}");
+                assert_eq!(l.renderer.expression(), None);
+                for part in [
+                    "twins: deleting field Pop removed 2 attribute rule(s) that used it or no longer read: big, twice",
+                    "its classes read the deleted field Pop, so it is drawn with a single symbol",
+                ] {
+                    assert!(said.iter().any(|n| n.contains(part)), "{part}: {said:?}");
+                }
+            } else {
+                assert_eq!(reply["rulesRemoved"], 0, "{said:?}");
+                assert_eq!(rules, ["big", "twice"]);
+                assert_eq!(l.renderer.expression(), Some("pop * 2"));
+                assert!(said.iter().all(|n| !n.contains("deleted field")), "{said:?}");
+            }
+        }
+    }
+
+    /// Interpolation reads its field once and keeps no name, so it takes the field named exactly,
+    /// else the only one so named ignoring case; a name matching twins but neither exactly is
+    /// refused (#1955).
+    #[test]
+    fn interpolation_takes_the_exact_field() {
+        let mut s = Session::new(crate::Project::default());
+        let fields = ["Val", "val", "Other"].map(|f| Field::new(f, FieldType::Double)).to_vec();
+        let mut ds = Dataset::new("twins", GeometryType::Point, fields);
+        for at in [(1.0, 1.0), (2.0, 3.0), (4.0, 2.0)] {
+            ds.push(
+                Some(Geometry::Point(rustgis_data::Coord::new(at.0, at.1))),
+                vec![Value::Float(1.0), Value::Float(7.0), Value::Float(4.0)],
+            );
+        }
+        let id = s.map_mut().add_dataset(ds);
+        let surface = |s: &mut Session, field: &str| -> Result<(f32, f32), String> {
+            let r = s.run("analysis.interpolate", &json!({"layer": id, "field": field, "cellSize": 0.5}))?;
+            let layer = r["layer"].as_u64().and_then(|l| u32::try_from(l).ok()).ok_or("no layer")?;
+            let raster = s.map().layer(layer).and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).ok_or("no raster")?;
+            let band = raster.bands.first().ok_or("no band")?;
+            let finite = || band.data.iter().copied().filter(|v| v.is_finite());
+            Ok((finite().fold(f32::INFINITY, f32::min), finite().fold(f32::NEG_INFINITY, f32::max)))
+        };
+        assert_eq!(surface(&mut s, "val"), Ok((7.0, 7.0)));
+        assert_eq!(surface(&mut s, "Val"), Ok((1.0, 1.0)));
+        assert_eq!(surface(&mut s, "OTHER"), Ok((4.0, 4.0)));
+        let error = surface(&mut s, "VAL").unwrap_err();
+        assert!(error.contains("is ambiguous: case-insensitive collision between 'Val' and 'val'"), "{error}");
+    }
+
+    /// A report never takes a case twin's name: report.field and report.new refuse one given, and
+    /// report.new and report.autofill filling a report in leave twins out, said. One stored already
+    /// (by an older project) can still be removed, matched against what is stored (#1955).
+    #[test]
+    fn a_reports_twin_names_are_refused_but_can_be_removed() {
+        let mut s = Session::new(crate::Project::default());
+        let fields = ["Name", "name", "code"].map(|f| Field::new(f, FieldType::Double)).to_vec();
+        let mut ds = Dataset::new("twins", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(3.0, 4.0))), vec![Value::Float(1.0), Value::Float(2.0), Value::Float(3.0)]);
+        s.map_mut().add_dataset(ds);
+        let twin = "ignoring case, and a report reads its field by name ignoring case";
+        let error = s.run("report.new", &json!({"layer": "twins", "name": "A", "fields": ["name"]})).unwrap_err();
+        assert!(error.contains(twin), "{error}");
+        assert!(s.project.reports.is_empty());
+        let left_out = |report: &str| {
+            format!(
+                "{report}: fields named the same but for case are left out (Name, name): a report reads its field by name ignoring case, so it would use the first"
+            )
+        };
+        // Filled in: the twins left out, and said.
+        let mark = s.notice_mark();
+        s.run("report.new", &json!({"layer": "twins", "name": "R"})).unwrap();
+        assert_eq!(s.project.reports[0].fields, ["code"]);
+        assert!(s.notices_since(mark).iter().any(|n| n.text == left_out("R")), "{:?}", s.notices_since(mark));
+        s.project.reports[0].fields.clear();
+        let mark = s.notice_mark();
+        s.run("report.autofill", &json!({"report": "R"})).unwrap();
+        assert_eq!(s.project.reports[0].fields, ["code"]);
+        assert!(s.notices_since(mark).iter().any(|n| n.text == left_out("R")), "{:?}", s.notices_since(mark));
+        let error = s.run("report.field", &json!({"report": "R", "field": "name"})).unwrap_err();
+        assert!(error.contains(twin), "{error}");
+        assert_eq!(s.project.reports[0].fields, ["code"]);
+        // Entries an older project stored with a twin's name: removed by it.
+        let r = &mut s.project.reports[0];
+        r.fields.push("name".into());
+        r.groups.push("name".into());
+        r.stats.push(rustgis_map::report::Stat { field: "name".into(), kind: rustgis_map::report::StatKind::Sum });
+        s.run("report.field", &json!({"report": "R", "field": "name", "remove": true})).unwrap();
+        s.run("report.group", &json!({"report": "R", "field": "name", "remove": true})).unwrap();
+        s.run("report.statistics", &json!({"report": "R", "field": "name", "kind": "sum", "remove": true})).unwrap();
+        let r = &s.project.reports[0];
+        assert!(r.fields == ["code"] && r.groups.is_empty() && r.stats.is_empty(), "{:?} {:?} {}", r.fields, r.groups, r.stats.len());
+        // Without twins, a report fills itself in as before, and says nothing of twins.
+        let clean = Dataset::new("clean", GeometryType::Point, vec![Field::new("a", FieldType::Double)]);
+        s.map_mut().add_dataset(clean);
+        let mark = s.notice_mark();
+        s.run("report.new", &json!({"layer": "clean", "name": "C"})).unwrap();
+        s.run("report.autofill", &json!({"report": "C"})).unwrap();
+        assert_eq!(s.project.reports[1].fields, ["a"]);
+        assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("same but for case")), "{:?}", s.notices_since(mark));
+    }
+
+    /// A report filled in from a layer with many twins names the first 20 it leaves out and counts
+    /// the rest (#1955).
+    #[test]
+    fn a_reports_twins_left_out_are_named_up_to_a_limit() {
+        let mut s = Session::new(crate::Project::default());
+        let mut fields: Vec<Field> =
+            (0..25).flat_map(|i| [format!("T{i}"), format!("t{i}")]).map(|n| Field::new(&n, FieldType::Double)).collect();
+        fields.push(Field::new("code", FieldType::Double));
+        s.map_mut().add_dataset(Dataset::new("twins", GeometryType::Point, fields));
+        let mark = s.notice_mark();
+        s.run("report.new", &json!({"layer": "twins", "name": "R"})).unwrap();
+        assert_eq!(s.project.reports[0].fields, ["code"]);
+        let named: Vec<String> = (0..10).flat_map(|i| [format!("T{i}"), format!("t{i}")]).collect();
+        let notice = format!(
+            "R: fields named the same but for case are left out ({}, and 30 more): a report reads its field by name ignoring case, so it would use the first",
+            named.join(", ")
+        );
+        assert!(s.notices_since(mark).iter().any(|n| n.text == notice), "{:?}", s.notices_since(mark));
+    }
+
+    /// A layer of 64 fields without twins and `Pop`, `pop`: the report lists the 64, says it lists
+    /// the first 64 of the layer's 66, and that the twins are left out. Removing an entry the report
+    /// doesn't hold is an error naming it (#1955).
+    #[test]
+    fn a_full_report_says_both_what_it_cut_and_its_twins() {
+        let wide = |s: &mut Session, clean: usize, name: &str| {
+            let mut fields: Vec<Field> = (0..clean).map(|i| Field::new(format!("f{i}"), FieldType::Double)).collect();
+            fields.extend(["Pop", "pop"].map(|n| Field::new(n, FieldType::Double)));
+            s.map_mut().add_dataset(Dataset::new(name, GeometryType::Point, fields));
+        };
+        let mut s = Session::new(crate::Project::default());
+        // 64 fields without twins fit: only the twins are said.
+        wide(&mut s, 64, "fits");
+        let mark = s.notice_mark();
+        s.run("report.new", &json!({"layer": "fits", "name": "F"})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().all(|n| !n.contains("the first 64")), "{said:?}");
+        assert!(said.iter().any(|n| n.starts_with("F: fields named the same but for case are left out (Pop, pop)")), "{said:?}");
+        // 66 without twins don't: both are said, with the count of fields a report may take.
+        wide(&mut s, 66, "wide");
+        let mark = s.notice_mark();
+        s.run("report.new", &json!({"layer": "wide", "name": "R"})).unwrap();
+        assert_eq!(s.project.reports[1].fields.len(), 64);
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|n| n == "R: the report lists the first 64 of the layer's 66 fields without a case twin"), "{said:?}");
+        assert!(said.iter().any(|n| n.starts_with("R: fields named the same but for case are left out (Pop, pop)")), "{said:?}");
+        let mark = s.notice_mark();
+        s.run("report.autofill", &json!({"report": "R"})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|n| n == "R: the first 64 of the layer's 66 fields without a case twin are filled in"), "{said:?}");
+        assert!(said.iter().any(|n| n.contains("(Pop, pop)")), "{said:?}");
+        // Nothing to remove: refused, naming it; there to remove: removed.
+        for (command, extra, error) in [
+            ("report.field", json!({}), "the report has no field 'nope'"),
+            ("report.group", json!({}), "the report has no group 'nope'"),
+            ("report.statistics", json!({"kind": "sum"}), "the report has no sum statistic of 'nope'"),
+        ] {
+            let mut p = json!({"report": "R", "field": "nope", "remove": true});
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            assert_eq!(s.run(command, &p).unwrap_err(), error);
+        }
+        s.run("report.field", &json!({"report": "R", "field": "f0", "remove": true})).unwrap();
+        assert_eq!(s.project.reports[1].fields.len(), 63);
+    }
+
+    /// A size by field or diagram set again over the field it already reads keeps reading it, twin
+    /// or not; a twin's name newly given is refused (#1955).
+    #[test]
+    fn a_mapping_set_again_keeps_its_twin_field() {
+        let mut s = Session::new(crate::Project::default());
+        let fields = ["X", "x", "n", "code"].map(|f| Field::new(f, FieldType::Double)).to_vec();
+        let mut ds = Dataset::new("twins", GeometryType::Point, fields);
+        for (i, at) in [(1.0, 1.0), (2.0, 3.0), (4.0, 2.0)].into_iter().enumerate() {
+            let v = Value::Float(i as f64 + 1.0);
+            ds.push(Some(Geometry::Point(rustgis_data::Coord::new(at.0, at.1))), vec![v.clone(), v.clone(), v.clone(), Value::Float(1.0)]);
+        }
+        let id = s.map_mut().add_dataset(ds);
+        s.run("layer.symbology", &json!({"layer": id, "type": "unique", "field": "code"})).unwrap();
+        s.run("layer.sizeBy", &json!({"layer": id, "field": "n"})).unwrap();
+        s.run("layer.diagram", &json!({"layer": id, "kind": "pie", "fields": ["n"]})).unwrap();
+        // As an older project stored them: on the twin name `x`.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        if let Some(b) = &mut l.size_by {
+            b.field = "x".into();
+        }
+        if let Some(d) = &mut l.diagram {
+            d.categories.iter_mut().for_each(|c| c.field = "x".into());
+        }
+        // The Symbology pane sends the mapping's own field back with it (which is then stored as
+        // the field it reads is named), and a change of range alone sends none.
+        s.run("layer.sizeBy", &json!({"layer": id, "field": "x", "min": 3, "max": 8})).unwrap();
+        s.run("layer.sizeBy", &json!({"layer": id, "min": 2, "max": 9})).unwrap();
+        s.run("layer.diagram", &json!({"layer": id, "kind": "bar", "fields": ["x"]})).unwrap();
+        let l = s.map().layer(id).unwrap();
+        assert_eq!(l.size_by.as_ref().map(|b| (b.min, b.max)), Some((2.0, 9.0)));
+        assert_eq!(l.diagram.as_ref().map(|d| d.categories.len()), Some(1));
+        // The mapping is now stored as `X`: `X` again is the same mapping; `x` is a name given,
+        // which would read `X` whichever was meant: refused.
+        s.run("layer.sizeBy", &json!({"layer": id, "field": "X", "min": 2, "max": 9})).unwrap();
+        for (command, p) in [
+            ("layer.sizeBy", json!({"layer": id, "field": "x"})),
+            ("layer.diagram", json!({"layer": id, "kind": "pie", "fields": ["n", "X"]})),
+        ] {
+            let error = s.run(command, &p).unwrap_err();
+            assert!(error.contains("names 'X' and 'x' ignoring case"), "{command}: {error}");
+        }
+        // Read ahead: not for a twin's name newly given.
+        assert!(crate::cmd::layer::size_by_ahead(&s, &json!({"layer": id, "field": "x"})).is_none());
+        assert!(crate::cmd::layer::size_by_ahead(&s, &json!({"layer": id, "field": "X"})).is_none());
+        // Without twins, any spelling is the field.
+        let mut ds = Dataset::new("plain", GeometryType::Point, ["v", "code"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0), Value::Float(1.0)]);
+        let plain = s.map_mut().add_dataset(ds);
+        s.run("layer.symbology", &json!({"layer": plain, "type": "unique", "field": "code"})).unwrap();
+        s.run("layer.sizeBy", &json!({"layer": plain, "field": "v", "min": 0, "max": 10})).unwrap();
+        s.run("layer.sizeBy", &json!({"layer": plain, "field": "V", "min": 0, "max": 10})).unwrap();
+    }
+
+    /// Other settings kept by a field's name take a case twin's name only as they store it
+    /// already: marker rotation, a label class's field and a report's sort refuse it newly given,
+    /// and a layer without twins is as before (#1955).
+    #[test]
+    fn settings_kept_by_name_refuse_a_twin_given_anew() {
+        let mut s = Session::new(crate::Project::default());
+        let mut ds = Dataset::new("twins", GeometryType::Point, ["X", "x", "v", "code"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0); 4]);
+        let id = s.map_mut().add_dataset(ds);
+        s.run("report.new", &json!({"layer": "twins", "name": "R", "fields": ["v"]})).unwrap();
+        for (command, p) in [
+            ("layer.markerRotation", json!({"layer": id, "field": "x"})),
+            ("labels.field", json!({"layer": id, "field": "x"})),
+            ("report.new", json!({"layer": "twins", "name": "S", "fields": ["v"], "sort": "x"})),
+            ("report.update", json!({"report": "R", "sort": "X"})),
+        ] {
+            let error = s.run(command, &p).unwrap_err();
+            assert!(error.contains("names 'X' and 'x' ignoring case"), "{command}: {error}");
+        }
+        // As stored already (an older project): set again, kept.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.marker_rotation = Some(rustgis_map::MarkerRotation { field: "x".into(), counterclockwise: false });
+        l.labels.default.field = "x".into();
+        s.project.reports[0].sort = Some("x".into());
+        s.run("layer.markerRotation", &json!({"layer": id, "field": "x", "counterclockwise": true})).unwrap();
+        s.run("labels.field", &json!({"layer": id, "field": "x"})).unwrap();
+        s.run("report.update", &json!({"report": "R", "sort": "x"})).unwrap();
+        // Without twins, as before.
+        s.run("layer.markerRotation", &json!({"layer": id, "field": "V"})).unwrap();
+        s.run("labels.field", &json!({"layer": id, "field": "V"})).unwrap();
+        s.run("report.update", &json!({"report": "R", "sort": "V"})).unwrap();
+        assert_eq!(s.project.reports[0].sort.as_deref(), Some("v"));
+    }
+
+    /// A twin's name a setting stores already is kept only by that setting: a label class's own,
+    /// not another class's, and a report's own chart, picture and attachments fields; a twin's
+    /// name given anew is refused (#1955).
+    #[test]
+    fn a_stored_twin_name_is_kept_only_by_its_own_setting() {
+        let mut s = Session::new(crate::Project::default());
+        let mut ds = Dataset::new("twins", GeometryType::Point, ["X", "x", "v"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0); 3]);
+        let id = s.map_mut().add_dataset(ds);
+        s.run("labels.class.add", &json!({"layer": id, "name": "A"})).unwrap();
+        s.run("labels.class.add", &json!({"layer": id, "name": "B"})).unwrap();
+        s.run("report.new", &json!({"layer": "twins", "name": "R", "fields": ["v"]})).unwrap();
+        // As an older project stored them.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.labels.class_mut("A").unwrap().field = "x".into();
+        let r = &mut s.project.reports[0];
+        (r.picture_field, r.attachments_field) = (Some("x".into()), Some("x".into()));
+        r.chart = Some(rustgis_map::report::ReportChart { category: "x".into(), value: Some("x".into()) });
+        let twin = |error: String| assert!(error.contains("names 'X' and 'x' ignoring case"), "{error}");
+        // Another class's stored name is a name given anew to B.
+        twin(s.run("labels.field", &json!({"layer": id, "class": "B", "field": "x"})).unwrap_err());
+        s.run("labels.field", &json!({"layer": id, "class": "A", "field": "x"})).unwrap();
+        assert_eq!(s.map().layer(id).unwrap().labels.class("A").map(|c| c.field.as_str()), Some("x"), "kept as stored");
+        // The report's own, sent again as stored: kept.
+        s.run("report.dynamicPicture", &json!({"report": "R", "field": "x"})).unwrap();
+        s.run("report.attachments", &json!({"report": "R", "field": "x"})).unwrap();
+        s.run("report.chart", &json!({"report": "R", "category": "x", "value": "x"})).unwrap();
+        let r = &s.project.reports[0];
+        assert_eq!((r.picture_field.as_deref(), r.attachments_field.as_deref()), (Some("x"), Some("x")));
+        assert_eq!(r.chart.as_ref().map(|c| (c.category.as_str(), c.value.as_deref())), Some(("x", Some("x"))));
+        // The other twin's name, given anew: refused.
+        twin(s.run("report.dynamicPicture", &json!({"report": "R", "field": "X"})).unwrap_err());
+        twin(s.run("report.attachments", &json!({"report": "R", "field": "X"})).unwrap_err());
+        twin(s.run("report.chart", &json!({"report": "R", "category": "X"})).unwrap_err());
+        twin(s.run("report.chart", &json!({"report": "R", "category": "x", "value": "X"})).unwrap_err());
+        // A stored name the layer no longer has: refused, and left as it is.
+        let r = &mut s.project.reports[0];
+        (r.picture_field, r.attachments_field) = (Some("gone".into()), Some("gone".into()));
+        r.chart = Some(rustgis_map::report::ReportChart { category: "gone".into(), value: None });
+        for (command, p) in [
+            ("report.dynamicPicture", json!({"report": "R", "field": "gone"})),
+            ("report.attachments", json!({"report": "R", "field": "gone"})),
+            ("report.chart", json!({"report": "R", "category": "gone"})),
+        ] {
+            let error = s.run(command, &p).unwrap_err();
+            assert!(error.contains("has no field 'gone'"), "{command}: {error}");
+        }
+        s.map_mut().layer_mut(id).unwrap().labels.class_mut("A").unwrap().field = "gone".into();
+        assert!(s.run("labels.field", &json!({"layer": id, "class": "A", "field": "gone"})).unwrap_err().contains("no field named 'gone'"));
+        s.project.reports[0].sort = Some("gone".into());
+        assert!(s.run("report.update", &json!({"report": "R", "sort": "gone"})).unwrap_err().contains("no field 'gone'"));
+        let r = &s.project.reports[0];
+        assert_eq!(
+            (r.picture_field.as_deref(), r.attachments_field.as_deref(), r.sort.as_deref()),
+            (Some("gone"), Some("gone"), Some("gone"))
+        );
+        assert_eq!(r.chart.as_ref().map(|c| c.category.as_str()), Some("gone"));
+        assert_eq!(s.map().layer(id).unwrap().labels.class("A").map(|c| c.field.as_str()), Some("gone"));
+        // Without its layer, a report's stored sort set again with another change is left as it is.
+        s.project.reports[0].layer = "missing".into();
+        s.run("report.update", &json!({"report": "R", "name": "R2", "sort": "gone"})).unwrap();
+        assert_eq!((s.project.reports[0].name.as_str(), s.project.reports[0].sort.as_deref()), ("R2", Some("gone")));
+        // Without a twin, a class's own name sent in another case is spelled as the field is.
+        s.map_mut().layer_mut(id).unwrap().labels.class_mut("A").unwrap().field = "V".into();
+        s.run("labels.field", &json!({"layer": id, "class": "A", "field": "V"})).unwrap();
+        assert_eq!(s.map().layer(id).unwrap().labels.class("A").map(|c| c.field.as_str()), Some("v"));
+    }
+
+    /// A template's defaults leave out the fields with a case twin, and say which, rather than
+    /// refusing the template (From Selection sends every field); without twins, all are kept and
+    /// nothing is said (#1955).
+    #[test]
+    fn a_template_leaves_out_twin_defaults() {
+        for (fields, twins) in [(["Pop", "pop", "n"], true), (["Pop", "a", "n"], false)] {
+            let mut s = Session::new(crate::Project::default());
+            let ds = Dataset::new("t", GeometryType::Point, fields.map(|f| Field::new(f, FieldType::Double)).to_vec());
+            let id = s.map_mut().add_dataset(ds);
+            let defaults: serde_json::Map<String, Json> = fields.iter().map(|f| (f.to_string(), json!(1))).collect();
+            let mark = s.notice_mark();
+            s.run("edit.template", &json!({"layer": id, "name": "T", "defaults": defaults})).unwrap();
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            let kept: Vec<String> = s.map().layer(id).unwrap().design.templates[0].defaults.iter().map(|(f, _)| f.clone()).collect();
+            if twins {
+                assert_eq!(kept, ["n"]);
+                assert!(
+                    said.iter().any(|n| n.starts_with("t: 2 fields named the same but for case are left out of template T (Pop, pop)")),
+                    "{said:?}"
+                );
+            } else {
+                assert_eq!(kept.len(), 3, "{kept:?}");
+                assert!(said.iter().all(|n| !n.contains("left out of template")), "{said:?}");
+            }
+        }
+        // One twin key given (the other twin left out of the defaults): said in the singular.
+        let mut s = Session::new(crate::Project::default());
+        let ds = Dataset::new("t", GeometryType::Point, ["Pop", "pop", "n"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+        let id = s.map_mut().add_dataset(ds);
+        let mark = s.notice_mark();
+        s.run("edit.template", &json!({"layer": id, "name": "T", "defaults": {"POP": 1, "n": 1}})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(
+            said.iter().any(|n| n.starts_with("t: 1 field named the same as another but for case is left out of template T (POP)")),
+            "{said:?}"
+        );
+        // Many twins: the first named, the rest counted.
+        let mut s = Session::new(crate::Project::default());
+        let names: Vec<String> = (0..25).flat_map(|i| [format!("T{i}"), format!("t{i}")]).collect();
+        let ds = Dataset::new("t", GeometryType::Point, names.iter().map(|f| Field::new(f, FieldType::Double)).collect());
+        let id = s.map_mut().add_dataset(ds);
+        let defaults: serde_json::Map<String, Json> = names.iter().map(|f| (f.clone(), json!(1))).collect();
+        let mark = s.notice_mark();
+        s.run("edit.template", &json!({"layer": id, "name": "T", "defaults": defaults})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(
+            said.iter()
+                .any(|n| n.starts_with("t: 50 fields named the same but for case are left out of template T (")
+                    && n.contains(", and 30 more)")),
+            "{said:?}"
+        );
+    }
+
+    /// Deleting the first of two twins a report on the layer named (fields, groups, statistics,
+    /// sort, chart, picture and attachments) removes what named it, said once a report, as it would
+    /// read the other twin; deleting the second twin, which nothing read, or a field without a
+    /// twin, leaves the report as it was (#1955).
+    #[test]
+    fn deleting_a_field_takes_what_reports_named_it_by() {
+        for (fields, deleted, read) in
+            [(["Pop", "pop", "n"], "Pop", true), (["Pop", "pop", "n"], "pop", false), (["Pop", "a", "n"], "Pop", false)]
+        {
+            let mut s = Session::new(crate::Project::default());
+            let mut ds = Dataset::new("twins", GeometryType::Point, fields.map(|f| Field::new(f, FieldType::Double)).to_vec());
+            ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0); 3]);
+            s.map_mut().add_dataset(ds);
+            s.run("report.new", &json!({"layer": "twins", "name": "R", "fields": ["n"]})).unwrap();
+            let r = &mut s.project.reports[0];
+            r.fields.push("Pop".into());
+            r.groups.push("Pop".into());
+            r.stats.push(rustgis_map::report::Stat { field: "Pop".into(), kind: rustgis_map::report::StatKind::Sum });
+            r.sort = Some("Pop".into());
+            r.chart = Some(rustgis_map::report::ReportChart { category: "n".into(), value: Some("Pop".into()) });
+            let mark = s.notice_mark();
+            s.run("edit.deleteField", &json!({"layer": "twins", "field": deleted})).unwrap();
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            let r = &s.project.reports[0];
+            if read {
+                assert!(r.fields == ["n"] && r.groups.is_empty() && r.stats.is_empty() && r.sort.is_none() && r.chart.is_none());
+                assert!(
+                    said.iter().any(|n| n == "R: it named the deleted field Pop in a field, a group, a statistic, its sort and its chart, so they are removed"),
+                    "{said:?}"
+                );
+            } else {
+                assert!(r.fields == ["n", "Pop"] && r.groups.len() == 1 && r.stats.len() == 1 && r.sort.is_some() && r.chart.is_some());
+                assert!(said.iter().all(|n| !n.starts_with("R:")), "{said:?}");
+            }
+        }
+    }
+
+    /// A report whose layer name another map has too may be meant for that map's layer, which still
+    /// has the field: deleting the first twin here keeps the report as it is, and says so; a report
+    /// on another layer is left alone (#1955).
+    #[test]
+    fn deleting_a_twin_keeps_a_report_another_map_may_read() {
+        let mut s = Session::new(crate::Project::default());
+        let twins = |name: &str, fields: &[&str]| {
+            let mut ds = Dataset::new(name, GeometryType::Point, fields.iter().map(|f| Field::new(*f, FieldType::Double)).collect());
+            ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0); fields.len()]);
+            ds
+        };
+        s.map_mut().add_dataset(twins("twins", &["Pop", "pop", "n"]));
+        s.map_mut().add_dataset(twins("other", &["Pop", "n"]));
+        for (report, layer) in [("R", "twins"), ("O", "other")] {
+            s.run("report.new", &json!({"layer": layer, "name": report, "fields": ["n"]})).unwrap();
+        }
+        for r in &mut s.project.reports {
+            r.fields.push("Pop".into());
+            r.sort = Some("Pop".into());
+        }
+        s.run("map.new", &json!({"name": "Second"})).unwrap();
+        s.map_mut().add_dataset(twins("twins", &["Pop", "n"]));
+        s.run("map.activate", &json!({"name": "Map"})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.deleteField", &json!({"layer": "twins", "field": "Pop"})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        for r in &s.project.reports {
+            assert!(r.fields == ["n", "Pop"] && r.sort.as_deref() == Some("Pop"), "{}: {:?}", r.name, r.fields);
+        }
+        assert!(
+            said.iter().any(|n| n
+                == "R: it names the deleted field Pop, which on this map it would read as its twin; another map has a layer named twins too, so the report is kept as it is"),
+            "{said:?}"
+        );
+        assert!(said.iter().all(|n| !n.starts_with("O:")), "{said:?}");
+    }
+
+    /// Deleting a field removes the label class clauses that read it and would go on to read its
+    /// twin, said: with fields `Pop` and `pop`, `pop > 1` reads `Pop`, and deleting `Pop` would
+    /// otherwise leave it reading `pop`. A clause that read another field is kept, and nothing is
+    /// said; one on a deleted field without a twin stays, no longer reading, as before (#1955).
+    #[test]
+    fn a_deleted_field_takes_the_label_clauses_that_read_it() {
+        for (fields, deleted, read) in
+            [(["Pop", "pop", "n"], "Pop", true), (["Pop", "a", "n"], "a", false), (["Pop", "a", "n"], "Pop", false)]
+        {
+            let mut s = Session::new(crate::Project::default());
+            let mut ds = Dataset::new("twins", GeometryType::Point, fields.map(|f| Field::new(f, FieldType::Double)).to_vec());
+            ds.push(
+                Some(Geometry::Point(rustgis_data::Coord::new(3.0, 4.0))),
+                vec![Value::Float(5.0), Value::Float(0.0), Value::Float(1.0)],
+            );
+            let id = s.map_mut().add_dataset(ds);
+            let l = s.map_mut().layer_mut(id).unwrap();
+            l.labels.default.field = "n".into();
+            let mut big = l.labels.default.clone();
+            big.name = "Big".into();
+            big.where_ = Some("pop > 1".into());
+            l.labels.classes.push(big);
+            let mark = s.notice_mark();
+            s.run("edit.deleteField", &json!({"layer": id, "field": deleted})).unwrap();
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            let class = &s.map().layer(id).unwrap().labels.classes[0];
+            let (clause, visible) = (class.where_.clone(), class.visible);
+            if read {
+                assert_eq!((clause.as_deref(), visible), (Some("pop > 1"), false));
+                assert!(
+                    said.iter()
+                        .any(|n| n == "twins: the clause of its label class Big read the deleted field Pop, so the class is turned off"),
+                    "{said:?}"
+                );
+            } else {
+                // Kept: reading another field, or (no twin) no longer reading, as before.
+                assert_eq!((clause.as_deref(), visible), (Some("pop > 1"), true));
+                assert!(said.iter().all(|n| !n.contains("clause")), "{said:?}");
+            }
+        }
+    }
+
+    /// What a layer keeps by a field's name (a diagram, a size, a report) is
+    /// refused on a field with a case twin; a text field with subtype defaults or a calculation rule
+    /// on it doesn't become dates; deleting a field says what its data design lost; and an
+    /// ambiguous attribute names the fields and asks for the exact one (#1955).
+    #[test]
+    fn kept_fields_refuse_case_twins_and_deletions_say_what_went() {
+        let mut s = Session::new(crate::Project::default());
+        let fields = vec![
+            Field::new("X", FieldType::Double),
+            Field::new("x", FieldType::Double),
+            Field::new("code", FieldType::Integer),
+            Field::new("n", FieldType::Double),
+        ];
+        let mut ds = Dataset::new("twins", GeometryType::Point, fields);
+        for (i, at) in [(1.0, 1.0), (2.0, 3.0), (4.0, 2.0)].into_iter().enumerate() {
+            let v = Value::Float(i as f64 + 1.0);
+            ds.push(Some(Geometry::Point(rustgis_data::Coord::new(at.0, at.1))), vec![v.clone(), v.clone(), Value::Int(1), v]);
+        }
+        let id = s.map_mut().add_dataset(ds);
+        s.run("layer.symbology", &json!({"layer": id, "type": "unique", "field": "code"})).unwrap();
+        s.run("report.new", &json!({"layer": "twins", "name": "R", "fields": ["code"]})).unwrap();
+        for (command, p) in [
+            ("layer.diagram", json!({"layer": id, "kind": "pie", "fields": ["x", "n"]})),
+            ("layer.sizeBy", json!({"layer": id, "field": "X"})),
+            ("report.field", json!({"field": "x"})),
+        ] {
+            let error = s.run(command, &p).unwrap_err();
+            assert!(
+                error.contains("'x' names 'X' and 'x' ignoring case") || error.contains("'X' names 'X' and 'x' ignoring case"),
+                "{command}: {error}"
+            );
+        }
+        let l = s.map().layer(id).unwrap();
+        assert!(l.diagram.is_none() && l.size_by.is_none());
+
+        let mut s = Session::new(crate::Project::default());
+        let fields =
+            vec![Field::new("when", FieldType::Text), Field::new("other", FieldType::Text), Field::new("code", FieldType::Integer)];
+        let mut ds = Dataset::new("dates", GeometryType::Point, fields);
+        let text = |t: &str| Value::Text(t.into());
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![text("2020-01-01"), text("b"), Value::Int(1)]);
+        let id = s.map_mut().add_dataset(ds);
+        let convert = json!({"layer": id, "field": "when", "type": "date"});
+        let rule = json!({"layer": id, "name": "r", "kind": "calculation", "field": "when", "expression": "'2020-01-01'"});
+        // A calculation rule writing the field keeps it text.
+        s.run("data.attributeRule", &rule).unwrap();
+        assert!(s.run("edit.convertField", &convert).unwrap_err().contains("calculation rule"));
+        s.run("data.attributeRule", &json!({"layer": id, "name": "r", "remove": true})).unwrap();
+        // So does a subtype default for it.
+        let subtypes = json!({"layer": id, "field": "code", "symbolize": false, "subtypes": [{"code": 1, "name": "one", "defaults": {"when": "2020-01-01"}}]});
+        s.run("data.subtypes", &subtypes).unwrap();
+        assert!(s.run("edit.convertField", &convert).unwrap_err().contains("subtype defaults"));
+        // Deleting it says what the design lost.
+        s.run("data.attributeRule", &rule).unwrap();
+        s.run("data.domain", &json!({"layer": id, "field": "when", "coded": [["2020-01-01", "day"]]})).unwrap();
+        s.run("data.contingentValues", &json!({"layer": id, "name": "pair", "fields": ["when", "other"], "combos": [["2020-01-01", "b"]]}))
+            .unwrap();
+        let mark = s.notice_mark();
+        let reply = s.run("edit.deleteField", &json!({"layer": id, "field": "when"})).unwrap();
+        assert_eq!(reply["rulesRemoved"], 1);
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(
+            said.contains(&"dates: its data design used the deleted field when, so it loses its domain, 1 subtype default and contingent values 'pair'".to_string()),
+            "{said:?}"
+        );
+        assert!(
+            said.contains(&"dates: deleting field when removed 1 attribute rule(s) that used it or no longer read: r".to_string()),
+            "{said:?}"
+        );
+        let d = &s.map().layer(id).unwrap().design;
+        assert!(d.domains.is_empty() && d.contingent.is_empty() && d.rules.is_empty());
+        assert!(d.subtypes.as_ref().is_some_and(|st| st.subtypes.iter().all(|x| x.defaults.is_empty())));
+
+        // An ambiguous attribute names both fields and asks for the exact name.
+        let fields = vec![Field::new("Name", FieldType::Text), Field::new("name", FieldType::Text)];
+        let table = s.project.add_table(Dataset::new("t", GeometryType::None, fields));
+        let error = s.run("edit.addFeature", &json!({"table": table, "attributes": {"NAME": "a"}})).unwrap_err();
+        assert!(error.contains("between 'Name' and 'name'; use an exact field name"), "{error}");
     }
 
     /// Not a number is null in a whole-number field, said as such, not past its range; a number

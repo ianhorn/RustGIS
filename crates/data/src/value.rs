@@ -316,10 +316,13 @@ impl Value {
     /// The yes/no value text says, ignoring case and spaces around it: `true`, `t`, `yes`, `y` and
     /// `1` are true; `false`, `f`, `no`, `n` and `0` are false; other text is neither.
     pub fn yes_no(text: &str) -> Option<bool> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "true" | "t" | "yes" | "y" | "1" => Some(true),
-            "false" | "f" | "no" | "n" | "0" => Some(false),
-            _ => None,
+        let text = text.trim();
+        if ["true", "t", "yes", "y", "1"].iter().any(|word| text.eq_ignore_ascii_case(word)) {
+            Some(true)
+        } else if ["false", "f", "no", "n", "0"].iter().any(|word| text.eq_ignore_ascii_case(word)) {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -401,10 +404,125 @@ impl PartialOrd for Value {
                 (Value::Null, Value::Null) => Some(Ordering::Equal),
                 (Value::Null, _) => Some(Ordering::Less),
                 (_, Value::Null) => Some(Ordering::Greater),
-                _ => Some(self.to_string().to_lowercase().cmp(&other.to_string().to_lowercase())),
+                // Each letter folded on its own (`fold_case`), as `cmp_values` and text `=` do.
+                _ => {
+                    let (a, b) = (self.to_string(), other.to_string());
+                    Some(a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case)))
+                }
             },
         }
     }
+}
+
+/// A character as texts compare it ignoring letter case: lowered on its own, not with the rest of
+/// its word, then taken as the letter Unicode's simple case folding (`CaseFolding.txt`) gives
+/// where that differs from the lower case. So a final `ς` is `σ`, and `ΟΔΟΣ`, `οδοσ` and `οδος`
+/// all compare equal; `ſ` is `s`, `µ` is `μ`, and the Greek and old Cyrillic letter variants are
+/// their letter. These are all such letters as of Unicode 16.
+pub fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().map(|l| match l {
+        'ς' => 'σ',
+        'ſ' => 's',
+        'ẛ' => 'ṡ',
+        'µ' => 'μ',
+        '\u{345}' | '\u{1FBE}' => 'ι',
+        'ϐ' => 'β',
+        'ϑ' => 'θ',
+        'ϕ' => 'φ',
+        'ϖ' => 'π',
+        'ϰ' => 'κ',
+        'ϱ' => 'ρ',
+        'ϵ' => 'ε',
+        'ᲀ' => 'в',
+        'ᲁ' => 'д',
+        'ᲂ' => 'о',
+        'ᲃ' => 'с',
+        'ᲄ' | 'ᲅ' => 'т',
+        'ᲆ' => 'ъ',
+        'ᲇ' => 'ѣ',
+        'ᲈ' => 'ꙋ',
+        l => l,
+    })
+}
+
+/// Orders any two values: nulls, then numbers (true and false as 1 and 0) by value, then dates and
+/// date-times by instant (and then by their text), then text by its lower case ([`fold_case`]) and then by
+/// character code. Numbers equal in value are ordered by kind (1 before 1.0). This is a total
+/// order, whatever mix of kinds a field holds (text that reads as a number is still text), so an
+/// order made with it never depends on how the values came. [`PartialOrd`] isn't one: it reads
+/// text as a number beside a number, and compares a number that isn't finite as its text.
+pub fn cmp_values(x: &Value, y: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    /// A number's kind, the tie-break between equal values: true/false, then whole, then decimal.
+    fn kind(v: &Value) -> u8 {
+        match v {
+            Value::Bool(_) => 0,
+            Value::Int(_) => 1,
+            _ => 2,
+        }
+    }
+    let rank = |v: &Value| match v {
+        Value::Null => 0,
+        Value::Date(_) | Value::DateTime(_) => 2,
+        Value::Text(_) => 3,
+        _ => 1,
+    };
+    rank(x).cmp(&rank(y)).then_with(|| match (x, y) {
+        // Equal values tie without building their texts: a column often repeats its dates.
+        (Value::Date(_) | Value::DateTime(_), _) => {
+            x.temporal_key().cmp(&y.temporal_key()).then_with(|| if x == y { Ordering::Equal } else { x.to_string().cmp(&y.to_string()) })
+        }
+        (Value::Text(a), Value::Text(b)) => a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case)).then_with(|| a.cmp(b)),
+        (Value::Null, Value::Null) => Ordering::Equal,
+        _ => cmp_number(x, y).then_with(|| kind(x).cmp(&kind(y))),
+    })
+}
+
+/// Orders two numbers (true and false as 1 and 0) by value, exactly: a whole number against a
+/// decimal without rounding it to f64. Every NaN is one value, above all others; −0 is 0.
+pub fn cmp_number(x: &Value, y: &Value) -> std::cmp::Ordering {
+    /// A number as a whole number or a decimal.
+    enum N {
+        I(i64),
+        F(f64),
+    }
+    let n = |v: &Value| match v {
+        Value::Bool(b) => N::I(i64::from(*b)),
+        Value::Int(i) => N::I(*i),
+        Value::Float(f) if f.is_nan() => N::F(f64::NAN),
+        Value::Float(f) => N::F(f + 0.0),
+        Value::Null | Value::Text(_) | Value::Date(_) | Value::DateTime(_) => N::F(f64::NAN),
+    };
+    match (n(x), n(y)) {
+        (N::I(a), N::I(b)) => a.cmp(&b),
+        (N::F(a), N::F(b)) => a.total_cmp(&b),
+        (N::I(a), N::F(b)) => cmp_int_float(a, b),
+        (N::F(a), N::I(b)) => cmp_int_float(b, a).reverse(),
+    }
+}
+
+/// Orders a whole number against a decimal exactly; NaN is above every number.
+fn cmp_int_float(i: i64, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // 2^63: no i64 reaches it, every i64 is at least its negative.
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if f.is_nan() || f >= TWO_63 {
+        return Ordering::Less;
+    }
+    if f < -TWO_63 {
+        return Ordering::Greater;
+    }
+    let t = f.trunc();
+    // In range, so the truncated decimal is a whole number an i64 holds exactly.
+    i.cmp(&(t as i64)).then_with(|| {
+        if f > t {
+            Ordering::Less
+        } else if f < t {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    })
 }
 
 /// `i` against `f` exactly, without rounding `i` to the nearest f64: unknown for NaN.
@@ -678,6 +796,54 @@ pub fn sort_class_values(values: &mut Vec<String>) {
 mod tests {
     use super::*;
 
+    /// Every letter that lowers to a variant of another letter folds to that letter, as Unicode's
+    /// case folding has it, and different letters stay different.
+    #[test]
+    fn letter_variants_fold_to_their_letter() {
+        let folded = |s: &str| s.chars().flat_map(fold_case).collect::<String>();
+        for (variant, letter) in [
+            ("ς", "Σ"),
+            ("ſ", "S"),
+            ("ẛ", "Ṡ"),
+            ("µ", "Μ"),
+            ("\u{345}", "Ι"),
+            ("\u{1FBE}", "Ι"),
+            ("ϐ", "Β"),
+            ("ϑ", "Θ"),
+            ("ϕ", "Φ"),
+            ("ϖ", "Π"),
+            ("ϰ", "Κ"),
+            ("ϱ", "Ρ"),
+            ("ϵ", "Ε"),
+            ("ᲀ", "В"),
+            ("ᲁ", "Д"),
+            ("ᲂ", "О"),
+            ("ᲃ", "С"),
+            ("ᲄ", "Т"),
+            ("ᲅ", "Т"),
+            ("ᲆ", "Ъ"),
+            ("ᲇ", "Ѣ"),
+            ("ᲈ", "Ꙋ"),
+        ] {
+            assert_eq!(folded(variant), folded(letter), "{variant} and {letter}");
+            assert_eq!(Value::Text(variant.into()).partial_cmp(&Value::Text(letter.into())), Some(std::cmp::Ordering::Equal));
+        }
+        assert_eq!(folded("Straße"), "straße");
+        assert_ne!(folded("s"), folded("ß"));
+        assert_ne!(folded("σ"), folded("ζ"));
+    }
+
+    /// Texts order ignoring letter case with a final sigma in either form: `ΟΔΟΣ` folds to the same
+    /// letters as `οδοσ` and `οδος`, and only then do character codes break the tie.
+    #[test]
+    fn texts_order_a_final_sigma_like_a_middle_one() {
+        use std::cmp::Ordering;
+        let (upper, final_sigma) = (Value::Text("ΟΔΟΣ".into()), Value::Text("οδος".into()));
+        assert_eq!(upper.partial_cmp(&final_sigma), Some(Ordering::Equal));
+        assert_eq!(upper.partial_cmp(&Value::Text("οδοσ".into())), Some(Ordering::Equal));
+        assert_eq!(cmp_values(&upper, &final_sigma), Ordering::Less);
+    }
+
     /// Whole numbers order exactly against whole numbers and against decimals, so values equal to
     /// one another stay equal to the same things: a sort by this order never sees a contradiction.
     #[test]
@@ -704,6 +870,18 @@ mod tests {
     #[test]
     fn values_stay_small() {
         assert_eq!(std::mem::size_of::<Value>(), 24);
+    }
+
+    /// Equal dates tie; a date and a date-time at its midnight keep one order, the date first.
+    #[test]
+    fn dates_at_one_instant_keep_one_order() {
+        use std::cmp::Ordering;
+        let d = Value::parse("2026-03-05", FieldType::Date);
+        let t = Value::parse("2026-03-05T00:00:00", FieldType::DateTime);
+        assert_eq!(cmp_values(&d, &d.clone()), Ordering::Equal);
+        assert_eq!(cmp_values(&t, &t.clone()), Ordering::Equal);
+        assert_eq!(cmp_values(&d, &t), Ordering::Less);
+        assert_eq!(cmp_values(&t, &d), Ordering::Greater);
     }
 
     #[test]

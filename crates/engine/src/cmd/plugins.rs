@@ -616,6 +616,7 @@ impl Bridge<'_> {
             fields: l.dataset.fields.clone(),
             features,
             source: None,
+            dbf_encoding: None,
             crs: l.dataset.crs,
             crs_incomplete: false,
             zm_dropped: false,
@@ -642,25 +643,28 @@ impl Bridge<'_> {
             let (mut failed, mut first) = (0usize, None);
             // Web Mercator clamps a latitude past its limit, which would move the point unsaid.
             let mercator = crs == rustgis_data::raster::Crs::WebMercator;
-            for (n, f) in ds.features.iter_mut().enumerate() {
+            for n in 0..ds.features.len() {
                 if n % CANCEL_EVERY == 0 {
                     rustgis_data::progress::check().map_err(|_| "crs: cancelled".to_string())?;
                 }
-                let Some(g) = f.geometry.take() else { continue };
+                let Some(f) = ds.features.row(n) else { continue };
+                let Some(g) = f.geometry() else { continue };
                 let mut ok = true;
                 // As the layer holds it when that is the system asked for: refused only for a
                 // missing coordinate, as a conversion refuses one.
                 if mercator && !own {
                     g.for_each_coord(|c| ok &= c.y.abs() <= rustgis_geom::MAX_LAT || !c.y.is_finite());
                 }
-                let g =
-                    if ok && !own { g.map_coords(&|c| t.from_lonlat(c).unwrap_or(crate::geom::Coord::new(f64::NAN, f64::NAN))) } else { g };
-                g.for_each_coord(|c| ok &= c.is_finite());
+                let projected =
+                    (ok && !own).then(|| g.map_coords(&|c| t.from_lonlat(c).unwrap_or(crate::geom::Coord::new(f64::NAN, f64::NAN))));
+                projected.as_ref().unwrap_or(g).for_each_coord(|c| ok &= c.is_finite());
                 if !ok {
                     failed += 1;
-                    first.get_or_insert(f.id);
+                    first.get_or_insert(f.id());
                 }
-                f.geometry = Some(g);
+                if let Some(g) = projected {
+                    ds.features.set_geometry(n, Some(g));
+                }
             }
             if failed > 0 {
                 return Err(format!(
@@ -730,14 +734,26 @@ impl Bridge<'_> {
             return Err(format!("{label}: {why}"));
         }
         // Without `network`, no command may bring in a tile address (a map file read from text
-        // carries its tile layers), or change where an existing layer fetches from: any such
-        // layer is taken out again. Where a layer fetches from is decided by its address, kind,
-        // subdomains and row order. Its name, attribution and opacity never reach a server, and
-        // its tile size reaches one only as `{width}`/`{height}` (256 or 512).
-        let fetched = |t: &rustgis_map::TileLayer| (t.url.clone(), t.kind, t.subdomains.clone(), t.tms);
-        let tile_sources =
-            |s: &Session| -> std::collections::HashSet<_> { s.project.maps.iter().flat_map(|m| &m.tiles).map(fetched).collect() };
-        let before = (!self.plugin.manifest.has(Permission::Network)).then(|| tile_sources(self.s));
+        // carries its tile layers), or introduce a new legend address on an existing tile layer
+        // (clearing or removing legends requires no network). On violation, each pre-existing map's
+        // whole tile set rolls back to its snapshot, so the command's other tile edits (visibility,
+        // opacity) are undone with the address that broke the rule. Where a layer
+        // fetches from is decided by its address, kind, subdomains, row order and legend addresses.
+        // Its name, attribution and opacity never reach a server, and its tile size reaches one
+        // only as `{width}`/`{height}` (256 or 512).
+        let tile_base = |t: &rustgis_map::TileLayer| (t.url.clone(), t.kind, t.subdomains.clone(), t.tms);
+        let tile_sources = |s: &Session| {
+            let bases: std::collections::HashSet<_> = s.project.maps.iter().flat_map(|m| &m.tiles).map(tile_base).collect();
+            let legends: std::collections::HashSet<String> =
+                s.project.maps.iter().flat_map(|m| &m.tiles).flat_map(|t| t.legends.iter().map(|l| l.url.clone())).collect();
+            (bases, legends)
+        };
+        let before = (!self.plugin.manifest.has(Permission::Network)).then(|| {
+            let sources = tile_sources(self.s);
+            let snapshots: std::collections::HashMap<u64, Vec<rustgis_map::TileLayer>> =
+                self.s.project.maps.iter().map(|m| (m.instance_id(), m.tiles.clone())).collect();
+            (sources, snapshots)
+        });
         // The plugin command took the undo snapshot: the commands it runs are part of it, and say
         // what they did in its account ([`Session::shared_step`]).
         let mut res = crate::service_logins::anonymously(self.s, true, |s| {
@@ -749,15 +765,18 @@ impl Bridge<'_> {
             let incident = rustgis_data::incident::caught(payload.as_ref());
             Err(rustgis_data::incident::message(label, false, &incident.id))
         });
-        if let Some(before) = before {
-            let mut dropped = false;
-            for m in &mut self.s.project.maps {
-                let n = m.tiles.len();
-                m.tiles.retain(|t| before.contains(&fetched(t)));
-                dropped |= m.tiles.len() != n;
-            }
-            if dropped {
-                res = Err(format!("{} needs the 'network' permission to add tile layers", self.plugin.manifest.name));
+        if let Some(((bases, legends), mut snapshots)) = before {
+            let allowed = |t: &rustgis_map::TileLayer| bases.contains(&tile_base(t)) && t.legends.iter().all(|l| legends.contains(&l.url));
+            let violated = self.s.project.maps.iter().flat_map(|m| &m.tiles).any(|t| !allowed(t));
+            if violated {
+                for m in &mut self.s.project.maps {
+                    if let Some(saved) = snapshots.remove(&m.instance_id()) {
+                        m.tiles = saved;
+                    } else {
+                        m.tiles.retain(allowed);
+                    }
+                }
+                res = Err(format!("{} needs the 'network' permission to add tile layers or legend addresses", self.plugin.manifest.name));
             }
         }
         self.s.fix_active_layer();
@@ -924,6 +943,7 @@ impl Session {
         // could change the project, it is no undo step. Other commands keep theirs.
         let state_command = panel.as_ref().is_some_and(|d| !d.state.is_empty() && d.state == cmd.decl.id);
         let mut pending = Vec::new();
+        let mut run = 0;
         let mut requested = Vec::new();
         let mut suspended = Vec::new();
         let queued_before = self.queued_authority();
@@ -932,7 +952,7 @@ impl Session {
         let outer_summaries = std::mem::take(&mut self.call_summaries);
         let mark = self.notice_mark();
         let res = self.guarded(label, mutates, |s| {
-            let fetches = fetch::Calls::for_plugin(&plugin.manifest.id);
+            let fetches = fetch::Calls::for_plugin(&plugin.manifest.id).leaving(s.leave_downloads).in_run(s.retry_run);
             let mut bridge = Bridge { s, plugin, fetches };
             let res = rustgis_plugins::run_command_with_panel(&cmd, &mut bridge, params, request);
             #[cfg(not(target_arch = "wasm32"))]
@@ -946,6 +966,7 @@ impl Session {
                 // call did is undone, quietly, and the command runs again from the start once
                 // the answers are in and the downloads added (#1202).
                 pending = std::mem::take(&mut bridge.fetches.pending);
+                run = bridge.fetches.run();
                 requested = asked;
                 // Retain the exact engine-issued requests only for successful suspension.
                 // A genuine guest error/panic keeps guarded's ordinary retirement behavior.
@@ -1019,7 +1040,7 @@ impl Session {
         let said: Vec<String> = self.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
         self.rerun_said.extend(said);
         // The panel's values went back with the failed call: the run again sets them again.
-        let res = self.retry_plugin(id, given, pending, requested);
+        let res = self.retry_plugin(id, given, run, pending, requested);
         self.rerun_said.truncate(earlier);
         if let Err(e) = &res {
             self.discard_plugin_requests(&suspended_keys);
@@ -1113,7 +1134,15 @@ impl Host for Between<'_> {
         rustgis_data::provenance::without(|| {
             self.s
                 .as_session_plugin(plugin.clone(), |s| {
-                    let _inputs = s.log.on().then(rustgis_data::provenance::Capture::start);
+                    // A command that drains queued requests already records their effects. An
+                    // idle edit has no enclosing command and needs its own recovery entry.
+                    let journal = if mutates && s.run.is_none() {
+                        s.journal_command_caller = None;
+                        crate::journal::Before::capture(s, op, params)
+                    } else {
+                        None
+                    };
+                    let _inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
                     let (at, start) = (crate::project_log::now_ms(), web_time::Instant::now());
                     let res = s.guarded(leak(&plugin.manifest.name), mutates, |s| {
                         let (res, changed, requested) = bridge(s);
@@ -1132,6 +1161,9 @@ impl Host for Between<'_> {
                         let mut e = crate::project_log::entry(project, op, kept, partial, &res, at, start.elapsed());
                         e.plugin = Some(plugin.manifest.id.clone());
                         s.log_entry(e, false);
+                    }
+                    if let Some(journal) = journal {
+                        journal.record(s, op, params, &res);
                     }
                     res
                 })

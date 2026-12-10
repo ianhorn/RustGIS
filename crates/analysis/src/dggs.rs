@@ -1065,7 +1065,7 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
                 if pace.stop(16) {
                     return Err(control::Cancelled.into());
                 }
-                match ds.features.get(r).and_then(|f| f.geometry.as_ref()) {
+                match ds.features.geometry(r) {
                     Some(Geometry::Polygon(polys)) => {
                         // A polygon whose outline isn't a ring is left out; so is a hole that isn't one.
                         for poly in polys {
@@ -1201,8 +1201,7 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
         if pace.stop(1) {
             return Err(control::Cancelled.into());
         }
-        let Some(f) = ds.features.get(r) else { continue };
-        let pts: Vec<Coord> = match &f.geometry {
+        let pts: Vec<Coord> = match ds.features.geometry(r) {
             Some(Geometry::Point(c)) => vec![*c],
             Some(Geometry::MultiPoint(cs)) => cs.clone(),
             _ => continue,
@@ -1604,7 +1603,7 @@ mod tests {
         let cells = layer(grid(&Centred(150.0, d), &p).unwrap());
         assert!(!cells.features.is_empty());
         // Every corner is near the area, not across the middle of the map.
-        for f in &cells.features {
+        for f in cells.features.iter() {
             let Some(Geometry::Polygon(poly)) = &f.geometry else { panic!("a polygon") };
             for c in poly.iter().flatten().flatten() {
                 let from = ((c.x + 30.0 + 540.0).rem_euclid(360.0) - 180.0).abs();

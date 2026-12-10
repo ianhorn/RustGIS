@@ -11,6 +11,11 @@ streamed layers reopen their sources, and file-backed rasters reopen their files
 sources accessible when moving a project. See [Project items](data.md#project-items) for
 templates, packages and files for individual items.
 
+A project saved while a layout is open opens on that layout, also from a package, from a
+recovery copy and in the web app; saved on a map, it opens on the map view. Opening another
+layout isn't an unsaved change: save the project to keep which one is open. An older RustGIS
+refuses a project saved with a layout open; save it on the map view for it to open there.
+
 A project file holds the features of every layer loaded whole (GeoJSON, KML/KMZ, GPX, and
 Shapefiles of up to 100,000 features), so a project of many such layers grows large. How large a
 project can be saved and opened follows the computer's memory: on the desktop, as much as a
@@ -80,26 +85,44 @@ need them again when reopened. User notes, feature data and opaque content are p
 Review addresses and preserved content before sharing a file; see
 [Sharing projects and generated items](https://github.com/opengeos/RustGIS/blob/main/SECURITY.md#sharing-projects-and-generated-items)
 for the supported scope.
-A cloud-optimised GeoTIFF's look in its address (`#bands=…`, `#range=…`, `#dequantize=aef`, a data
-cube's fixed range too) is saved; any other `#` part isn't.
+A cloud-optimised GeoTIFF's look in its address (`#bands=…`, `#range=…`, `#dequantize=aef`,
+`#scaled=1`, a data cube's fixed range too) is saved; any other `#` part isn't.
 
 ### Autosave and recovery
 
-The desktop app keeps a recovery copy of unsaved work. While the project has changes that aren't
-saved, it writes a copy every few minutes (5 by default), and only when something changed since
-the last one. Choose how often, or turn it off, in **Settings › Autosave**
+Desktop autosave keeps unsaved work. When it needs a full recovery copy, it writes one in the
+background and updates it every few minutes while edits continue (5 by default). Choose how
+often, or turn it off, in **Settings › Autosave**
 (`ui.autosave={"minutes": 10}`; `0` is off). The copy is written in the background, so a large
 project doesn't hold up the app. It removes recognized layer credentials, as a saved project
 does. It is kept in the `recovery` folder of the app's
 [data folder](../installation.md#settings-data-and-cache-folders), not beside your project.
 Saving, opening or starting another project, and choosing **Don't Save** when you quit remove it.
 
-If RustGIS crashes, is closed by the system or loses power, the next launch asks **Recover unsaved
-work?** and says how old the copy is.
+The first edit after opening or saving a project starts recovery right away. For a saved
+desktop project, RustGIS can use the project file itself and keep just the changes. This lets
+it restore edits even when it cannot make a full recovery copy. If the file has changed or
+can't be opened, **Restore** uses the last autosave if one is available. Changes made after
+that autosave are missing, and RustGIS says so. The project opens with **(recovered)** in its
+name. **Save** asks where to write it. If no autosave is available,
+the dialog offers **Discard** and **Later**. While you're still editing, RustGIS can switch
+to a full recovery copy if it sees that the original file is no longer available.
 
-- **Recover** opens the work unsaved, under its file's name, so **Save** writes it back to that
-  file. RustGIS warns you if the file was changed after the copy was made. A project that was never
-  saved stays untitled, and **Save** asks where to write it.
+When RustGIS needs a recovery copy, it keeps a record of the changes since that copy. After a
+crash it can restore changes up to the last one written to disk. The record holds no passwords.
+Saving clears it.
+
+If RustGIS crashes, is closed by the system or loses power, the next launch asks **Restore unsaved
+changes?**
+
+- **Restore** opens the work unsaved. **Save** writes it back to its project file when Restore
+  keeps that file. A separate recovered copy or a project that was never saved has no file,
+  so **Save** asks where to write it. **Cancel** while it restores keeps what is back so far,
+  and **Undo** steps back through the restored changes. If some changes can't be restored,
+  do the step RustGIS names, and any after it, again. If it names no step, do your last
+  changes again. **Messages** says why, such as a step that used a password or other private
+  detail, or read or wrote outside the project.
+  Copies skipped because they are damaged or need a newer version stay on disk.
 - **Discard** deletes the copy.
 - **Later** keeps the copy for the next launch.
 
@@ -342,8 +365,55 @@ Each layer keeps its look:
   their symbols, RustGIS with the first's: the notes say how many such features the layer has. A
   rule whose filter can't be read on the layer is left out, noted by its label; when none can be,
   or there are more than 200 rules, or they are too long for one expression, every feature is
-  drawn with the first rule's symbol, noted. Point cluster, displacement and
-  other renderers that wrap one are drawn by the one inside.
+  drawn with the first rule's symbol, noted. The inverted polygon and merged feature renderers
+  are drawn by the renderer inside them, noted. The point cluster renderer becomes
+  [clusters](cartography.md#layer-effects) on a point layer and the point displacement renderer
+  [displacement](cartography.md#layer-effects), each drawing its points with the renderer inside
+  it: its distance in millimetres, points, pixels or inches as points, held to 1 to 200 (one in
+  map units or metres, which RustGIS can't group by, as QGIS's default 3 mm, noted); a cluster's
+  symbol as the circle (its first simple marker's size, fill and outline colour) and the number
+  written on it (a font marker writing `@cluster_size`, in its colour, at four fifths of the
+  circle as QGIS's default symbol does); a displacement's placement (ring, concentric rings or
+  grid), its ring's colour (none where it is clear) and width, the room added to the ring, and its
+  centre symbol's fill, outline and size, a circle (a clear one draws nothing and keeps its
+  room, as in QGIS; one with no simple marker is drawn empty, its room kept). Other symbol
+  layers, settings set by expressions (drawn with their fixed values), shapes other than a
+  circle and a displacement's labels beside each displaced point (the layer's own labels stay
+  at each point's place) are noted. Points of
+  a category or range switched off in QGIS, and the rest where no category or rule draws it, are
+  left out of the clusters and the displacement, as QGIS groups only what it draws (a project
+  keeping them requires `classes-switched-off`, which an older RustGIS refuses). A layer
+  that isn't of points, or a raster, draws neither, noted, and either style takes the place of a
+  layer's heat map, clusters or displacement of another kind, noted, as does one replacing a
+  layer's own settings of its kind with different ones. Inside another of them, only the outer
+  one is drawn, noted. The 2.5D renderer becomes an
+  [extrusion](cartography.md#layer-effects): the roofs' colour as the fill, raised by its height
+  (a number above 0, a field, or a field times a number above 0, in the layer's units and
+  converted to metres; features whose field holds no number above 0 lie flat, counted, or for a
+  layer read in place said without a count; another expression, a layer in degrees or a missing
+  field lies flat, and an extrusion the layer had is taken off), walls shaded when its wall
+  shading is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's
+  oblique view, not at QGIS's angle, and the walls take the roofs' colour shaded: both noted. The
+  heat map renderer becomes a [heat map](cartography.md#layer-effects) on a point layer: its
+  radius in millimetres, points, pixels or inches as points, in map units converted to metres by
+  the QGIS project's coordinate system as QGIS draws it (a style imported on its own by the
+  layer's, noted; a source not yet open taken as metres, a degree as 111,320 m and a Mercator's
+  units (Web Mercator's or another's, its own unit and scale) as ground metres at the latitude of
+  the middle of the layer's extent, one factor for every point, or by the system's metres per unit
+  where the layer has no place to scale at, each noted) and held to the heat map's range (noted);
+  its weight expression, each point counted as QGIS counts it (a field named on its own as it
+  is, its empty values counting nothing and text that isn't a number 1; an expression, the field's name in quotes too, that gives no number counting 1; a weight that
+  doesn't read on the layer, or measures geometry, is left out, each point counting 1, noted);
+  its fixed maximum, or none for the densest place in the view; and its colour ramp, a gradient
+  with its stops or a preset ramp's colours, each over an equal share of the densities as in
+  QGIS. RustGIS fades the lowest densities to transparent where QGIS paints its ramp's first
+  colour over the whole view, picks its own render quality (noted where QGIS's isn't its
+  default), draws no diagram over a heat map and
+  shows the layer's point symbol in the legend, not a colour bar: each noted. A negative weight
+  adds nothing in RustGIS, where QGIS takes it off (noted for a heat map with a weight). A layer
+  that isn't of points, or a raster, takes no heat map, noted, and a style with another renderer
+  takes a heat map's place, noted, as does a heat map style replacing a layer's own heat map
+  settings with different ones.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
   caps, joins, dashes and the symbol's opacity; a line's simple lines as stacked strokes, its
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed
@@ -354,12 +424,16 @@ Each layer keeps its look:
   file of their own, relative to the project's folder or, in a style, to the style's; an SVG in its
   layer's fill, outline and outline width where it takes them, as `param(fill)`), on points
   (anchored where QGIS anchors them) and along lines; a marker symbol of several layers, or one
-  shifted, turned or anchored off its centre, as a point's marks; a marker angle taken from a
+  shifted, turned or anchored off its centre, as a point's marks (their rendering passes as their
+  levels in symbol levels; a lone marker at a pass above 0 kept as a mark, so it keeps its
+  level, unless an expression sets its colours and it turns as the layer's markers do: then it
+  is the plain marker, at level 0, and the import says so); a marker angle taken from a
   field (`"field"` or `- "field"`) as the layer's rotation field; a fill symbol of several layers
   as stacked fills, its brush patterns (horizontal, vertical, diagonal, cross) and line pattern
   fills as hatch lines, point pattern fills as markers on their grid, gradient and shapeburst
   fills with their colours or colour ramp, and the fills not drawn yet (dense brushes, SVG, raster
-  and random fills as a tint of their colour).
+  and random fills as a tint of their colour). A polygon layer's stacked fills in symbol levels
+  are drawn a feature at a time, noted.
 - **Layer settings**: opacity, blending, visibility range, filter (subset string), and the
   reference scale.
 - **Diagrams**: pie charts as pie [diagrams](cartography.md#diagrams), their slices in QGIS's order and
@@ -421,6 +495,87 @@ does a line of several strokes. They apply to every feature, so a layer whose cl
 ones (or one with a class switched off) leaves them out, noted. One using a
 function or variable it lacks, or a field the layer hasn't, is noted and left out.
 
+The project's print layouts come in as [layouts](layouts.md) of the project, each page a layout of
+its own (a second page as `Plan (page 2)`), named as QGIS names them (numbered when the project has
+a layout of that name). Their items are placed where QGIS draws them, from any of QGIS's units, in
+QGIS's drawing order: map items as map frames showing the map the import makes, at the extent and
+turn each shows; labels as text, with their font, size, colour, alignment, margins and turn, and
+`[% … %]` expressions as the tokens that print the same (`@layout_page` as `{page}`, the layout's
+name as written, the project's title as `{map}`, the map's name, or as written on a page without a
+map), or in RustGIS's format, noted (`now()` as `{date} {time}`, `@map_scale` as `{scale}`,
+`@project_crs` as `{crs}`, the map's coordinate system by its name, nothing on a page without a
+map); braces in a label's own words become parentheses, noted, so they don't print as tokens; older
+QGIS 3 labels keep their font and colour too; a page keeps its paper's colour; pictures from their
+PNG or JPEG files, or kept in the project as written (a picture kept inside a `.qgz` isn't read,
+noted: save it as a file beside the project and point the item at it); rectangles and ellipses with
+their fill, outline and rounded corners; and lines and polygons as straight lines along their
+edges, with arrowheads. Scale bars, north arrows and map overviews show the frame of the map item
+they follow, on their page: a scale bar in RustGIS's nearest style (a single box, ticks or a
+stepped line), with its label placement and, within what RustGIS takes, its units (metres,
+kilometres, feet or miles; others RustGIS's choice, with its own abbreviation), divisions (several
+before zero, which QGIS splits one division into, drawn each whole), text size and unit label, each
+change noted; its fixed division length kept in a length unit RustGIS
+reads (in metres where RustGIS chooses the units; a bar this makes longer than its box drawn past
+its right edge, noted), and other division values (a bar QGIS fits to
+its width, one in degrees, map units, inches or another unit RustGIS doesn't convert, or a length
+missing, zero or out of range) chosen anew to fit its box, noted; a numeric scale bar as a text
+printing `{scale}`, the scale of the layout's first map (noted when it follows another); a north
+arrow (QGIS's is a picture) as RustGIS's arrow, noted; an overview as an
+extent indicator in its outline's colour, its fill noted. A legend lists the project's layers with
+every class, or, filtered by its map, what the map draws, or its own list of layers in its order
+(the project's others left out) under its own names for them; it takes its rows' text size and
+colour, its columns and its symbols' size, and shows `<all other values>` only where a layer has
+that category or an ELSE rule. Its groups (listed flat), its classes' own labels and rows, hidden
+layers it lists (unless filtered by its map), one of two layers of a name, a layer kept whole
+across columns and text styles of its own are noted; one QGIS hasn't sized yet is given room for a
+row a layer, and one of a map on another page shows its page's first map, noted. One on a page
+without a map is left out, noted. A map item's first grid shown becomes its frame's grid: in
+degrees a graticule, else a measured grid in its coordinate system, with its step (a step in
+millimetres or centimetres on the page as map units at the map's scale when the grid is in its
+map's coordinate system, else RustGIS's own), lines, ticks inside the map and their length, line
+colour and width, and its annotations' sides (following a map turned a quarter), direction, format
+and size. A grid with no step in either direction, unless fitted to the page, draws no lines in QGIS and
+isn't read (a zebra, line border or nautical frame it has, which QGIS still draws, is noted): the
+next grid shown is taken instead. Further grids, zebra, line border and nautical frames, crosses
+and markers (drawn as lines), ticks or annotations outside the map (drawn inside), offsets,
+different steps across and up, a step on the page (drawn at round map coordinates and labelled with
+them), annotations' own fonts, decimals and formats RustGIS writes otherwise, a side of latitudes
+or longitudes only on a map turned other than a quarter or half turn or with grid lines running
+askew across it, steps finer than RustGIS draws (or unchecked, when the map's extent doesn't
+convert to the grid's coordinate system), a step fitted to the page and a coordinate system that
+doesn't read are noted. An attribute table's first frame becomes a table of the layer it lists,
+showing its page's first map: its columns of fields (an expression, or a field RustGIS doesn't read
+as one such as a GeoPackage's fid, left out), its first sort column (by an expression, in the
+layer's order), its most rows (1 to 500), its header and its cells' text size and colour. It is
+widened to hold its columns as RustGIS draws them (QGIS fits a table's columns to their text),
+within its page, noted. Headings of its own (headed by the fields' names), its frames past the
+first, several sort columns, its filters (all the layer's features listed, as its definition query
+keeps them), a text format that doesn't read (10 pt black), its grid lines
+(drawn as banded rows), background, cell styles, column widths, alignment, wrapping and text styles
+of its own are noted. One on a page without a map, of the atlas's feature or a relation's children,
+of a layer that didn't come in, with no column of a field, or past the 100,000 columns an import's
+tables keep is left out, noted. A layout's atlas becomes a [map series](layouts.md#map-series) on each page
+with a map following it, stepping that page's first such map through the coverage layer as it
+came in, a page a feature, at the atlas map's margin, its pages named by the field the page name
+expression names (one by another expression, or a field the layer hasn't, named by their numbers);
+`@atlas_pagename`, `@atlas_featurenumber` and `@atlas_totalfeatures` print its page there, and
+`@layout_page` the layout's own page. Its filter and sort (a page for each feature, in the layer's
+order), a hidden coverage layer (shown), a file name pattern or a PDF for each feature (one PDF
+of all), a fixed or predefined scale or an atlas of points (zoomed to an area around each
+feature), a margin a map series doesn't take, a first feature too small for a frame's largest scale
+(shown at 2:1) or without geometry the map can place (the map at its extent in QGIS), an atlas over
+several pages (a map series on each, stepping on its own), a map following it with its view turned
+other than upside down (each feature fitted as if upright), clipping to the feature, further maps
+following it on a page (kept at their extent) and its page printed on a page without its map (kept
+as written) are noted. One of a layer that isn't the project's or didn't come in as a feature layer,
+that has no features or is read in place, or with no map following it, is left out, noted. Labels'
+and pictures' backgrounds and frames, a map's frame, hidden items, locked ones and every turn but a
+map's carry over. What a layout can't hold is noted: HTML and other items, SVG pictures, scale bars'
+subdivisions and other styles, groups (their items kept on their own), turned maps (drawn upright),
+a picture's image turned inside its box, stretched or clipped pictures, a polygon's fill, a map's
+background colour, label styling RustGIS's text lacks (underlines, buffers, shadows), blending, and
+settings set by expressions.
+
 QGIS filter expressions (a layer's filter, label and renderer rules) carry over: those that are
 SQL (fields compared with values, `LIKE`, `IN`, `IS NULL`, joined by `AND`, `OR` and `NOT`) as
 before, the rest (functions, arithmetic, `CASE`, `@map_scale`) as they are, for the
@@ -454,7 +609,7 @@ alone, events lasting a fixed time shown at their date, a layer accumulating its
 settings, draw effects, label callouts, contours and other raster
 renderers RustGIS has no match for, PostGIS and SQL Server tables, WFS and other sources
 RustGIS doesn't read, virtual layers with other queries, histogram, stacked bar and text diagrams, joins, virtual fields, a layer's other styles,
-time from an expression, a fixed range or redrawn as the time changes, a raster's or a service's time, and the project's print layouts, QGIS 3's older annotation balloons, map themes,
+time from an expression, a fixed range or redrawn as the time changes, a raster's or a service's time, the print layout items above, QGIS 2's print composers, QGIS 3's older annotation balloons, map themes,
 bookmark groups and bookmarks the map's projection doesn't reach, polymorphic relations and its time span and steps). A database
 password in a project never reaches the notes.
 
@@ -465,6 +620,25 @@ raster as it was. On a raster still loading (a remote file), the bands can't be 
 style is applied, noted as unchecked, and a band the file hasn't is drawn from its last band.
 In the desktop app the style file and its raster image and SVG markers' files are read in the
 background, with Cancel: the layer is styled once they are read, and a cancelled import leaves it as it was.
+
+A file added with a QGIS style of its base name beside it (`landuse.qml` beside `landuse.tif`,
+`roads.qml` beside `roads.shp`) takes that style, as QGIS applies it when it opens the file: Add
+Data reads it as Import QGIS Style does, with the same notes, names each layer the file gave, and
+says that the style was applied (or why it wasn't, leaving the layer as it was added). One Undo
+removes the layer and its style. `"qgisStyle": false` in `layer.addData` leaves it unapplied.
+Since the style and the pictures it names can be anywhere, the Assistant asks before adding a
+local file that can take one at every access level, unless it passes `"qgisStyle": false`. A
+ZIP or KMZ, a folder (a File Geodatabase) and the layers of a QGIS or GeoLibre project take no
+style beside them: a project's layers keep the project's own style. Saved in a RustGIS project,
+a layer keeps the style it has there when the project is opened again.
+
+In the browser a picked file has no folder to look in, so pick or drop the `.qml` together with
+the file (`roads.qml` with `roads.shp`, `roads.shx` and `roads.dbf`): it is applied to that file's
+layers in the same way, a ZIP's included, and isn't opened as a file of its own. Only pictures
+embedded in such a style are read; one it names by its file is noted. A file that opens a dialog
+first (a DXF drawing, a text opened with Add Delimited Text) or doesn't open doesn't take it,
+and that is said: once its layer is added, apply the style with Import QGIS Style. The same style can be given
+to `layer.addDataBytes` and `layer.addDataText` as `"qgisStyleText"`.
 
 RustGIS works out a map's scale with the OGC's 0.28 mm screen pixel, QGIS at 96 pixels to the
 inch, so the same view is a larger scale in QGIS; scales from QGIS (reference scales, visibility
@@ -489,6 +663,40 @@ The left pane has tabs for **Layers**, **Browser** and **Data Sources**. Right-h
 such as **Tools**, **Symbology**, **Labeling**, **Format** and **AI Assistant** remain open as
 tabs: select a tab to bring it forward, or its × to close it. Right-click a tab to close it,
 the other panes or all panes; an overflow menu lists tabs that do not fit.
+
+### A pane in a window of its own
+
+**Detach**, in a tab's right-click menu, moves that pane to a window of its own, for a second
+monitor: a system window on the desktop, a window inside the app in the browser. Its tab closes in
+the right pane, and with no other tab open the map takes the room. Several panes can be out at
+once, each in its own window. It is the same pane, not a copy: a symbology change made in its
+window shows on the map at once. **Attach**, at the top of the window, or closing the window, puts
+the pane back as a tab, at the place its tab had when it left (last, after a restart). With
+several panes out, the place is counted among the tabs open when each left, so panes put back
+one by one can come back in another order. Closing the pane (its command, or `ui.pane.window`,
+with `{"close": true}`) closes its window, with no tab. The tab strip's **Close**, **Close
+Others**, **Close All** and the × at its end close tabs: a pane in its window stays out, and
+closes with its window. `ui.pane.window` does either:
+`{"pane": "Symbology", "detached": true}` or `false`, and without `"detached"` the other of the
+two. The panes that go to a window are **AI Assistant** (`Assistant`), **Symbology**,
+**Labeling**, **Tools** (`Geoprocessing`), **Layer Properties** (`LayerProperties`),
+**History**, **Bookmarks**, **SQL** (`Sql`), **Notebook**, **Report**, **Presentation**,
+**Infographics**, **Shared Items** (`Shares`), **Tasks**, **Workflow Manager** (`Jobs`),
+**Profile**, **Diagnostic Monitor** (`Diagnostics`) and **Messages** (`DiagnosticLog`). The ones
+that follow the map's tools or a choice made in the main window (Annotate, Editing, Data Design,
+Directions, Workflows, Web Data, Format, Time Series, Script, which has its own window, and a
+plugin's panel) stay in the right pane.
+
+Opening a pane that is in its window, from the ribbon or Command Search, brings its window forward
+instead of opening a tab, even with no layer selected for Symbology, Labeling or Layer Properties.
+A saved pane set gives no tab to a pane that is in its window. Turning the AI Assistant extension
+off closes its window. While the File menu is open, the pane windows are hidden, as the right
+pane is. In the desktop window the shortcuts with Ctrl (⌘) work as in the app and
+other keys stay in the window. A modal dialog, a question or the command search comes up in the
+main window, which comes forward; the pane's window waits, greyed, and says why. Which panes are
+out, and where each desktop window was and how large, are kept in your settings, not in the
+project, and come back the next time RustGIS starts; a window whose place is off every monitor
+opens over the main window. The touch interface has no pane windows.
 
 Right-click a map or layout tab (or its entry in Browser) to **Rename**, **Duplicate**,
 **Move Up**, **Move Down** or **Delete** it. The map's entry at the top of the Layers pane has
@@ -528,17 +736,23 @@ to open it in the editor. If saved preferences are unreadable or exceed the supp
 original value is preserved and edits apply only to the current session. **Reset All** explicitly
 replaces the saved shortcuts with the defaults.
 
+The macOS native menu keeps some keys, such as ⌘Q. Its forwarded ⌘A remains available for
+Select All, but cannot be assigned to another command.
+
 Use **Import…** and **Export…** in the editor to back up shortcuts or share them between desktop,
-macOS and browser sessions. Export writes `rustgis-shortcuts.json`, containing only differences
-from the current defaults. `Mod` means Ctrl, or ⌘ on macOS, so the same file works across platforms.
+macOS and browser sessions. Export writes `rustgis-shortcuts.json`, containing only differences from
+the current defaults. `Mod` means Ctrl, or ⌘ on macOS, so the same file works across platforms.
 Import merges with your current shortcuts: review the counts of bindings, conflicts and unknown
-commands, then choose **Import** or **Cancel**. The file wins on conflicting keys; unrelated
-bindings stay unchanged. Unknown command ids are retained and become usable when their plugin is
-installed. Import only files you trust: pressing an imported key runs its command with the supplied
-parameters, which can include file writes or preference changes. Inspect shared JSON before importing.
-Invalid files are rejected without changing shortcuts. Files are limited to 100,100
-bytes (including version metadata) and 1,000 records. Merged preference data must fit 100,000 bytes. If saved preferences
-are unreadable, use **Reset All** before importing so they are not silently overwritten.
+commands, plus any skipped native menu bindings and their keys, then choose **Import** or
+**Cancel**. Bindings that conflict with native menu keys are left out, preserving current bindings
+on those keys; the preview and confirmation report their count and keys. The file wins on other
+conflicting keys; unrelated bindings stay unchanged. Unknown command ids are retained and become
+usable when their plugin is installed. Import only files you trust: pressing an imported key runs
+its command with the supplied parameters, which can include file writes or preference changes.
+Inspect shared JSON before importing. Invalid files are rejected without changing shortcuts. Files
+are limited to 100,100 bytes (including version metadata) and 1,000 records. Merged preference data
+must fit 100,000 bytes. If saved preferences are unreadable, use **Reset All** before importing so
+they are not silently overwritten.
 
 The version 1 file format is:
 
@@ -575,9 +789,29 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 
 ## Views and tools
 
-- **Side by Side** shows a second project map beside the active one (add another map first);
+- **Side by Side** shows a second project map beside the active one (add another map first), or
+  in its window if you left it there (see **Detach** below);
   **Link Views** keeps maps at the same place and scale, and **Link Cursors** marks the
   pointer's place on the other map.
+- **Detach**, at the top right of the second map, moves it to a window of its own, for a second
+  monitor: a system window on the desktop, a window inside the app in the browser. The active map
+  then has the whole view. It is the same second map, drawn as beside the active one: read-only,
+  following **Link Views**, with the **Link Cursors** mark. You can't pan, zoom or turn it in its
+  window; a 3D view is not offered there. **Attach**, at the top right of the window, or closing
+  the window, puts it back beside the active one. `ui.splitView {"window": true}` (with `"map"`
+  to pick the map) shows the second map in its window, and `{"window": false}` beside the active
+  one. With neither `"window"` nor `"map"`, `ui.splitView` turns the side-by-side view on or off;
+  `{"map": …}` alone shows that map and leaves the view on. Neither moves the second map: it stays
+  beside the active one or in its window, as it was. That place is kept, but not which map: turned
+  on again with neither, the view shows the first map in the project's list other than the active
+  one, not necessarily the one shown before.
+  With `"window"`, the active map is refused as the second one. Turned off while in its window,
+  the second map goes back to its window the next time it is shown, also after a restart.
+  While the File menu is open, the window is hidden. Whether the second map is in its window, and
+  where that desktop window was and how large, are kept in your settings, not in the project; a
+  window whose place is off every monitor opens over the main window. Showing the second map again,
+  or another one, while it is in its window brings the window forward. The touch interface has no
+  such window, nor its Detach.
 - **Browser View** shows the project's maps, layouts, tables, styles, tasks, models, folders and
   offline areas as cards (double-click to open); **Item Pop-ups** add hover details.
 - **Pane Sets** (View › Workspace) save the left pane, open right-hand pane tabs, active pane
@@ -666,6 +900,14 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Profile**: elevation profiles along clicked points or selected lines, auto-completed to the
   raster's edge, or across a line (a cross section), with gain, loss and a chart.
 - **Infographics** (Home tab) summarise what's in view: counts, totals and top categories.
+  **Chart this layer…** on a layer's card makes a bar chart of that layer: a bar per value of a
+  field, counting its features or taking the sum, mean, minimum or maximum of a numeric field,
+  over the **Whole layer** or only the features **In view**. A chart shows up to ten bars, the
+  largest first; with more values than that, the tenth is one **Other** bar for the rest. A chart
+  belongs to its map: it stays in the pane's Charts section while that map moves, hides while
+  another map is shown, and goes when its own close button removes it or another project opens;
+  **Edit chart** changes one. They aren't saved with the project (`info.chart` reads one
+  chart's bars).
 - **Offline**: Download Map takes the data in view into an offline area; open it to edit, then
   Sync sends changed, new and deleted features back and refreshes it. A feature changed in the
   map since the last sync and also edited or deleted offline takes the offline version, with a
@@ -695,6 +937,9 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   more cores a higher setting lets the work use them. It is remembered for the next start and
   isn't saved with a project (`ui.threads={"threads": 8}`, `null` for Automatic; the same as
   [`gp.threads`](analysis.md#analysis-workflows)). The web app runs on one thread.
+  **Whole-Read Memory** beside it sets the memory cap for a streamed feature layer
+  [read whole a chunk at a time](data.md#large-files), on desktop and in the web app. A layer
+  read whole in one piece isn't covered by it.
 - **Start-up**: **Settings › Start-up** sets what RustGIS opens with: **Start With** the World Atlas
   sample or a blank map, or, in the desktop app, **Last Project** (the `.rgis` project last opened
   or saved) or **Choose Project…** (one you pick once), the **Projection** the map opens in (a
@@ -708,3 +953,5 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   starting `rustgis --sample` also skips the start-up project. The choices are remembered on this
   computer, or in this browser for the web app. Opening files from the command line starts a blank
   map.
+  The Project › Start page's **Recent Projects** list (the desktop app, [see Projects](index.md#projects)) is
+  kept the same way and doesn't change what RustGIS opens with.

@@ -328,9 +328,9 @@ pub(crate) fn join_field_prepared(
     let mut source_index: HashMap<JoinKey, usize> = HashMap::with_capacity(source.features.len());
     let mut duplicate_count = 0usize;
 
-    for (s_idx, s_feat) in source.features.iter().enumerate() {
+    for (s_idx, s_feat) in source.features.rows().enumerate() {
         crate::control::check()?;
-        let val = s_feat.attrs.get(source_key_idx).unwrap_or(&Value::Null);
+        let val = s_feat.value(source_key_idx);
         if let Some(key) = JoinKey::from_value_compared(val, comparison) {
             match source_index.entry(key) {
                 std::collections::hash_map::Entry::Occupied(mut occ) => {
@@ -360,9 +360,9 @@ pub(crate) fn join_field_prepared(
     // lost its zeros (`1001` for `"01001"`) doesn't match, and the report says so.
     let mut zero_padded_sources: HashMap<String, usize> = HashMap::new();
     if comparison == KeyComparison::NumberAsText {
-        for (s_idx, s_feat) in source.features.iter().enumerate() {
+        for (s_idx, s_feat) in source.features.rows().enumerate() {
             crate::control::check()?;
-            if let Some(Value::Text(text)) = s_feat.attrs.get(source_key_idx)
+            if let Value::Text(text) = s_feat.value(source_key_idx)
                 && let Some(digits) = without_leading_zeros(text)
             {
                 zero_padded_sources.entry(digits.to_string()).or_insert(s_idx);
@@ -370,32 +370,30 @@ pub(crate) fn join_field_prepared(
             crate::control::advance(1);
         }
     }
-    let source_key_value = |s_idx: usize| source.features.get(s_idx).and_then(|f| f.attrs.get(source_key_idx)).unwrap_or(&Value::Null);
+    let source_key_value = |s_idx: usize| source.features.value(s_idx, source_key_idx);
     let mut leading_zero_mismatches = 0usize;
     let mut leading_zero_example = None;
 
     // 6. Join records into target
     let target_len = target.features.len();
     let mut matched_records = 0usize;
-    let mut out_features = Vec::with_capacity(target_len);
+    // The joined fields as new columns beside the target's, which the output shares (#2431): only
+    // the new columns are new memory.
+    let mut joined: Vec<Vec<Value>> = transfer_indices.iter().map(|_| Vec::with_capacity(target_len)).collect();
 
-    for t_feat in &target.features {
+    let excess_columns = target.features.width() > target.fields.len();
+    for t_feat in target.features.rows() {
         crate::control::check()?;
-        if t_feat.attrs.len() > target.fields.len() {
+        if excess_columns && t_feat.values().skip(target.fields.len()).any(|v| !v.is_null()) {
             return Err(format!(
                 "target feature {} has {} attributes, exceeding schema field count {}",
-                t_feat.id,
-                t_feat.attrs.len(),
+                t_feat.id(),
+                t_feat.values().len(),
                 target.fields.len()
             ));
         }
-        // Allocate the output row once. Growing a clone by a few columns can double its capacity.
-        let mut new_attrs = Vec::with_capacity(out.fields.len());
-        new_attrs.extend_from_slice(&t_feat.attrs);
-        // Rows can hold fewer values than the schema has fields: pad so joined values line up.
-        new_attrs.resize(target.fields.len(), Value::Null);
 
-        let t_val = t_feat.attrs.get(target_key_idx).unwrap_or(&Value::Null);
+        let t_val = t_feat.value(target_key_idx);
         let t_key = JoinKey::from_value_compared(t_val, comparison);
         let matching_s_idx = t_key.as_ref().and_then(|k| source_index.get(k).copied());
         if matching_s_idx.is_none()
@@ -413,25 +411,24 @@ pub(crate) fn join_field_prepared(
             }
         }
 
-        if let Some(s_idx) = matching_s_idx {
+        // Unmatched or Null target key: Null in each joined field.
+        let s_feat = matching_s_idx.and_then(|s_idx| source.features.row(s_idx));
+        if s_feat.is_some() {
             matched_records += 1;
-            let s_feat = source.features.get(s_idx);
-            for &src_field_idx in &transfer_indices {
-                let attr_val = s_feat.and_then(|f| f.attrs.get(src_field_idx)).cloned().unwrap_or(Value::Null);
-                new_attrs.push(attr_val);
-            }
-        } else {
-            // Unmatched or Null target key: pad with Value::Null
-            for _ in &transfer_indices {
-                new_attrs.push(Value::Null);
-            }
         }
-
-        out_features.push(rustgis_data::Feature { id: t_feat.id, geometry: t_feat.geometry.clone(), attrs: new_attrs });
+        for (column, &src_field_idx) in joined.iter_mut().zip(&transfer_indices) {
+            column.push(s_feat.map(|f| f.value(src_field_idx)).cloned().unwrap_or(Value::Null));
+        }
         crate::control::advance(1);
     }
 
-    out.features = out_features.into();
+    let mut features = target.features.clone();
+    // Rows can hold fewer values than the schema has fields: pad so joined values line up.
+    features.fit_values(target.fields.len());
+    for column in joined {
+        features.push_column(column).map_err(|_| "the joined values don't match the target's rows".to_string())?;
+    }
+    out.features = features;
 
     let report = JoinFieldReport {
         matched_records,
@@ -1065,8 +1062,8 @@ mod tests {
             vec![("id", FieldType::Integer)],
             vec![(Coord::new(10.0, 20.0), vec![Value::Int(1)]), (Coord::new(30.0, 40.0), vec![Value::Int(2)])],
         );
-        target.features[0].id = 1007;
-        target.features[1].id = 2024;
+        target.features.set_id(0, 1007);
+        target.features.set_id(1, 2024);
         let source = make_table(
             "source",
             vec![("id", FieldType::Integer), ("note", FieldType::Text)],
@@ -1096,7 +1093,7 @@ mod tests {
         let schema_fields =
             vec![Field::new("id", FieldType::Integer), Field::new("desc", FieldType::Text), Field::new("category", FieldType::Text)];
         let mut target = Dataset::new("target", GeometryType::None, schema_fields);
-        target.features.push(rustgis_data::Feature {
+        target.features.push_row(rustgis_data::Feature {
             id: 1,
             geometry: None,
             attrs: vec![Value::Int(42)], // Missing desc and category in row attrs
@@ -1172,7 +1169,7 @@ mod tests {
     #[test]
     fn test_reject_oversized_target_row() {
         let mut target = Dataset::new("target", GeometryType::None, vec![Field::new("id", FieldType::Integer)]);
-        target.features.push(rustgis_data::Feature {
+        target.features.push_row(rustgis_data::Feature {
             id: 10,
             geometry: None,
             attrs: vec![Value::Int(1), Value::Text("unexpected extra value".into())],
@@ -1192,6 +1189,11 @@ mod tests {
         };
         let err = join_field(&target, &source, &opts).unwrap_err();
         assert!(err.contains("exceeding schema field count"));
+
+        target.features.set_value(0, 1, Value::Null);
+        let (out, _) = join_field(&target, &source, &opts).unwrap();
+        assert_eq!(out.features.width(), 2);
+        assert_eq!(out.value(0, 1), &Value::Text("ok".into()));
     }
 
     #[test]

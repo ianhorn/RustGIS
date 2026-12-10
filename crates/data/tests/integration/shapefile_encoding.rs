@@ -74,17 +74,7 @@ fn named_parts(field: &[u8], text: &[u8], ldid: u8, cpg: Option<&[u8]>, rows: us
         .collect()
 }
 
-/// Why text was read as UTF-8, as the notes of text that isn't UTF-8 end.
-const NO_OTHER_ENCODING: &str = "no .cpg file names another encoding RustGIS reads (a .cpg file containing 950 names Big5)";
-
-/// The end of a notice of text that isn't valid in `encoding`: UTF-8 is read when no `.cpg` names
-/// another, so it says that; another encoding was declared, so it names it.
-fn cause(encoding: &str) -> String {
-    match encoding {
-        "UTF-8" => NO_OTHER_ENCODING.to_string(),
-        other => format!("the .cpg or the .dbf's language driver declares {other}"),
-    }
-}
+const ENCODING_HINT: &str = "if the file uses another code page, supply it with encoding or a .cpg file";
 
 /// What a read of `places` says of `values` text values of its field `field` that aren't valid in `encoding`.
 fn invalid_note(values: usize, field: &str, encoding: &str) -> String {
@@ -92,14 +82,13 @@ fn invalid_note(values: usize, field: &str, encoding: &str) -> String {
         1 => format!("1 text value isn't valid {encoding} and was"),
         n => format!("{n} text values aren't valid {encoding} and were"),
     };
-    format!("places: {what} read with U+FFFD in place of the bytes that can't be read, in '{field}'; {}", cause(encoding))
+    format!("places: {what} read with U+FFFD in place of the bytes that can't be read, in '{field}'; {ENCODING_HINT}")
 }
 
 /// What opening a `.dbf` says of its one field name that isn't valid in `encoding`, the first column.
 fn invalid_name_note(encoding: &str) -> String {
     format!(
-        "Shapefile: 1 field name isn't valid {encoding} and was read with U+FFFD in place of the bytes that can't be read, in field 1; {}",
-        cause(encoding)
+        "1 field name isn't valid {encoding} and was read with U+FFFD in place of the bytes that can't be read, in field 1; {ENCODING_HINT}"
     )
 }
 
@@ -428,6 +417,35 @@ fn unreadable_cpg_reports_fallback_without_preventing_native_imports() {
     }
 }
 
+/// A named pipe at `places.cpg` (no writer, so opening it to read would wait forever) is never
+/// opened: both readers return at once, saying the `.cpg` couldn't be read.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_at_the_cpg_is_reported_without_waiting_on_it() {
+    use rustgis_data::source::FeatureSource;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in parts("München".as_bytes(), 0, None) {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    let status = std::process::Command::new("mkfifo").arg(dir.path().join("places.cpg")).status().unwrap();
+    assert!(status.success());
+    let path = dir.path().join("places.shp");
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let (ds, report) = io::read_path(&path).unwrap();
+            let src = open_shp(&path, "places").unwrap();
+            let _ = done.send((ds.value(0, 0).clone(), report.messages, src.info().notes.clone()));
+        })
+        .unwrap();
+    // A read that opened the pipe would never finish: the deadline makes that a failure, not a hang.
+    let (value, messages, notes) =
+        finished.recv_timeout(std::time::Duration::from_secs(60)).expect("reading beside a named pipe must not wait on it");
+    assert_eq!(value, Value::Text("München".into()));
+    assert!(messages.iter().any(|m| m.contains(".cpg") && m.contains("not a regular file")), "{messages:?}");
+    assert!(notes.iter().any(|m| m.contains(".cpg") && m.contains("not a regular file")), "{notes:?}");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shapefile_decodes_legacy_field_names_in_all_readers() {
@@ -523,6 +541,18 @@ fn dos_support_preserves_other_encodings_and_lossy_utf8_fallback() {
         let said = if replaced { vec![not_utf8_note(1, "name")] } else { Vec::new() };
         assert_eq!(texts(&layers[0].1.messages), said, "{expected}");
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dbf_encoding_override_survives_reading_a_zip_by_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("places.zip");
+    let files = parts(b"\x93\x8c\x8b\x9e", 0, Some(b"UTF-8"));
+    std::fs::write(&path, rustgis_data::zip::write(&files).unwrap()).unwrap();
+    let (ds, report) = io::read_path_with_encoding(&path, Some("CP932")).unwrap();
+    assert_eq!(ds.value(0, 0), &Value::Text("東京".into()));
+    assert!(report.messages.iter().all(|note| note.loss.is_none()), "{:?}", report.messages);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -649,11 +679,14 @@ fn check_ldid_readers(ldid: u8, text: &[u8], expected: &str, cpg: Option<&[u8]>,
             assert_eq!(ds.value(row, 0), &Value::Text(expected.into()), "LDID {ldid:02X} row {row}");
         }
     };
+    // Every read of the whole file names the layer in each note; the notes of opening a source
+    // read in place are named once it is read whole.
+    let whole: Vec<String> = notes.iter().map(|n| if n.starts_with("places: ") { n.to_string() } else { format!("places: {n}") }).collect();
     let layers = io::read_zip("places.zip", &rustgis_data::zip::write(&files).unwrap()).unwrap();
     assert_eq!(layers.len(), 1);
     check(&layers[0].0, 3);
     assert_eq!(layers[0].1.skipped, 0);
-    assert_eq!(texts(&layers[0].1.messages), notes, "LDID {ldid:02X} ZIP notes");
+    assert_eq!(texts(&layers[0].1.messages), whole, "LDID {ldid:02X} ZIP notes");
     encoding_assumed(&layers[0].1.messages, ldid);
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -666,15 +699,13 @@ fn check_ldid_readers(ldid: u8, text: &[u8], expected: &str, cpg: Option<&[u8]>,
         let (ds, report) = io::read_path(&path).unwrap();
         check(&ds, 3);
         assert_eq!(report.skipped, 0);
-        assert_eq!(texts(&report.messages), notes, "LDID {ldid:02X} loose-file notes");
+        assert_eq!(texts(&report.messages), whole, "LDID {ldid:02X} loose-file notes");
         encoding_assumed(&report.messages, ldid);
         let src = open_shp(&path, "places").unwrap();
         assert_eq!(src.info().fields[0].name, expected, "LDID {ldid:02X} streamed field name");
         let opening: Vec<&str> = notes.iter().copied().filter(|n| !n.starts_with("places: ")).collect();
         assert_eq!(texts(&src.info().notes), opening, "LDID {ldid:02X} streamed notes");
         encoding_assumed(&src.info().notes, ldid);
-        let whole: Vec<String> =
-            notes.iter().map(|n| if n.starts_with("places: ") { n.to_string() } else { format!("places: {n}") }).collect();
         assert_eq!(texts(&rustgis_data::source::materialize(&src).unwrap().1.messages), whole, "LDID {ldid:02X} whole read in place");
         for (request, rows, complete) in [(Request { extent: None, limit: 1, own: None }, 1, false), (Request::all(), 3, true)] {
             let batch = src.read(&request).unwrap();
@@ -714,10 +745,10 @@ fn documented_unsupported_ldids_and_unknown_markers_keep_lossy_utf8_with_a_diagn
     // The last byte isn't UTF-8: the name and the three values it is replaced in are counted.
     let (name, values) = (name_not_utf8_note(), not_utf8_note(3, "é�"));
     for &(ldid, page) in UNSUPPORTED_LDIDS {
-        let note = format!("Shapefile: unsupported .dbf code page 0x{ldid:02X} (code page {page}); using UTF-8");
+        let note = format!("unsupported .dbf code page 0x{ldid:02X} (code page {page}); using UTF-8");
         check_ldid_readers(ldid, b"\xc3\xa9\xff", "é�", None, &[&note, &name, &values]);
     }
-    check_ldid_readers(0xFF, b"\xc3\xa9\xff", "é�", None, &["Shapefile: unsupported .dbf code page 0xFF; using UTF-8", &name, &values]);
+    check_ldid_readers(0xFF, b"\xc3\xa9\xff", "é�", None, &["unsupported .dbf code page 0xFF; using UTF-8", &name, &values]);
 }
 
 #[test]
@@ -731,7 +762,7 @@ fn cpg_overrides_every_supported_or_unsupported_ldid() {
 
 #[test]
 fn unusable_cpg_falls_back_to_each_supported_decoder() {
-    let note = "Shapefile: unsupported or empty .cpg; using the .dbf code page, or UTF-8 if unavailable";
+    let note = "unsupported or empty .cpg; using the .dbf code page, or UTF-8 if unavailable";
     for &(markers, text, expected) in SUPPORTED_LDIDS {
         check_ldid_readers(markers[0], text, expected, Some(b"not-an-encoding"), &[note]);
     }
@@ -740,7 +771,7 @@ fn unusable_cpg_falls_back_to_each_supported_decoder() {
         b"\xc3\xa9\xff",
         "é�",
         Some(b""),
-        &[note, "Shapefile: unsupported .dbf code page 0xFF; using UTF-8", &name_not_utf8_note(), &not_utf8_note(3, "é�")],
+        &[note, "unsupported .dbf code page 0xFF; using UTF-8", &name_not_utf8_note(), &not_utf8_note(3, "é�")],
     );
 }
 
@@ -795,4 +826,146 @@ fn malformed_values_are_counted_per_value_and_clean_text_says_nothing() {
         let src = open_shp(&dir.path().join("places.shp"), "places").unwrap();
         assert_eq!(texts(&rustgis_data::source::materialize(&src).unwrap().1.messages), [invalid_note(1, "name", "Shift_JIS")]);
     }
+}
+
+/// A `.dbf` opened by itself names its layer in its encoding note, as a Shapefile's does, never
+/// "Shapefile:"; an unreadable `.cpg` (here a folder) is said once, with what is used instead,
+/// assumed only where the `.dbf` names no code page; a clean table with a valid `.cpg` says nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_standalone_dbf_names_its_layer_and_an_unreadable_cpg_is_said_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |ldid: u8, cpg: Option<&[u8]>| {
+        let path = dir.path().join("places.dbf");
+        let files = named_parts(b"name", b"plain", ldid, None, 1);
+        let dbf = files.iter().find(|(n, _)| n.ends_with(".dbf")).map(|(_, b)| b.clone()).unwrap();
+        std::fs::write(&path, dbf).unwrap();
+        let cpg_path = dir.path().join("places.cpg");
+        let _ = std::fs::remove_file(&cpg_path);
+        let _ = std::fs::remove_dir(&cpg_path);
+        match cpg {
+            Some(b"<dir>") => std::fs::create_dir(&cpg_path).unwrap(),
+            Some(bytes) => std::fs::write(&cpg_path, bytes).unwrap(),
+            None => {}
+        }
+        io::read_path(&path).unwrap().1.messages
+    };
+    let said = write(0xFF, None);
+    assert_eq!(texts(&said), ["places: unsupported .dbf code page 0xFF; using UTF-8"]);
+    // Unreadable: one note, coded when the `.dbf` names no code page, plain when it names one.
+    for (ldid, coded) in [(0x00, true), (0x57, false)] {
+        let said = write(ldid, Some(b"<dir>"));
+        let encoding: Vec<_> = said.iter().filter(|n| n.contains(".cpg")).collect();
+        assert_eq!(encoding.len(), 1, "{said:?}");
+        assert!(encoding[0].starts_with("places: could not read the .cpg ("), "{said:?}");
+        assert!(encoding[0].ends_with("using the .dbf code page if RustGIS reads it, otherwise UTF-8"), "{said:?}");
+        assert_eq!(encoding[0].loss == Some(rustgis_data::loss::LossCode::AssumedEncoding), coded, "{said:?}");
+    }
+    assert!(write(0x57, Some(b"UTF-8")).is_empty());
+}
+
+/// CST is advisory only, including ZIP and browser packaging, with exactly the decoder's
+/// existing CPG/LDID precedence. Compare data, fields and geometry against the same read without it.
+#[test]
+fn unused_cst_advises_without_changing_decoding() {
+    #[cfg(not(target_arch = "wasm32"))]
+    use rustgis_data::source::FeatureSource;
+    let advisory = |notes: &rustgis_data::loss::Notes, expected: bool| {
+        let found: Vec<_> = notes.iter().filter(|n| n.contains("unused .cst")).collect();
+        assert_eq!(found.len(), usize::from(expected), "{notes:?}");
+        if expected {
+            assert!(found[0].contains("trusted") && found[0].contains(".cpg (replacing an unusable declaration if present) and reopen"));
+            assert_eq!(found[0].loss, None);
+        }
+    };
+    for (ldid, cpg, warn) in [
+        (0, None, true),
+        (0x6c, None, true),
+        (0, Some(b"bogus".as_slice()), true),
+        (0, Some(b"1252".as_slice()), false),
+        (0x57, None, false),
+        (0xf0, None, false),
+        (0xc9, None, false),
+    ] {
+        let baseline = parts(b"Mu\xf1oz", ldid, cpg);
+        let mut with = baseline.clone();
+        with.push(("places.CsT".into(), b"1252".to_vec()));
+        let same = |a: &Dataset, b: &Dataset| {
+            assert_eq!(names(a), names(b));
+            assert_eq!(a.fields, b.fields);
+            assert_eq!(a.features.row(0).unwrap().geometry(), b.features.row(0).unwrap().geometry());
+        };
+        let base = io::read_zip("places.zip", &rustgis_data::zip::write(&baseline).unwrap()).unwrap();
+        advisory(&base[0].1.messages, false);
+        let read = io::read_zip("places.zip", &rustgis_data::zip::write(&with).unwrap()).unwrap();
+        same(&base[0].0, &read[0].0);
+        advisory(&read[0].1.messages, warn);
+        let (gathered, problems) = io::gather_shapefiles(with.clone());
+        assert!(problems.is_empty());
+        assert_eq!(gathered.len(), 1);
+        let gathered = io::read_zip(&gathered[0].0, &gathered[0].1).unwrap();
+        same(&base[0].0, &gathered[0].0);
+        advisory(&gathered[0].1.messages, warn);
+        let table: Vec<_> = with.iter().filter(|(n, _)| n.ends_with("dbf") || n.ends_with("cpg") || n.ends_with("CsT")).cloned().collect();
+        let (gathered, problems) = io::gather_shapefiles(table);
+        assert!(problems.is_empty());
+        let table = io::read_zip(&gathered[0].0, &gathered[0].1).unwrap();
+        assert_eq!(names(&base[0].0), names(&table[0].0));
+        advisory(&table[0].1.messages, warn);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            for (n, b) in with {
+                std::fs::write(dir.path().join(n), b).unwrap();
+            }
+            let path = dir.path().join("places.shp");
+            let (whole, report) = io::read_path(&path).unwrap();
+            same(&base[0].0, &whole);
+            advisory(&report.messages, warn);
+            let src = open_shp(&path, "places").unwrap();
+            advisory(&src.info().notes, warn);
+            let (streamed, _) = rustgis_data::source::materialize(&src).unwrap();
+            same(&base[0].0, &streamed);
+            let (table, report) = io::read_path(&path.with_extension("dbf")).unwrap();
+            assert_eq!(names(&whole), names(&table));
+            advisory(&report.messages, warn);
+            // Presence needs no read permission and never observes CST as an input.
+            let capture = rustgis_data::provenance::Capture::start();
+            io::read_path(&path).unwrap();
+            assert!(!capture.inputs().iter().any(|i| i.path.ends_with("CsT")));
+        }
+    }
+}
+
+/// An unused declaration is informational even when all current text is ASCII.
+#[test]
+fn unused_cst_ascii_advisory_is_not_a_loss() {
+    let baseline = parts(b"plain", 0, None);
+    let mut with = baseline.clone();
+    with.push(("places.cst".into(), b"1252".to_vec()));
+    let base = io::read_zip("places.zip", &rustgis_data::zip::write(&baseline).unwrap()).unwrap();
+    let read = io::read_zip("places.zip", &rustgis_data::zip::write(&with).unwrap()).unwrap();
+    assert_eq!(names(&base[0].0), names(&read[0].0));
+    assert!(!base[0].1.messages.iter().any(|n| n.contains("unused .cst")));
+    let notices: Vec<_> = read[0].1.messages.iter().filter(|n| n.contains("unused .cst")).collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].loss, None);
+}
+
+/// An optional CST with an unreadable ZIP body must not turn a valid layer into a failure.
+#[test]
+fn damaged_cst_zip_body_is_not_read() {
+    let mut files = parts(b"plain", 0, None);
+    files.push(("places.cst".into(), vec![b'x'; 100]));
+    let mut zip = rustgis_data::zip::write(&files).unwrap();
+    // Unsupported compression in its central record would fail if this member were requested.
+    let at = zip
+        .windows(4)
+        .enumerate()
+        .find_map(|(at, b)| (b == b"PK\x01\x02" && zip.get(at + 46..at + 56) == Some(b"places.cst")).then_some(at))
+        .unwrap();
+    zip[at + 10..at + 12].copy_from_slice(&99u16.to_le_bytes());
+    let read = io::read_zip("places.zip", &zip).unwrap();
+    assert_eq!(names(&read[0].0), [Value::Text("plain".into())]);
+    assert_eq!(read[0].1.messages.iter().filter(|n| n.contains("unused .cst")).count(), 1);
 }

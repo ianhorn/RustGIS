@@ -33,7 +33,6 @@ mod repair;
 pub mod selection;
 pub mod sketch_edit;
 mod stats;
-pub mod texture;
 pub mod tissot;
 mod tools;
 pub mod topology;
@@ -49,9 +48,9 @@ pub use density::{
 pub use parallel::scratch_budget;
 pub use parameters::StatisticList;
 pub use tools::{
-    PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, find_field_case_insensitive, holds_coordinates, in_its_units, layer_raster_crs,
-    max_buffer_bytes, min_pad, param_applies, past_pole, points_from, points_in, projected_crs, raster_crs, raster_crs_in,
-    simplify_geometry, zonal_bands,
+    DEGREES_HOLD, PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, beyond_degrees, find_field_case_insensitive, holds_coordinates, in_its_units,
+    layer_raster_crs, max_buffer_bytes, min_pad, param_applies, past_pole, points_from, points_held_in_degrees, points_in, projected_crs,
+    raster_crs, raster_crs_in, simplify_geometry, zonal_bands,
 };
 
 use rustgis_data::Dataset;
@@ -177,6 +176,10 @@ pub struct RasterInput<'a> {
     pub path: Option<&'a str>,
     /// The file's name and bytes, when it is embedded in the project.
     pub embedded: Option<(&'a str, &'a [u8])>,
+    /// When true, `raster` holds only header metadata for coordinate checks (a preview whose
+    /// overview has not loaded): staging must pass `path` on disk and refuse if missing rather
+    /// than serializing the placeholder grid.
+    pub header_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -920,7 +923,7 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
                 Box::new(rows.into_iter())
             }
         };
-        let geometries = rows.take_while(|_| control::check().is_ok()).filter_map(|r| ds.features.get(r).and_then(|f| f.geometry.as_ref()));
+        let geometries = rows.take_while(|_| control::check().is_ok()).filter_map(|r| ds.features.geometry(r));
         let (r, f) = rustgis_data::pole_loop_count(geometries);
         if r > 0 {
             layers.push(ds.name.as_str());
@@ -977,7 +980,7 @@ pub fn validate_latitudes(ds: &rustgis_data::Dataset, rows: impl IntoIterator<It
         .into_iter()
         .filter(|&row| {
             let mut invalid = false;
-            if let Some(g) = ds.features.get(row).and_then(|f| f.geometry.as_ref()) {
+            if let Some(g) = ds.features.geometry(row) {
                 g.for_each_coord(|c| invalid |= c.y.abs() > 90.0);
             }
             invalid

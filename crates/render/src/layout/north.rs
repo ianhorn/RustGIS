@@ -2,9 +2,21 @@
 
 use super::*;
 
-/// A north arrow in `style`, with an `N` above it, pointing north on a map turned to `bearing`
-/// (degrees clockwise from north): turned about the middle of `r`, the `N` kept upright.
-pub(super) fn north_arrow(pm: &mut Canvas, r: Rect, style: ArrowStyle, fill: Rgba, outline: Rgba, ppp: f64, bearing: f64) {
+/// A north arrow in `style`, with an `N` in `face` above it, pointing north on a map turned to `bearing`
+/// (degrees clockwise from north): turned about the middle of `r`, the `N` kept upright, over
+/// `halo` where it has one on.
+#[expect(clippy::too_many_arguments, reason = "the box, the look, the N's face and halo and the page's scale and turn")]
+pub(super) fn north_arrow(
+    pm: &mut Canvas,
+    r: Rect,
+    style: ArrowStyle,
+    fill: Rgba,
+    outline: Rgba,
+    face: text::Face,
+    halo: TextHalo,
+    ppp: f64,
+    bearing: f64,
+) {
     let white = Rgba::rgb(0xFF, 0xFF, 0xFF);
     let sw = 0.8 * ppp as f32;
     let (cx, top) = (r.x() + r.width() / 2.0, r.y());
@@ -22,6 +34,14 @@ pub(super) fn north_arrow(pm: &mut Canvas, r: Rect, style: ArrowStyle, fill: Rgb
         let pts: Vec<(f32, f32)> = pts.iter().map(|p| turn(*p)).collect();
         shape(pm, &pts, fill, outline, sw)
     };
+    // The N, upright over the turned tip.
+    let (nx, ny) = turn((cx, top + label_h / 2.0));
+    let px = label_h * 1.1;
+    let left = nx - text::measure_in("N", px / 1.33, face) / 2.0;
+    // Its halo first, under the arrow, so a wide one covers none of it.
+    if let Some(halo) = halo.drawn(outline) {
+        text::styled_halo_at(pm, "N", left, ny, px, face, 0.0, halo, ppp as f32);
+    }
     match style {
         ArrowStyle::Classic => {
             let s = (r.width() * 0.5).min(r.height() * 0.32);
@@ -55,6 +75,5 @@ pub(super) fn north_arrow(pm: &mut Canvas, r: Rect, style: ArrowStyle, fill: Rgb
             }
         }
     }
-    let (nx, ny) = turn((cx, top + label_h / 2.0));
-    text::text_at(pm, "N", nx, ny, label_h * 1.1, outline, true, text::Align::Center, false);
+    text::styled_at(pm, "N", left, ny, px, outline, face, 0.0);
 }
