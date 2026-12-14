@@ -1,0 +1,401 @@
+//! Virtual point clouds (`.vpc`): a STAC-style FeatureCollection listing the LAS/LAZ tiles of one
+//! dataset, as PDAL writes it (<https://github.com/PDAL/wrench/blob/main/vpc-spec.md>), read as one
+//! point cloud. Each tile's coordinate system and point count come from its own header; of the
+//! list only each tile's address is needed. Tiles are files on this computer: web and network
+//! addresses aren't read.
+
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+
+use crate::lidar::{Cloud, MAX_POINTS};
+use crate::loss::{LossCode, Note};
+use crate::raster::Crs;
+use crate::{DataError, Dataset, Feature, Field, FieldType, GeometryType, ReadReport, Result, Value};
+use rustgis_geom::Coord;
+
+/// What a `.vpc` given as bytes (an upload, a download) is told: its tiles aren't with it.
+pub const NEEDS_ITS_TILES: &str = "a virtual point cloud (.vpc) names tile files on this computer, which an upload or a download doesn't bring: add the .vpc by its path (desktop, command line and Python)";
+
+/// The most bytes a list may take, and the most tiles it may name.
+const MAX_VPC_BYTES: u64 = 64 << 20;
+const MAX_TILES: usize = 10_000;
+
+/// Tiles named in the notice of those left out; the rest are counted.
+const NAMED: usize = 3;
+
+/// Whether a file name is a virtual point cloud's (`.vpc`).
+pub fn is_vpc_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".vpc")
+}
+
+/// Whether a path is read as a point cloud: a LAS or LAZ file, or a list of them.
+pub fn is_cloud_path(path: &str) -> bool {
+    crate::lidar::is_lidar_name(path) || is_vpc_name(path)
+}
+
+/// A tile the list names.
+struct Tile {
+    /// Its file name, for notices.
+    name: String,
+    path: PathBuf,
+    /// The list's point count, 0 when it gives none.
+    listed: u64,
+}
+
+/// A tile that isn't shown, why, and how many points the list says it has (at least one, so the
+/// cloud is never taken as read whole).
+struct LeftOut {
+    name: String,
+    why: String,
+    points: u64,
+}
+
+fn bad(name: &str, what: impl std::fmt::Display) -> DataError {
+    DataError::Format(format!("{name}: {what}"))
+}
+
+/// The file a tile's address names, relative to the list's folder. Writers give relative paths
+/// that climb out of that folder, Windows separators and absolute paths, so all are taken; a web
+/// address or a network path is not (opening one would send a request the user didn't ask for).
+fn local(href: &str, folder: &Path) -> std::result::Result<PathBuf, &'static str> {
+    if href.contains("://") {
+        return Err("a web address, which isn't read yet: download the tile");
+    }
+    let mut start = href.chars().take(2);
+    if start.next().is_some_and(|c| matches!(c, '/' | '\\')) && start.next().is_some_and(|c| matches!(c, '/' | '\\')) {
+        return Err("a network path, which isn't opened from a list");
+    }
+    Ok(folder.join(href.replace('\\', "/")))
+}
+
+/// The tiles a list names, and those it names that can't be opened.
+fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftOut>)> {
+    let doc: serde_json::Value = serde_json::from_slice(text).map_err(|e| bad(name, format!("not a readable .vpc ({e})")))?;
+    let features = doc
+        .get("features")
+        .and_then(|f| f.as_array())
+        .ok_or_else(|| bad(name, "not a virtual point cloud (it has no list of features)"))?;
+    if features.len() > MAX_TILES {
+        return Err(bad(name, format!("it lists {} tiles, more than the {MAX_TILES} read at once", features.len())));
+    }
+    let (mut found, mut left) = (Vec::new(), Vec::new());
+    for (i, feature) in features.iter().enumerate() {
+        let listed = feature.pointer("/properties/pc:count").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let href_of = |asset: &serde_json::Value| asset.get("href").and_then(|h| h.as_str()).map(str::trim).map(str::to_string);
+        let assets = feature.get("assets").and_then(|a| a.as_object());
+        let href = assets.and_then(|a| {
+            a.get("data").and_then(href_of).or_else(|| a.values().filter_map(href_of).find(|h| crate::lidar::is_lidar_name(h)))
+        });
+        let Some(href) = href.filter(|h| !h.is_empty()) else {
+            left.push(LeftOut { name: format!("tile {}", i + 1), why: "it names no file".into(), points: listed.max(1) });
+            continue;
+        };
+        let short = href.rsplit(['/', '\\']).next().unwrap_or(&href).to_string();
+        match local(&href, folder) {
+            Ok(_) if !crate::lidar::is_lidar_name(&href) => {
+                left.push(LeftOut { name: short, why: "not a LAS or LAZ file".into(), points: listed.max(1) });
+            }
+            Ok(path) => found.push(Tile { name: short, path, listed }),
+            Err(why) => left.push(LeftOut { name: short, why: why.into(), points: listed.max(1) }),
+        }
+    }
+    Ok((found, left))
+}
+
+/// The point count in a tile's header.
+fn count_of(path: &Path) -> Result<u64> {
+    crate::open_guard::check(path)?;
+    let mut head = Vec::with_capacity(375);
+    std::fs::File::open(path)?.take(375).read_to_end(&mut head)?;
+    Ok(crate::lidar::header(&head)?.count)
+}
+
+/// One kind of notice the tiles gave: the first tile's, and how many tiles gave it.
+struct Said {
+    loss: Option<LossCode>,
+    /// The words without their numbers, which differ from tile to tile.
+    kind: String,
+    tile: String,
+    text: String,
+    tiles: usize,
+}
+
+fn keep(said: &mut Vec<Said>, tile: &str, note: Note) {
+    let prefix = format!("{tile}: ");
+    let text = note.text.strip_prefix(&prefix).map(str::to_string).unwrap_or(note.text);
+    let kind: String = text.chars().filter(|c| !c.is_ascii_digit()).collect();
+    match said.iter_mut().find(|s| s.loss == note.loss && s.kind == kind) {
+        Some(s) => s.tiles += 1,
+        None => said.push(Said { loss: note.loss, kind, tile: tile.to_string(), text, tiles: 1 }),
+    }
+}
+
+/// Reads the tiles a `.vpc` lists as one display cloud, sharing [`MAX_POINTS`] among them by their
+/// point counts. `crs` overrides every tile's own system. A tile that can't be read is said and
+/// left out; tiles in different systems are refused.
+pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
+    let mut text = Vec::new();
+    crate::provenance::open(path)?.take(MAX_VPC_BYTES + 1).read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_VPC_BYTES {
+        return Err(bad(name, format!("the list is past {} MB", MAX_VPC_BYTES >> 20)));
+    }
+    let (found, mut left) = tiles(&text, name, path.parent().unwrap_or(Path::new(".")))?;
+    drop(text);
+    let mut readable: Vec<(Tile, u64)> = Vec::with_capacity(found.len());
+    for tile in found {
+        crate::progress::check()?;
+        match count_of(&tile.path) {
+            Ok(count) => readable.push((tile, count)),
+            Err(e) => left.push(LeftOut { name: tile.name, why: e.to_string(), points: tile.listed.max(1) }),
+        }
+    }
+    let total = readable.iter().fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
+
+    let mut features: Vec<Feature> = Vec::new();
+    let mut places: Option<Vec<Coord>> = None;
+    let mut report = ReadReport::default();
+    let mut said: Vec<Said> = Vec::new();
+    // The first tile read, whose system every other has to match, and the first with points,
+    // whose dataset says how they are held.
+    let mut first: Option<(String, Option<Crs>)> = None;
+    let mut held = None;
+    let (mut counted, mut read_tiles, mut sampled, mut has_rgb) = (0u64, 0usize, false, false);
+    // The rows' values past the four every point has: red, green and blue, where the tile has them.
+    let tile_count = readable.len();
+    crate::progress::begin(tile_count);
+    for (tile, count) in readable {
+        crate::progress::check()?;
+        let cap = if total <= MAX_POINTS as u64 {
+            MAX_POINTS
+        } else {
+            usize::try_from(u128::from(count).saturating_mul(MAX_POINTS as u128) / u128::from(total)).unwrap_or(MAX_POINTS).max(1)
+        };
+        // The tile's own progress would restart the count: it still stops on Cancel.
+        let read = crate::progress::without_counting(|| -> Result<Cloud> {
+            crate::lidar::read_tile(BufReader::new(crate::provenance::open(&tile.path)?), &tile.name, crs, cap)
+        });
+        crate::progress::step(1)?;
+        let cloud = match read {
+            Ok(cloud) => cloud,
+            Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+            Err(e) => {
+                left.push(LeftOut { name: tile.name, why: e.to_string(), points: count.max(1) });
+                continue;
+            }
+        };
+        match &first {
+            Some((other, stated)) if *stated != cloud.stated => {
+                return Err(bad(
+                    name,
+                    format!(
+                        "its tiles are in different coordinate systems ({other} and {}), which isn't read yet: list tiles of one system",
+                        tile.name
+                    ),
+                ));
+            }
+            Some(_) => {}
+            None => first = Some((tile.name.clone(), cloud.stated)),
+        }
+        counted = counted.saturating_add(cloud.count);
+        read_tiles += 1;
+        sampled |= cloud.count > cap as u64;
+        report.skipped += cloud.report.skipped;
+        for note in cloud.report.messages {
+            keep(&mut said, &tile.name, note);
+        }
+        let rgb = cloud.ds.field_index("red").is_some();
+        has_rgb |= rgb;
+        if held.is_none() && !cloud.ds.features.is_empty() {
+            held = Some((cloud.ds.crs, cloud.ds.held_in));
+        }
+        let rows = cloud.ds.features.into_vec();
+        match (&mut places, cloud.places) {
+            (Some(all), Some(own)) => all.extend(own),
+            (Some(all), None) => all.extend(std::iter::repeat_n(Coord::new(f64::NAN, f64::NAN), rows.len())),
+            (None, Some(own)) => {
+                let mut all = vec![Coord::new(f64::NAN, f64::NAN); features.len()];
+                all.extend(own);
+                places = Some(all);
+            }
+            (None, None) => {}
+        }
+        for mut row in rows {
+            row.id = features.len() as u64;
+            features.push(row);
+        }
+    }
+    if read_tiles == 0 {
+        let why = left.first().map_or_else(|| "it lists no tiles".to_string(), |l| format!("{}: {}", l.name, l.why));
+        return Err(bad(name, format!("none of its tiles can be read ({why})")));
+    }
+
+    let mut fields = vec![
+        Field::new("z", FieldType::Double),
+        Field::new("intensity", FieldType::Integer),
+        Field::new("classification", FieldType::Integer),
+        Field::new("return", FieldType::Integer),
+    ];
+    if has_rgb {
+        for c in ["red", "green", "blue"] {
+            fields.push(Field::new(c, FieldType::Integer));
+        }
+    }
+    let width = fields.len();
+    let mut ds = Dataset::new(name, GeometryType::Point, fields);
+    if let Some((crs, held_in)) = held {
+        ds.crs = crs;
+        ds.held_in = held_in;
+    }
+    let shown = features.len();
+    for mut row in features {
+        // A tile without colours has none here, rather than black.
+        row.attrs.resize(width, Value::Null);
+        ds.features.push_row(row);
+    }
+
+    for s in said {
+        let more = match s.tiles - 1 {
+            0 => String::new(),
+            1 => " (and 1 more tile like it)".to_string(),
+            n => format!(" (and {n} more tiles like it)"),
+        };
+        report.messages.push(Note { text: format!("{name}: {}: {}{more}", s.tile, s.text), loss: s.loss, tally: None });
+    }
+    if sampled {
+        report.messages.push(Note::loss(
+            LossCode::DroppedOverLimit,
+            format!("{name}: {shown} of the {counted} points in its {read_tiles} tiles are shown, evenly spread"),
+        ));
+    }
+    if !left.is_empty() {
+        let listed = read_tiles + left.len();
+        let mut which = left.iter().take(NAMED).map(|l| format!("{} ({})", l.name, l.why)).collect::<Vec<_>>().join("; ");
+        if left.len() > NAMED {
+            which.push_str(&format!("; and {} more", left.len() - NAMED));
+        }
+        report
+            .messages
+            .push(Note::loss(LossCode::DroppedFeature, format!("{name}: {} of its {listed} tiles are not shown: {which}", left.len())));
+    }
+    // The tiles left out count too, so a partial cloud is never taken as read whole.
+    let count = left.iter().fold(counted, |sum, l| sum.saturating_add(l.points));
+    Ok(Cloud { ds, report, count, places, stated: first.and_then(|(_, stated)| stated) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lidar::tests::las;
+    use crate::source::{FeatureSource, lidar::LidarSource};
+    use serde_json::json;
+
+    /// A folder with a `tiles` folder of LAS files in it, removed when dropped.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(test: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("rustgis-vpc-{}-{test}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(path.join("tiles")).unwrap();
+            std::fs::create_dir_all(path.join("lists")).unwrap();
+            Self(path)
+        }
+
+        fn tile(&self, name: &str, points: &[(f64, f64, f64, u8)], format: u8) {
+            std::fs::write(self.0.join("tiles").join(name), las(2, format, points, None)).unwrap();
+        }
+
+        /// A list, in a folder beside the tiles', naming these addresses.
+        fn list(&self, hrefs: &[&str]) -> PathBuf {
+            let features: Vec<_> =
+                hrefs.iter().map(|h| json!({"type": "Feature", "properties": {"pc:count": 5}, "assets": {"data": {"href": h}}})).collect();
+            let path = self.0.join("lists").join("area.vpc");
+            std::fs::write(&path, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn losses(cloud: &Cloud) -> Vec<(LossCode, &str)> {
+        cloud.report.messages.iter().filter_map(|n| Some((n.loss?, n.text.as_str()))).collect()
+    }
+
+    #[test]
+    fn the_tiles_of_a_list_are_one_cloud() {
+        let dir = Dir::new("one-cloud");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        dir.tile("b.las", &[(4.0, 5.0, 6.0, 6), (7.0, 8.0, 9.0, 6)], 2);
+        // As PDAL writes on each system, and an absolute path.
+        let absolute = dir.0.join("tiles").join("a.las");
+        for hrefs in [["./../tiles/a.las", "./..\\tiles\\b.las"], [absolute.to_str().unwrap(), "../tiles/b.las"]] {
+            let cloud = read(&dir.list(&hrefs), "area", None).unwrap();
+            assert_eq!((cloud.ds.features.len(), cloud.count), (3, 3));
+            assert_eq!(cloud.ds.features.rows().map(|f| f.id()).collect::<Vec<_>>(), [0, 1, 2]);
+            assert!(losses(&cloud).is_empty(), "{:?}", losses(&cloud));
+            // Colours from the tile that has them; none, not black, from the other.
+            let red = cloud.ds.field_index("red").unwrap();
+            assert_eq!(*cloud.ds.features.row(0).unwrap().value(red), Value::Null);
+            assert_ne!(*cloud.ds.features.row(1).unwrap().value(red), Value::Null);
+        }
+        let source = LidarSource::open_vpc(&dir.list(&["../tiles/a.las", "../tiles/b.las"]), "area", None).unwrap();
+        assert_eq!((source.info().format, source.info().count), ("LiDAR", Some(3)));
+        assert!(crate::source::materialize(&source).is_ok());
+    }
+
+    #[test]
+    fn a_tile_that_cant_be_read_is_said_and_the_rest_shown() {
+        let dir = Dir::new("left-out");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        std::fs::write(dir.0.join("tiles").join("junk.las"), b"junk").unwrap();
+        let list = dir.list(&[
+            "../tiles/a.las",
+            "../tiles/gone.las",
+            "../tiles/junk.las",
+            "https://example.com/web.las",
+            "\\\\server\\share\\net.las",
+            "../tiles/points.e57",
+        ]);
+        let cloud = read(&list, "area", None).unwrap();
+        assert_eq!(cloud.ds.features.len(), 1);
+        let said = losses(&cloud);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].0, LossCode::DroppedFeature);
+        assert!(said[0].1.contains("5 of its 6 tiles") && said[0].1.contains("and 2 more"), "{}", said[0].1);
+        // What is left out keeps the cloud from being taken as whole.
+        let source = LidarSource::open_vpc(&list, "area", None).unwrap();
+        assert!(crate::source::materialize(&source).is_err());
+    }
+
+    #[test]
+    fn a_list_with_nothing_to_read_is_refused_with_why() {
+        let dir = Dir::new("refused");
+        let why = |hrefs: &[&str]| read(&dir.list(hrefs), "area", None).err().unwrap().to_string();
+        assert!(why(&["https://example.com/web.laz"]).contains("web address"));
+        assert!(why(&["//server/share/a.laz"]).contains("network path"));
+        assert!(why(&[]).contains("lists no tiles"));
+        let path = dir.0.join("lists").join("bad.vpc");
+        for text in ["not json", "{}", r#"{"features": 3}"#] {
+            std::fs::write(&path, text).unwrap();
+            assert!(read(&path, "bad", None).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn tiles_in_different_systems_are_refused() {
+        let dir = Dir::new("systems");
+        let wkt = |epsg: u32| Crs::from_epsg(epsg).unwrap().definition_text();
+        for (name, epsg) in [("a.las", 32616), ("b.las", 32617)] {
+            std::fs::write(dir.0.join("tiles").join(name), las(4, 6, &[(500_000.0, 4_200_000.0, 1.0, 2)], Some(&wkt(epsg)))).unwrap();
+        }
+        let list = dir.list(&["../tiles/a.las", "../tiles/b.las"]);
+        let why = read(&list, "area", None).err().unwrap().to_string();
+        assert!(why.contains("different coordinate systems") && why.contains("a.las"), "{why}");
+        // An override is one system for every tile.
+        assert_eq!(read(&list, "area", Crs::from_epsg(32616)).unwrap().ds.features.len(), 2);
+    }
+}

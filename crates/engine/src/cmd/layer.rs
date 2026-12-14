@@ -3174,7 +3174,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
             return add_source_read(s, p, Origin::Path(path), Some(source.map_err(|e| e.with_context(path))?), whole, None);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if rustgis_data::lidar::is_lidar_name(path)
+        if rustgis_data::vpc::is_cloud_path(path)
             && let Some(Opened { source, whole, .. }) = take_opened(s, path, lidar_crs_text(p), None)
         {
             return add_source_read(s, p, Origin::Path(path), Some(source.map_err(|e| e.with_context(path))?), whole, None);
@@ -3987,7 +3987,7 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
             })
         }));
     }
-    if rustgis_data::lidar::is_lidar_name(path) {
+    if rustgis_data::vpc::is_cloud_path(path) {
         let text = lidar_crs_text(p);
         let crs = parse_lidar_crs(p).ok()?;
         let key = in_place_key(path, text, None);
@@ -4994,7 +4994,7 @@ pub(crate) fn add_source_read(
         Origin::Mysql(o) => o.database.clone(),
         Origin::Sqlserver(o) => o.database.clone(),
     };
-    let lidar_crs = if matches!(&origin, Origin::Path(path) | Origin::Bytes(path, _) if rustgis_data::lidar::is_lidar_name(path)) {
+    let lidar_crs = if matches!(&origin, Origin::Path(path) | Origin::Bytes(path, _) if rustgis_data::vpc::is_cloud_path(path)) {
         lidar_crs_text(p).map(|text| super::parse_crs(s, text)).transpose()?
     } else {
         None
@@ -12845,7 +12845,7 @@ mod geodatabase_tests {
                 assert!(super::asks_link(&path), "{path:?} asks");
             }
         }
-        for path in ["a.json", "a.las", "a.laz", "a.LAZ", "a.csv", "a.kml", "a.tif", "a", "", "data.parquet/", "a.gpkg "] {
+        for path in ["a.json", "a.las", "a.laz", "a.LAZ", "a.vpc", "a.csv", "a.kml", "a.tif", "a", "", "data.parquet/", "a.gpkg "] {
             assert!(!super::asks_link(path), "{path:?} doesn't ask");
         }
     }
@@ -12854,7 +12854,7 @@ mod geodatabase_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn asks_link_follows_the_source_extensions() {
-        for ext in rustgis_data::source::EXTENSIONS.iter().filter(|e| !matches!(**e, "las" | "laz")) {
+        for ext in rustgis_data::source::EXTENSIONS.iter().filter(|e| !matches!(**e, "las" | "laz" | "vpc")) {
             assert!(super::asks_link(&format!("a.{ext}")), "{ext}");
         }
     }

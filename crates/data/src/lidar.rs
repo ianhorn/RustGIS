@@ -237,7 +237,7 @@ fn point(h: &Header, rec: &[u8]) -> Option<Point> {
 /// in longitude/latitude are kept too, and said. Refuses files over [`MAX_POINTS`] or missing
 /// records; points with a coordinate that isn't a number are counted skips.
 pub fn read<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>) -> Result<(Dataset, ReadReport)> {
-    let Cloud { ds, report, count, .. } = read_points(r, name, crs, false)?;
+    let Cloud { ds, report, count, .. } = read_points(r, name, crs, false, MAX_POINTS, true)?;
     let read = (ds.features.len() as u64).saturating_add(report.skipped as u64);
     if read < count {
         return Err(DataError::Format(format!(
@@ -256,15 +256,30 @@ pub(crate) struct Cloud {
     /// For a display sample of points held in a system other than longitude/latitude: each
     /// point's place there, in the order of the features (NaN for one with none).
     pub(crate) places: Option<Vec<Coord>>,
+    /// The coordinate system the file gave, or the override: what a list of tiles compares.
+    pub(crate) stated: Option<Crs>,
 }
 
 /// Reads a display sample, retaining the header's original point count for whole-read checks.
 pub(crate) fn read_sample<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>) -> Result<Cloud> {
-    read_points(r, name, crs, true)
+    read_points(r, name, crs, true, MAX_POINTS, true)
+}
+
+/// A display sample of one tile of a list: at most `cap` points, with no notice of the sampling,
+/// which the list says once for all its tiles.
+pub(crate) fn read_tile<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>, cap: usize) -> Result<Cloud> {
+    read_points(r, name, crs, true, cap.clamp(1, MAX_POINTS), false)
 }
 
 /// Shared decoder; only a display read may sample an oversized cloud.
-fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<Crs>, sample: bool) -> Result<Cloud> {
+fn read_points<R: Read + Seek + Send + Sync>(
+    mut r: R,
+    name: &str,
+    crs: Option<Crs>,
+    sample: bool,
+    cap: usize,
+    say_sample: bool,
+) -> Result<Cloud> {
     let mut head = vec![0u8; 375];
     r.seek(SeekFrom::Start(0))?;
     let got = read_up_to(&mut r, &mut head)?;
@@ -350,12 +365,12 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
         ds.held_in = crs.unwrap_or(Crs::LonLat);
     }
     if total == 0 {
-        return Ok(Cloud { ds, report, count: total, places: None });
+        return Ok(Cloud { ds, report, count: total, places: None, stated: crs });
     }
     // A LAZ file is decompressed point by point: past MAX_DECOMPRESSED only its first points are
     // read (and sampled), with a notice.
     let readable = if h.compressed { total.min(MAX_DECOMPRESSED) } else { total };
-    let stride = readable.div_ceil(MAX_POINTS as u64).max(1);
+    let stride = readable.div_ceil(cap as u64).max(1);
     let mut points: Vec<Point> = Vec::new();
     // The brightest colour value read (over every point decompressed, not only the sample).
     let mut brightest = 0u16;
@@ -373,7 +388,7 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
                 format!("{name}: only its first {MAX_DECOMPRESSED} of {total} points are read (use a smaller extract for the rest)"),
             ));
         }
-        let read = laz_points(&mut r, &h, &vlr.data, readable, stride, &mut points, &mut brightest)?;
+        let read = laz_points(&mut r, &h, &vlr.data, readable, stride, cap, &mut points, &mut brightest)?;
         if read < readable {
             // A damaged or cut-off file: the points before the fault, or nothing to show.
             if read == 0 {
@@ -392,7 +407,7 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
         // Where the reader is, so records read one after the other aren't sought (a seek empties a
         // buffered reader).
         let mut pos = None;
-        while i < total && points.len() < MAX_POINTS {
+        while i < total && points.len() < cap {
             if (i / stride).is_multiple_of(4096) {
                 crate::progress::step(if i == 0 { 0 } else { 4096 })?;
             }
@@ -415,7 +430,7 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
             i += stride;
         }
     }
-    if stride > 1 {
+    if stride > 1 && say_sample {
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedOverLimit,
             format!("{name}: {} of its {total} points are shown, evenly spread", points.len()),
@@ -480,7 +495,7 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
             .messages
             .extend(notes.chain(crate::io::beyond_lonlat_note(what, beyond, c).map(crate::loss::Note::from)).map(|m| m.prefixed(name)));
     }
-    Ok(Cloud { ds, report, count: total, places })
+    Ok(Cloud { ds, report, count: total, places, stated: crs })
 }
 
 fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
@@ -502,6 +517,7 @@ fn laz_points<R: Read + Seek + Send + Sync>(
     vlr: &[u8],
     count: u64,
     stride: u64,
+    cap: usize,
     out: &mut Vec<Point>,
     brightest: &mut u16,
 ) -> Result<u64> {
@@ -527,7 +543,7 @@ fn laz_points<R: Read + Seek + Send + Sync>(
             && let Some(p) = p
         {
             out.push(p);
-            if out.len() >= MAX_POINTS {
+            if out.len() >= cap {
                 // The sample is full: the rest of the points count as read.
                 return Ok(count);
             }
