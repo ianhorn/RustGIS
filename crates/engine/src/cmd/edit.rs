@@ -264,7 +264,8 @@ fn data_mut(s: &mut Session, t: Target) -> Result<&mut Dataset, String> {
 
 /// Field `name`'s index in the data of `t` ([`field_in`]).
 fn field_of(s: &Session, t: Target, name: &str) -> Result<usize, String> {
-    field_in(&data(s, t)?.fields, name)?.ok_or_else(|| format!("no field named '{name}'"))
+    field_in(&data(s, t)?.fields, name)?
+        .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{name}'")))
 }
 
 /// The field a command that changes a field's values, or the field itself, names
@@ -691,7 +692,9 @@ enum Loss {
 }
 
 impl Loss {
-    /// The loss as a preview names it; `None` for a cut that took nothing.
+    /// The loss as a preview names it; `None` for a cut that took nothing, and for a row with no
+    /// cell for the field ([`Loss::Unwritten`]): the run says that one
+    /// (`LossCode::DroppedCalculationResult`), the preview doesn't.
     fn previewed(self) -> Option<PreviewLoss> {
         Some(match self {
             Loss::Cut(Cut::None) => return None,
@@ -708,7 +711,9 @@ impl Loss {
     }
 }
 
-/// What writing a row's result into its field loses, as a Calculate Field preview says it.
+/// What writing a row's result into its field loses, as a Calculate Field preview says it. A row
+/// with no cell for the field isn't previewed as a loss, though the run says its result is left
+/// out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewLoss {
     /// A whole-number field drops the fraction.
@@ -1070,27 +1075,9 @@ pub fn table_delete_run_limit() -> usize {
     rustgis_data::memory::planned(8 << 20, 16 << 20, 1) / 512
 }
 
-/// `edit.delete` with `"table"`: deletes the `"rows"` of a standalone table, while editing is on.
-/// A table's selection is the attribute table's own, so the rows to delete come with the call.
-/// A row is a number, or a run of rows `[first, last]` (both deleted), so that a large selection
-/// (every row of a table) is sent as one run. A row named twice is deleted once; a row the table
-/// doesn't have, or a run backwards, refuses the whole call, and nothing is deleted. Runs on the
-/// desktop table worker ([`table_ahead`]): the rows named are marked in a byte a row, counted with
-/// progress and Cancel, then removed in one pass that can't be interrupted.
-fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
-    let t = write_target(s, p)?;
-    let Target::Table(_) = t else { return Err("rows are deleted from a standalone table (\"table\")".into()) };
-    editing_on(s)?;
-    let rows = match p.get("rows") {
-        None | Some(Json::Null) => return Err("rows is required: the row numbers to delete, such as [0, 3] or [[0, 9]]".into()),
-        Some(Json::Array(rows)) => rows,
-        Some(other) => return Err(format!("rows is a list of row numbers and [first, last] runs, such as [0, 3, [5, 9]], not {other}")),
-    };
-    if rows.len() > table_delete_run_limit() {
-        return Err("too many separate row ranges: delete in smaller groups; nothing was deleted".into());
-    }
-    let ds = data_mut(s, t)?;
-    let len = ds.features.len();
+/// The rows and `[first, last]` runs given to `edit.delete` as merged ascending runs, every row and
+/// run checked against a table of `len` rows first: one wrong refuses the whole call.
+fn delete_runs(rows: &[Json], len: usize) -> Result<Vec<(usize, usize)>, String> {
     let row_at = |v: &Json| -> Result<usize, String> {
         let r = v.as_u64().ok_or_else(|| format!("{v} isn't a row number: give whole numbers from 0; nothing was deleted"))?;
         usize::try_from(r)
@@ -1126,8 +1113,55 @@ fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
             _ => merged.push((first, last)),
         }
     }
+    Ok(merged)
+}
+
+/// A table's selected rows once the rows in `runs` (merged, ascending, both ends deleted) are gone:
+/// the selected rows that stay are renumbered to where they now are, and a selected row that was
+/// deleted leaves the selection, so it never points at another row.
+fn follow_deleted_rows(selection: &mut Vec<usize>, runs: &[(usize, usize)]) {
+    // The selection is ascending, so each run is passed once, with the count of rows gone so far.
+    let (mut next, mut gone) = (0usize, 0usize);
+    selection.retain_mut(|row| {
+        while let Some(&(first, last)) = runs.get(next) {
+            if last >= *row {
+                break;
+            }
+            gone += last - first + 1;
+            next += 1;
+        }
+        if runs.get(next).is_some_and(|&(first, _)| first <= *row) {
+            return false;
+        }
+        *row -= gone;
+        true
+    });
+}
+
+/// `edit.delete` with `"table"`: deletes the `"rows"` of a standalone table, while editing is on.
+/// A table's selection is the attribute table's own, so the rows to delete come with the call.
+/// A row is a number, or a run of rows `[first, last]` (both deleted), so that a large selection
+/// (every row of a table) is sent as one run. A row named twice is deleted once; a row the table
+/// doesn't have, or a run backwards, refuses the whole call, and nothing is deleted. Runs on the
+/// desktop table worker ([`table_ahead`]): the rows named are marked in a byte a row, counted with
+/// progress and Cancel, then removed in one pass that can't be interrupted.
+fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
+    let t = write_target(s, p)?;
+    let Target::Table(ti) = t else { return Err("rows are deleted from a standalone table (\"table\")".into()) };
+    editing_on(s)?;
+    let rows = match p.get("rows") {
+        None | Some(Json::Null) => return Err("rows is required: the row numbers to delete, such as [0, 3] or [[0, 9]]".into()),
+        Some(Json::Array(rows)) => rows,
+        Some(other) => return Err(format!("rows is a list of row numbers and [first, last] runs, such as [0, 3, [5, 9]], not {other}")),
+    };
+    if rows.len() > table_delete_run_limit() {
+        return Err("too many separate row ranges: delete in smaller groups; nothing was deleted".into());
+    }
+    let ds = data_mut(s, t)?;
+    let len = ds.features.len();
+    let merged = delete_runs(rows, len)?;
     let mut keep = vec![true; len];
-    for (first, last) in merged {
+    for &(first, last) in &merged {
         if let Some(marked) = keep.get_mut(first..=last) {
             marked.fill(false);
         }
@@ -1141,6 +1175,9 @@ fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
     if n > 0 {
         let mut kept = keep.into_iter();
         ds.features.retain_rows(|_| kept.next().unwrap_or(true));
+        if let Some(table) = s.project.tables.get_mut(ti) {
+            follow_deleted_rows(&mut table.selection, &merged);
+        }
     }
     // Nothing named, nothing said.
     match n {
@@ -1699,6 +1736,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // it labels with Default's field instead. A class clause naming it no longer reads, and takes
     // no features, which go on to the next class: it is kept to edit, not dropped with its text
     // symbol; a class whose clause would read its twin was turned off above.
+    // A class whose callout lines start at the deleted field loses its line setting: it can't come
+    // back. Counted before Default starts again, which clears its own (added below).
+    let mut lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
     let mut restart_note = None;
     if names_removed(&l.labels.default.field) {
         let by_text = l.labels.default.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &l.dataset).is_ok());
@@ -1706,6 +1746,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             l.labels.default.field.clear();
         } else {
             let was_on = l.labels.enabled;
+            // Starting again clears Default's line setting with the rest of its symbol, though its
+            // fields may be there still, whether or not its callouts are on: it is saved data, said
+            // in the same notice as the classes whose line started at the field (#4558).
+            if l.labels.default.callout_from.is_some() {
+                lines_gone.push(l.labels.default.name.clone());
+            }
             l.labels.restart_default(&l.dataset);
             let d = &l.labels.default;
             let on = if d.field.is_empty() { "with no field and".to_string() } else { format!("on field {} with", d.field) };
@@ -1721,6 +1767,16 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // Another class on the deleted field labels with Default's field instead, said (#1955). One
     // whose text is an expression shows the same text either way.
     let moved = l.labels.repoint_fields(&l.dataset, names_removed);
+    let lines_note = (!lines_gone.is_empty()).then(|| {
+        NoticeText::format(
+            "{layer}: deleting the field {field} removes the callout line setting of its label class(es) {classes}",
+            [
+                ("layer", l.name.clone().into()),
+                ("classes", super::items::class_names_said(&lines_gone).into()),
+                ("field", removed.clone().into()),
+            ],
+        )
+    });
     let moved_note = (!moved.is_empty()).then(|| {
         let on = match l.labels.classes.iter().find(|c| moved.contains(&c.name)).map(|c| c.field.as_str()) {
             Some(f) if !f.is_empty() => NoticeText::format("field {field}", [("field", f.to_string().into())]),
@@ -1897,6 +1953,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     .flatten()
     {
         s.notify_text(note, false);
+    }
+    if let Some(note) = lines_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = diagram_note {
         s.notify(note, false);
@@ -2255,7 +2314,15 @@ fn land_table_edit(s: &mut Session, p: &Json, command: &str) -> Option<CmdResult
             return Err("the table changed while it was edited: run the edit again".into());
         }
         let (output, answer, notices) = ahead.result?;
+        let old_len = ahead.input.features.len();
         (table.dataset.fields, table.dataset.features) = (output.fields, output.features);
+        // Rows that went take their place in the selection with them, as when the call runs live.
+        if command == "edit.delete"
+            && let Some(Json::Array(rows)) = p.get("rows")
+            && let Ok(runs) = delete_runs(rows, old_len)
+        {
+            follow_deleted_rows(&mut table.selection, &runs);
+        }
         for notice in notices {
             s.relay_notice(notice);
         }
@@ -2762,6 +2829,52 @@ fn split_op(e: &str) -> (&str, Option<char>, Option<&str>) {
 mod tests {
     use super::*;
     use rustgis_data::{Dataset, Field};
+
+    #[test]
+    fn named_field_and_table_lookup_errors_keep_their_codes() {
+        use rustgis_data::error::ErrorCode;
+        let mut s = Session::new(crate::Project::default());
+        let ds = Dataset::new("lookup", GeometryType::None, vec![Field::new("n", FieldType::Double)]);
+        let table = s.project.add_table(ds.clone());
+        let layer = s.map_mut().add_dataset(ds);
+        for target in [json!({"layer": layer}), json!({"table": table}), json!({"table": "lookup"})] {
+            let mut p = target.clone();
+            p["field"] = json!("gone");
+            let error = s.run("edit.fieldAlias", &p).unwrap_err();
+            assert_eq!(error, "[error.field-not-found] no field named 'gone'");
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+            p["field"] = json!("n");
+            p["alias"] = json!("Number");
+            let result = s.run("edit.fieldAlias", &p).unwrap();
+            assert_eq!(result["alias"], "Number");
+            // An absent or malformed field parameter isn't a failed field lookup.
+            for field in [Json::Null, json!(true)] {
+                p["field"] = field;
+                let error = s.run("edit.fieldAlias", &p).unwrap_err();
+                assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+            }
+        }
+        for (table, detail) in
+            [(json!("gone"), "no standalone table named 'gone'"), (json!(4294967295u64), "no standalone table with id 4294967295")]
+        {
+            let error = s.run("edit.fieldAlias", &json!({"table": table, "field": "n"})).unwrap_err();
+            assert_eq!(error, format!("[error.table-not-found] {detail}"));
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::TableNotFound));
+        }
+        for table in [json!(true), json!(-1), json!(1.5), json!({})] {
+            let error = s.run("edit.fieldAlias", &json!({"table": table, "field": "n"})).unwrap_err();
+            assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::TableNotFound));
+        }
+        // Ambiguous field names remain a distinct refusal, not a missing field.
+        s.map_mut()
+            .layer_mut(layer)
+            .unwrap()
+            .dataset
+            .fields
+            .extend([Field::new("Name", FieldType::Text), Field::new("NAME", FieldType::Text)]);
+        let error = s.run("edit.fieldAlias", &json!({"layer": layer, "field": "name"})).unwrap_err();
+        assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+    }
 
     /// What a tally of one write says in a preview (`WriteLosses::previewed`) is what the preview
     /// says of the same result when it holds it (`held`, then `Loss::previewed`): the two readings

@@ -129,6 +129,21 @@ fn surfaces() -> Vec<Surface> {
         let surface = Surface::new(name, vec![("ui.tab", json!({"tab": tab.clone()}))], move |a, _| a.ui.tab == tab);
         all.push(if home { surface.bare() } else { surface.whole() });
     }
+    // View with terrain on and a block cut to a box: the Terrain button's menu (a block's controls), which
+    // the sample's flat map leaves disabled. Over elevation tiles, so no DEM layer is needed.
+    let terrain = json!({"tiles": "https://example.com/{z}/{x}/{y}.png", "exaggeration": 2,
+        "block": {"extent": [-8412303, 692092, -8403954, 697691], "depth": 400}});
+    all.push(
+        Surface::new("ribbon View, terrain block", vec![("ui.tab", json!({"tab": "View"})), ("map.terrain", terrain)], |a, _| {
+            a.ui.tab == "View" && a.session.map().view.terrain.as_ref().is_some_and(|t| t.block.is_some())
+        })
+        .whole()
+        // The terrain command's own notice is not this surface's, but a refused command is: say it, then clear.
+        .then(|app, _| {
+            assert!(!app.session.notices.iter().any(|n| n.error), "the terrain surface's commands were refused");
+            app.session.notices.clear();
+        }),
+    );
     for pane in PANES {
         let commands = pane_command(pane).map(|id| vec![cities.clone(), (id, Value::Null)]).unwrap_or_default();
         all.push(Surface::new(format!("pane {pane:?}"), commands, move |a, _| a.ui.right == Some(pane)));
@@ -199,11 +214,36 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("pane Script, long script", vec![("ui.pane.script", Value::Null)], |a, _| a.ui.right == Some(RightPane::Script)));
     all.push(Surface::new("Script window", vec![("ui.script.window", json!({"detached": true}))], |a, _| a.workflow.script_window.out));
     all.push(Surface::new("table window", vec![table.clone(), ("ui.table.window", json!({"detached": true}))], |a, _| a.table.window.out));
+    all.push(Surface::new("Label Weights window", vec![("ui.labelWeights", Value::Null)], |a, _| a.ui.label_weights));
     // A right pane in a window of its own: the Symbology pane, one of the fullest.
     let symbology_out = ("ui.pane.window", json!({"pane": "Symbology", "detached": true}));
     all.push(Surface::new("Symbology window", vec![cities.clone(), symbology.clone(), symbology_out], |a, _| {
         a.ui.pane_out(RightPane::Symbology)
     }));
+    // The Symbology pane on a Shaded Relief, whose settings are sliders with a value box each (#3999), with flat-area
+    // detail on so its size row is drawn too.
+    all.push(
+        Surface::new("pane Symbology, Shaded Relief", vec![symbology.clone()], |a, _| {
+            use rustgis_engine::map::RasterRenderer;
+            // Drawn as a Shaded Relief: the active layer's own rows are the ones this surface is for.
+            let relief =
+                a.session.active_layer.and_then(|id| a.session.map().layer(id)).and_then(|l| l.raster.as_ref()).map(|r| &r.style.renderer);
+            a.ui.right == Some(RightPane::Symbology) && matches!(relief, Some(RasterRenderer::ShadedRelief { .. }))
+        })
+        .then(|app, _| {
+            use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+            // The relief alone in the map: opening the Contents list's menus at the first size selects the
+            // layers they are on, and the pane would show another layer's rows at the second.
+            app.session.map_mut().layers.clear();
+            let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+            let cells = vec![vec![0.0, 1.0, 2.0, 3.0]];
+            // A failed setup leaves the surface unreached, which the test reports, rather than panicking.
+            let Ok(dem) = Raster::new("dem", 2, 2, cells, gt, Crs::LonLat, None, ColorHint::Gray, "Float32") else { return };
+            let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(dem, "dem.tif"));
+            app.session.active_layer = Some(id);
+            let _ = app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "flats": {"amount": 0.5}}));
+        }),
+    );
     // The side-by-side view's second map in a window of its own: the map and its Attach.
     let second_map = vec![("map.new", json!({"name": "Other"})), ("ui.splitView", json!({"window": true}))];
     all.push(Surface::new("second map window", second_map, |a, _| a.ws.split_window.out && crate::splitwindow::other(a).is_some()));

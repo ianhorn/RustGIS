@@ -141,7 +141,15 @@ pub fn commands() -> Vec<C> {
         // Animation.
         C::new("animation.add", "Add Keyframe", "View › Animation", |s, p| {
             let c = s.map().center_lonlat();
-            let k = Keyframe { center: c, scale: s.scale(), seconds: f(p, "seconds").unwrap_or(2.0).clamp(0.1, 600.0) };
+            // The view's bearing and pitch too, which the animation turns and tilts between (#4497).
+            let cam = s.map().camera;
+            let k = Keyframe {
+                center: c,
+                scale: s.scale(),
+                seconds: f(p, "seconds").unwrap_or(2.0).clamp(0.1, 600.0),
+                bearing: Some(cam.bearing),
+                pitch: Some(cam.pitch),
+            };
             let m = s.map_mut();
             if m.animation.len() >= 500 {
                 return Err("an animation has at most 500 keyframes".into());
@@ -173,13 +181,16 @@ pub fn commands() -> Vec<C> {
                 return Err("exporting animations needs the desktop app".into());
             }
             let path = ps(p, "path").ok_or("path is required (a .zip of PNG frames)")?.to_string();
+            if !path.to_ascii_lowercase().ends_with(".zip") {
+                return Err("path must end in .zip (PNG frames); video and GIF aren't written by animation.export".into());
+            }
             let bytes = animation_zip(s, p)?;
             rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
             s.retain_written_notices(written);
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }).inputs(map_render_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
-        .params(r#"{"path": "*.zip", "fps"?: 1..30, "width"?, "height"?: px}"#),
+        .params(r#"{"path": "*.zip", "fps"?: 1..30, "width"?: px (64 to 1920, 640 by default), "height"?: px (64 to 1080, 400 by default)} (the map view at its current size, at each keyframe's centre, scale, bearing and pitch, is fitted into each frame, as share.exportMap does)"#),
         // Profiles.
         C::new("profile.create", "Create Profile", "View › Profile Viewing", |s, p| {
             let pts = points(p)?;
@@ -257,7 +268,7 @@ pub fn commands() -> Vec<C> {
             .read_ahead("Chart a Layer", false, |s, p, _| Ok(super::info_chart::chart_ahead(s, p).into()))
             .roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer"?: name|id (default: the active layer), "group": the field with a bar per value, "statistic"?: "count"|"sum"|"mean"|"min"|"max" (default: count), "field"?: the numeric field the statistic is of (needed unless it counts; of fields of one name, the first, as "group"), "scope"?: "layer" (the whole layer, the default) | "view" (only the features in view), "bars"?: the most bars, 1 to 100 (default 20)} → {layer, layerId, group, field (null for a count), statistic, scope, extent ([minLon, minLat, maxLon, maxLat] of the view read, null for the whole layer), features (those read: the ones the layer's definition query keeps, in the scope; every one in the scope when the query doesn't read, said in a notice), bars: [{label, value}] (the largest first; with more values than "bars", the first "bars" - 1 and then an "Other" bar for the rest, last even when it is larger; "(blank)" for no value), noNumber (features with no number in the field, left out and said in a notice), outOfRange (bars whose statistic is past a number's range, left out and said in a notice)}"#),
+            .params(r#"{"layer"?: name|id (default: the active layer), "form"?: "bar" (default) | "scatter" (requires numeric x and y, no group, statistic, field or bars), "x"?: horizontal field, "y"?: vertical field, "group"?: required for bars, the field with a bar per value (refused, with the way out, when it has more distinct values than this computer can tally), "statistic"?: "count"|"sum"|"mean"|"min"|"max" (default: count), "field"?: the numeric field the statistic is of (needed unless it counts; of fields of one name, the first, as "group"), "scope"?: "layer" (the whole layer, the default) | "view" (only the features in view), "bars"?: the most bars, 1 to 100 (default 20)} → scatter: {layer, layerId, form, x, y, scope, extent, features, points: up to 4096 finite [x,y] pairs, skipped: rows without a finite pair}, bars: {layer, layerId, group, field (null for a count), statistic, scope, extent ([minLon, minLat, maxLon, maxLat] of the view read, null for the whole layer), features (those read: the ones the layer's definition query keeps, in the scope; every one in the scope when the query doesn't read, said in a notice), bars: [{label, value}] (the largest first; with more values than "bars", the first "bars" - 1 and then an "Other" bar for the rest, last even when it is larger; "(blank)" for no value), noNumber (features with no number in the field, left out and said in a notice), outOfRange (bars whose statistic is past a number's range, left out and said in a notice)}"#),
         C::new("info.diagnostics", "Diagnostic Monitor", "Help › Performance", |s, _| Ok(diagnostics(s))).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // Offline areas.
         C::new("offline.download", "Download Map", "Data › Offline", offline_download).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -659,16 +670,31 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
         return Err(format!("the animation would have {count} frames at {w:.0} × {h:.0}; lower the fps, the durations or the size"));
     }
     let saved = s.map().camera;
-    let saved_size = s.view_size;
-    s.view_size = (w, h);
+    // Each frame is the map view at its current size, at the keyframe's centre, scale, bearing
+    // and pitch, fitted
+    // into the frame (as an exported map is: `share::map_png_unsaid`), not the middle of the view
+    // at the keyframe's scale (#4225).
     let mut frames = Vec::new();
     let mut n = 0;
-    let mut render = |s: &mut Session, c: Coord, scale: f64| -> Result<(), String> {
+    // The least of the view's width and height a frame holds, where the fit would zoom out past
+    // the map's farthest zoom (`Camera::clamp`), which holds the frame to the middle of the view:
+    // said once. Each side apart, as a frame of another shape is cut on one side only.
+    let (vw, vh) = s.view_size;
+    let fit = (vw / w).max(vh / h);
+    let (mut least_wide, mut least_high) = (1.0f64, 1.0f64);
+    let mut render = |s: &mut Session, c: Coord, scale: f64, (bearing, pitch): (f64, f64)| -> Result<(), String> {
         let m = s.map_mut();
         if let Some(mc) = m.to_map(c) {
             m.camera.center = mc;
         }
         m.set_scale(scale);
+        m.camera.set_bearing(bearing);
+        m.camera.set_pitch(pitch);
+        if m.camera.res * fit > rustgis_map::camera::MAX_RES {
+            let held = |frame: f64, view: f64| frame * rustgis_map::camera::MAX_RES / (view * m.camera.res);
+            least_wide = least_wide.min(held(w, vw));
+            least_high = least_high.min(held(h, vh));
+        }
         let png = super::share::map_png_unsaid(s, Some(w), Some(h), Some(96.0))?;
         n += 1;
         frames.push((format!("frame_{n:04}.png"), png));
@@ -686,7 +712,10 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
                 let e = t * t * (3.0 - 2.0 * t);
                 let c = Coord::new(a.center.x + (b2.center.x - a.center.x) * e, a.center.y + (b2.center.y - a.center.y) * e);
                 let sc = rustgis_map::camera::scale_between(a.scale, b2.scale, e);
-                if let Err(e) = render(s, c, sc) {
+                // Bearing and pitch eased as the centre is; a keyframe saved without them keeps
+                // the camera's (#4497).
+                let turn = Keyframe::turn_between(a, b2, e, (saved.bearing, saved.pitch));
+                if let Err(e) = render(s, c, sc, turn) {
                     result = Err(e);
                     break 'frames;
                 }
@@ -695,13 +724,28 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
         if result.is_ok()
             && let Some(last) = keys.last()
         {
-            result = render(s, last.center, last.scale);
+            result = render(s, last.center, last.scale, Keyframe::turn_between(last, last, 1.0, (saved.bearing, saved.pitch)));
         }
         result
     });
     s.map_mut().camera = saved;
-    s.view_size = saved_size;
     result?;
+    // Rounded down, so a side held all but a sliver doesn't read 100%.
+    let cut: Vec<String> = [(least_wide, "width"), (least_high, "height")]
+        .into_iter()
+        .filter(|(held, _)| *held < 1.0)
+        .map(|(held, side)| format!("{:.0}% of its {side}", (held * 100.0).floor()))
+        .collect();
+    if !cut.is_empty() {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedViewExtent,
+            format!(
+            "The animation: the map can't zoom out far enough to fit the view into {w:.0} × {h:.0} frames at every keyframe, so some frames show only the middle of the view, as little as {}",
+                cut.join(" and ")
+            )
+            .into(),
+        );
+    }
     rustgis_data::zip::write(&frames)
 }
 
@@ -741,7 +785,9 @@ fn infographic(s: &mut Session, p: &Value) -> CmdResult {
     // A layer's id, or its id as text, reads as its name (#3509); a name the map lacks still
     // gives no cards, but an id it lacks is refused.
     let only = match (super::given_layer(s.map(), p, "layer"), ps(p, "layer")) {
-        (Some(Err(_)), Some(name)) if name.parse::<u32>().is_ok() => return Err(format!("no layer with id {name}")),
+        (Some(Err(_)), Some(name)) if name.parse::<u32>().is_ok() => {
+            return Err(rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer with id {name}")));
+        }
         (Some(Err(_)), Some(name)) => Some(name.to_string()),
         (found, _) => found.transpose()?.map(|l| l.name.clone()),
     };

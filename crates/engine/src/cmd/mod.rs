@@ -63,13 +63,16 @@ pub mod service;
 pub mod service_added;
 pub mod share;
 pub mod sharing;
+pub mod shown;
 mod similar;
 pub mod sources;
 pub mod sql;
 pub mod stac;
 pub mod stac_area;
 pub mod stac_bands;
+pub mod stac_download;
 pub mod surface;
+pub mod symbology_copy;
 pub mod table_stats;
 pub(crate) mod terrain_blocks;
 pub mod tile_export;
@@ -85,6 +88,7 @@ pub mod zarr;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use rustgis_data::error::ErrorCode;
 use serde_json::Value;
 
 use crate::{CommandSpec, Session};
@@ -108,6 +112,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(diagram::commands());
     v.extend(group::commands());
     v.extend(layer_copy::commands());
+    v.extend(symbology_copy::commands());
     v.extend(raster::commands());
     v.extend(relief_presets::commands());
     v.extend(repair::commands());
@@ -145,6 +150,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(stac::commands());
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
+    v.extend(stac_download::commands());
     v.extend(portals::commands());
     v.extend(catalogs::commands());
     v.extend(webdata::commands());
@@ -172,6 +178,13 @@ pub fn spec(id: &str) -> Option<&'static CommandSpec> {
         .get(id)
 }
 
+/// A required parameter that its parser could not read. Null is supplied input too;
+/// choosing the code from the original value avoids calling a wrong type missing.
+pub(crate) fn required_parameter(p: &Value, key: &str, detail: &str) -> String {
+    let code = if p.get(key).is_none() { ErrorCode::MissingParameter } else { ErrorCode::InvalidParameter };
+    code.message(detail)
+}
+
 /// Parse a user-supplied CRS and report an explicit WKT compatibility choice, or a shift its WKT
 /// gives that isn't applied.
 pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::raster::Crs, String> {
@@ -189,7 +202,7 @@ pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::ras
 pub(crate) fn within(key: &str, of: &str, text: &str, limit: usize) -> Result<String, String> {
     let n = text.chars().count();
     if n > limit {
-        return Err(format!("{key} is {n} characters: {of} takes at most {limit}"));
+        return Err(ErrorCode::InvalidParameter.message(format!("{key} is {n} characters: {of} takes at most {limit}")));
     }
     Ok(text.to_string())
 }
@@ -204,7 +217,7 @@ pub(crate) fn name_given(p: &Value, of: &str, max: usize) -> Result<Option<Strin
 /// many there are and how many `of` takes, rather than the rest dropped without a word (#1888).
 pub(crate) fn at_most<T>(key: &str, of: &str, items: &[T], limit: usize) -> Result<(), String> {
     if items.len() > limit {
-        return Err(format!("{key} has {} entries: {of} takes at most {limit}", items.len()));
+        return Err(ErrorCode::InvalidParameter.message(format!("{key} has {} entries: {of} takes at most {limit}", items.len())));
     }
     Ok(())
 }
@@ -238,8 +251,8 @@ pub(crate) fn opaque_color(p: &Value, k: &str) -> Result<Option<Option<rustgis_m
             .filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(rustgis_map::Rgba::from_hex)
             .map(|rgba| Some(Some(rgba)))
-            .ok_or_else(|| format!("{k} must be \"#RRGGBB\" (opaque), not '{c}'")),
-        Some(_) => Err(format!("{k} must be \"#RRGGBB\" or null")),
+            .ok_or_else(|| ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" (opaque), not '{c}'"))),
+        Some(_) => Err(ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" or null"))),
     }
 }
 
@@ -261,7 +274,7 @@ pub(crate) fn uint(p: &Value, k: &str) -> Option<u64> {
 /// `layout.move`, and gives where it went. A move to where the item is changes nothing and leaves
 /// no undo step.
 pub(crate) fn move_item<T>(s: &mut Session, items: impl Fn(&mut Session) -> &mut Vec<T>, from: usize, p: &Value) -> Result<usize, String> {
-    let to = uint(p, "to").ok_or("to is required (an index)")?;
+    let to = uint(p, "to").ok_or_else(|| required_parameter(p, "to", "to is required (an index)"))?;
     let v = items(s);
     if from >= v.len() {
         return Err("no such item".into());
@@ -295,18 +308,7 @@ pub(crate) fn numbered(base: &str, taken: impl Fn(&str) -> bool) -> String {
     numbered_within(base, MAX_NAME, taken)
 }
 
-/// [`numbered`] for names kept to `max` characters.
-pub(crate) fn numbered_within(base: &str, max: usize, taken: impl Fn(&str) -> bool) -> String {
-    let base: String = base.chars().take(max).collect();
-    let mut name = base.clone();
-    let mut k = 1u64;
-    while taken(&name) {
-        k += 1;
-        let suffix = format!(" {k}");
-        name = base.chars().take(max.saturating_sub(suffix.len())).chain(suffix.chars()).collect();
-    }
-    name
-}
+pub(crate) use rustgis_map::layout::numbered_within;
 
 /// [`numbered_within`] for an item's name, with the notice to give when the number that tells it
 /// apart cuts the name. It is the same notice `task.new` gives (#1888). `command` is the command's
@@ -549,10 +551,15 @@ pub(crate) fn take_unread_bools() -> Option<String> {
     Some(format!("Not read as true or false: {} (a true/false parameter takes true, false, yes, no, on, off, 1 or 0)", list.join(", ")))
 }
 
+/// Shared absence reported by layer conditions before command execution.
+pub(crate) const NO_ACTIVE_LAYER: &str = "select a layer in the Layers pane first";
+pub(crate) const NO_ACTIVE_RASTER: &str = "select a raster layer in the Layers pane first";
+pub(crate) const NO_ACTIVE_POLYGONS: &str = "select a layer containing polygons in the Layers pane first";
+
 pub(crate) fn need_layer(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(_) => None,
-        None => Some("select a layer in the Layers pane first"),
+        None => Some(NO_ACTIVE_LAYER),
     }
 }
 
@@ -567,8 +574,29 @@ pub(crate) fn need_feature_layer(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if !l.is_raster() => None,
         Some(_) => Some("this works on feature layers, not rasters"),
-        None => Some("select a layer in the Layers pane first"),
+        None => Some(NO_ACTIVE_LAYER),
     }
+}
+
+/// A feature (vector) layer is active, or the command is given a standalone table as its `layer` (it
+/// refuses it, saying why: [`table_given_as_layer`]).
+pub(crate) fn need_feature_layer_or_table(s: &Session) -> Option<&'static str> {
+    if s.condition_table.is_some() { None } else { need_feature_layer(s) }
+}
+
+/// The standalone table, as its position among the project's tables, that `p["layer"]` names where
+/// no layer has that name or id. `None` when it names a layer, or nothing at all.
+pub(crate) fn table_given_as_layer(s: &Session, p: &Value) -> Option<usize> {
+    let Some(Value::String(name)) = p.get("layer") else { return None };
+    if given_layer(s.map(), p, "layer").is_some_and(|l| l.is_ok()) {
+        return None;
+    }
+    crate::project::find_table(&s.project.tables, name)
+}
+
+/// The map has layers, or the project has a standalone table (Select By Attributes takes either).
+pub(crate) fn need_layers_or_tables(s: &Session) -> Option<&'static str> {
+    if s.map().layers.is_empty() && s.project.tables.is_empty() { Some("the map has no layers or tables") } else { None }
 }
 
 pub(crate) fn need_layers(s: &Session) -> Option<&'static str> {
@@ -593,6 +621,15 @@ pub(crate) fn map_is_empty(s: &Session) -> bool {
 
 pub(crate) fn need_selection(s: &Session) -> Option<&'static str> {
     if s.map().selection_count() == 0 { Some("nothing is selected") } else { None }
+}
+
+/// Something is selected: features of a layer, or rows of a standalone table.
+pub(crate) fn need_any_selection(s: &Session) -> Option<&'static str> {
+    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) {
+        Some("nothing is selected")
+    } else {
+        None
+    }
 }
 
 /// Borrowed executor selectors for a known ordered map activation. Project data is never cloned.
@@ -641,9 +678,10 @@ impl<'a> InputContext<'a> {
         let map = self.map();
         match given_layer(map, p, "layer") {
             Some(layer) => layer.map(|l| l.id),
-            None => {
-                self.active_layer.filter(|id| map.layer(*id).is_some()).ok_or_else(|| "select a layer in the Layers pane first".to_string())
-            }
+            None => self
+                .active_layer
+                .filter(|id| map.layer(*id).is_some())
+                .ok_or_else(|| rustgis_data::error::ErrorCode::NoActiveLayer.message(NO_ACTIVE_LAYER)),
         }
     }
     /// Uses the original raw selection fields, including their behavior after map activation.
@@ -656,13 +694,15 @@ impl<'a> InputContext<'a> {
 /// [`InputContext::layer_id`] reads `layer` (#3509); `None` when `key` gives neither.
 pub(crate) fn given_layer<'a>(map: &'a rustgis_map::Map, p: &Value, key: &str) -> Option<Result<&'a rustgis_map::Layer, String>> {
     Some(match p.get(key)? {
-        Value::Number(n) => {
-            n.as_u64().and_then(|n| u32::try_from(n).ok()).and_then(|id| map.layer(id)).ok_or_else(|| format!("no layer with id {n}"))
-        }
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(|id| map.layer(id))
+            .ok_or_else(|| rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer with id {n}"))),
         Value::String(s) => map
             .layer_by_name(s)
             .or_else(|| s.parse::<u32>().ok().and_then(|id| map.layer(id)))
-            .ok_or_else(|| format!("no layer named '{s}'")),
+            .ok_or_else(|| rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer named '{s}'"))),
         _ => return None,
     })
 }

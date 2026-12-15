@@ -8,7 +8,7 @@ use rustgis_geom::{Coord, Extent};
 use rustgis_map::PopupMode;
 use serde_json::{Value, json};
 
-use super::{f, need_layer, need_layers, need_selection, ps};
+use super::{f, need_any_selection, need_layer, need_layers_or_tables, need_selection, ps};
 use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
@@ -19,8 +19,8 @@ pub fn commands() -> Vec<C> {
     let mut commands = vec![
         C::new("select.byAttributes", "Select By Attributes", "Home › Selection", by_attributes).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
-            .when(need_layers)
-            .params(r#"{"layer"?, "where": sql, "mode"?: "new"|"add"|"remove"|"subset"} → {selected: the layer's features selected once the mode is applied, matched: the drawn features the clause matched (the rows the mode is applied to)}"#),
+            .when(need_layers_or_tables)
+            .params(r#"{"layer"?: name|id (a layer, else a standalone table of that name), "table"?: name|id (a standalone table, instead of a layer: its rows are selected, in memory only, and Summary Statistics, XY Table To Point and the other tools that take its name use only them), "where": sql, "mode"?: "new"|"add"|"remove"|"subset"} → {selected: the layer's features (a table's rows) selected once the mode is applied, matched: the drawn features (a table's rows) the clause matched (the rows the mode is applied to)}"#),
         C::new("select.byRect", "Select (rectangle)", "Home › Selection", by_rect).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"minLon", "minLat", "maxLon", "maxLat", "mode"?: "new"|"add"|"remove"}"#),
@@ -46,10 +46,14 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?, "rows": [number], "mode"?}"#),
         C::new("select.clear", "Clear", "Home › Selection", |s, _| {
             clear(s);
+            // The rows selected in standalone tables go with the features selected in layers.
+            for t in &mut s.project.tables {
+                t.selection.clear();
+            }
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
-        .when(need_selection),
+        .when(need_any_selection),
         C::new("select.all", "Select All", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
             let n = s.map().layer(id).map(|l| l.dataset.features.len()).unwrap_or(0);
@@ -60,14 +64,15 @@ pub fn commands() -> Vec<C> {
         C::new("select.switch", "Switch Selection", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
             let l = s.map().layer(id).ok_or("no layer")?;
-            let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| !l.selection.contains(r)).collect();
+            let selected = l.selection_mask();
+            let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| selected.get(*r) != Some(&true)).collect();
             set(s, id, rows, Mode::New);
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
         .when(need_layer),
         C::new("select.zoomTo", "Zoom To Selection", "Home › Selection", |s, _| {
             let ids: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty()).map(|l| l.id).collect();
-            if s.zoom_to_layers(&ids, rustgis_map::ExtentOf::Selected).is_none() {
+            if s.zoom_to_layers_at_point_scale(&ids, rustgis_map::ExtentOf::Selected).is_none() {
                 return Err("nothing with a shape is selected".into());
             }
             Ok(Value::Null)
@@ -115,8 +120,8 @@ pub enum Mode {
     Subset,
 }
 
-fn mode(p: &Value) -> Mode {
-    match ps(p, "mode").unwrap_or("new").to_ascii_lowercase().as_str() {
+pub(super) fn mode(p: &Value) -> Mode {
+    match ps(p, "mode").unwrap_or("new").trim().to_ascii_lowercase().as_str() {
         "add" => Mode::Add,
         "remove" => Mode::Remove,
         "subset" => Mode::Subset,
@@ -176,7 +181,62 @@ fn apply(s: &mut Session, id: u32, rows: Vec<usize>, m: Mode) {
     l.normalize_selection();
 }
 
+/// The standalone table `p` names, as its position among the project's tables: `"table"`, or a
+/// `"layer"` that is no layer of the map but the name of a table (a layer of that name wins, as
+/// it does where tools find their inputs). `None` when it names a layer, or nothing at all.
+fn named_table(s: &Session, p: &Value) -> Result<Option<usize>, String> {
+    if p.get("table").is_some_and(|t| !t.is_null()) {
+        if p.get("layer").is_some_and(|l| !l.is_null()) {
+            return Err("give a layer or a standalone table (\"table\"), not both".into());
+        }
+        return s.table_index(p).map(Some);
+    }
+    if let Some(i) = super::table_given_as_layer(s, p) {
+        return Ok(Some(i));
+    }
+    match super::given_layer(s.map(), p, "layer") {
+        Some(Err(why)) => match p.get("layer") {
+            Some(Value::String(name)) => Err(format!("no layer or table named '{name}'")),
+            _ => Err(why),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Selects rows of a standalone table by a where clause: the same engine and modes as a layer's,
+/// kept in memory with the table, and undone and redone with the project. A table has no
+/// definition query, time window or display filters, so every row is a candidate.
+fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
+    let w = ps(p, "where").ok_or("where is required")?;
+    let table = s.project.tables.get(i).ok_or("no such table")?;
+    let rows = rustgis_data::query::select(w, &table.dataset)?;
+    let applied = rows.len();
+    s.selection_intent = s.selection_intent.max(s.selection_epoch());
+    let table = s.project.tables.get_mut(i).ok_or("no such table")?;
+    let n = table.dataset.features.len();
+    match mode(p) {
+        Mode::New => table.selection = rows,
+        Mode::Add => table.selection.extend(rows),
+        Mode::Remove | Mode::Subset => {
+            let rows: std::collections::HashSet<usize> = rows.into_iter().collect();
+            let keep = mode(p) == Mode::Subset;
+            table.selection.retain(|r| rows.contains(r) == keep);
+        }
+    }
+    table.selection.retain(|r| *r < n);
+    table.selection.sort_unstable();
+    table.selection.dedup();
+    let selected = table.selection.len();
+    let name = table.dataset.name.clone();
+    // A template, so a translated interface says it in its language; the table's name stays literal.
+    s.notify_text(NoticeText::format("{n} rows selected in {name}", [("n", selected.to_string().into()), ("name", name.into())]), false);
+    Ok(json!({"selected": selected, "matched": applied}))
+}
+
 fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
+    if let Some(i) = named_table(s, p)? {
+        return table_by_attributes(s, i, p);
+    }
     let id = s.layer_id(p)?;
     let w = ps(p, "where").ok_or("where is required")?;
     // As every selection tool, only the features drawn: the definition query, time window and
@@ -203,6 +263,7 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     // Hidden matches the selection holds (Add or Remove leave one selected before it was hidden)
     // aren't counted as "aren't selected".
     let unselected = hidden.iter().filter(|r| layer.selection.binary_search(r).is_err()).count();
+    let searched = layer.is_streamed().then(|| (layer.dataset.features.len() as u64, layer.feature_count()));
     // Templates, so a translated interface says them in its language (the CLI keeps English).
     s.notify_text(NoticeText::format("{n} features selected", [("n", selected.to_string().into())]), false);
     if unselected > 0 {
@@ -213,6 +274,26 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
             ),
             false,
         );
+    }
+    // A layer read in place holds only the part read for the view, and that is all the clause was
+    // tried on: "0 selected" would read as "none match" (#4498). The unread part is said, with
+    // the way to search it.
+    match searched {
+        Some((read, Some(total))) if total > read => s.notify_text(
+            NoticeText::format(
+                "Only the {read} of the layer's {total} features read for the view were searched: Load All Features (layer.loadAll) to search them all",
+                [("read", read.to_string().into()), ("total", total.to_string().into())],
+            ),
+            false,
+        ),
+        Some((read, None)) => s.notify_text(
+            NoticeText::format(
+                "{read} features read for the view were searched; the layer's total isn't known, so there may be more: Load All Features (layer.loadAll) to search them all",
+                [("read", read.to_string().into())],
+            ),
+            false,
+        ),
+        _ => {}
     }
     Ok(json!({"selected": selected, "matched": applied}))
 }
@@ -746,7 +827,9 @@ fn tile_features(
         if !data || !t.draws() || t.opacity <= 0.0 || !keep(i) {
             continue;
         }
-        let picked = draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit - out.len());
+        // Its tiles read under the open guard the layer kept, as when it is drawn (#4005).
+        let picked =
+            t.open_guard.with(|| draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit - out.len()));
         for p in &picked {
             let attrs: serde_json::Map<String, Value> = p
                 .props
@@ -938,6 +1021,24 @@ mod tests {
             let other_after: Vec<usize> = if mode == "new" { vec![] } else { vec![0] };
             assert_eq!(selected(&s, other), other_after, "{mode} {where_}");
         }
+    }
+
+    #[test]
+    fn switch_selection_selects_exactly_the_rest() {
+        let (mut s, first, second) = fixture();
+        // Out of order and past the end, as the selection may be before it is put in order.
+        s.map_mut().layer_mut(first).unwrap().selection = vec![3, 1, 9];
+        s.map_mut().layer_mut(second).unwrap().selection = vec![0];
+        s.run("select.switch", &json!({"layer": first})).unwrap();
+        assert_eq!(selected(&s, first), [0, 2, 4]);
+        assert!(selected(&s, second).is_empty(), "a new selection clears the other layers");
+        s.run("select.switch", &json!({"layer": first})).unwrap();
+        assert_eq!(selected(&s, first), [1, 3]);
+        s.map_mut().layer_mut(first).unwrap().selection.clear();
+        s.run("select.switch", &json!({"layer": first})).unwrap();
+        assert_eq!(selected(&s, first), [0, 1, 2, 3, 4]);
+        s.run("select.switch", &json!({"layer": first})).unwrap();
+        assert!(selected(&s, first).is_empty());
     }
 
     #[test]

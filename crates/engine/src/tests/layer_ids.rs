@@ -4,7 +4,7 @@
 use super::*;
 
 /// The sample world with the sample elevation raster added, and that raster's id as added.
-fn with_dem() -> (Session, u32) {
+pub(super) fn with_dem() -> (Session, u32) {
     let mut s = world();
     let added = s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
     let id = added["layer"].as_u64().unwrap() as u32;
@@ -70,6 +70,14 @@ fn a_map_series_takes_its_index_layer_by_id() {
 #[test]
 fn a_report_takes_its_layer_by_id() {
     let [named, by_id] = by_name_and_id(countries, &[], "report.new", json!({"name": "Atlas", "fields": ["name"]}));
+    assert_eq!(named["reports"][0]["layer"], "Countries");
+    assert_eq!(named, by_id);
+}
+
+#[test]
+fn a_report_is_moved_to_a_layer_given_by_id() {
+    let report = [("report.new", json!({"name": "Atlas", "layer": "Cities", "fields": ["name"]}))];
+    let [named, by_id] = by_name_and_id(countries, &report, "report.update", json!({}));
     assert_eq!(named["reports"][0]["layer"], "Countries");
     assert_eq!(named, by_id);
 }

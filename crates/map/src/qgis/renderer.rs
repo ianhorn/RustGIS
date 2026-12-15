@@ -7,9 +7,10 @@
 use std::collections::BTreeMap;
 
 use roxmltree::Node;
+use rustgis_data::loss::LossCode;
 
 use super::symbol::{self, Converted};
-use super::{NoteKind, QGIS_SCALE, Report, Style, child, expr, has_effect, two_places};
+use super::{NoteKind, QGIS_SCALE, Report, Style, child, expr, two_places};
 use crate::color::Ramp;
 use crate::symbol_by::SymbolBy;
 use crate::symbology::{ClassMethod, LineStroke, Renderer, Symbol};
@@ -26,42 +27,11 @@ pub(super) fn reference_scale(r: Node) -> Option<f64> {
 /// scale and symbol levels.
 pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     read_depth(r, layer, style, report, 0);
-    // Symbol levels reach lines' strokes and points' marks; a polygon's fill symbols are drawn
-    // feature by feature still, which differs only where their layers (in one symbol or across
-    // classes) are at more than one pass (0 where they have none, as QGIS reads it).
-    // Only symbols something draws count: not one only switched-off classes or rules refer to, nor
-    // one nothing refers to.
-    let refs = |on: bool| -> std::collections::BTreeSet<&str> {
-        r.descendants()
-            .filter(|n| matches!(n.tag_name().name(), "category" | "range" | "rule"))
-            // A category or range switched off, or a rule inactive (itself or a rule above it).
-            .filter(|n| {
-                let drawn = n.attribute("render") != Some("false")
-                    && !n.ancestors().any(|a| a.has_tag_name("rule") && a.attribute("active") == Some("0"));
-                drawn == on
-            })
-            .filter_map(|n| n.attribute("symbol"))
-            .collect()
-    };
-    let (drawn, off) = (refs(true), refs(false));
-    let passes: std::collections::BTreeSet<u32> = r
-        .descendants()
-        // The renderer's own symbols (not one nested in a layer, as a geometry generator's).
-        .filter(|n| n.has_tag_name("symbol") && n.attribute("type") == Some("fill"))
-        .filter(|n| n.parent().is_some_and(|p| p.has_tag_name("symbols")))
-        // Where classes or rules refer to symbols, only those drawn count (not one no class uses);
-        // a single symbol's renderer refers to none, and its symbol counts.
-        .filter(|n| (drawn.is_empty() && off.is_empty()) || n.attribute("name").is_some_and(|name| drawn.contains(name)))
-        .flat_map(|s| s.children().filter(|l| l.has_tag_name("layer") && l.attribute("enabled") != Some("0")))
-        .map(|l| l.attribute("pass").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0))
-        .collect();
-    if style.stroke_levels == Some(true) && passes.len() > 1 {
-        report.lost(
-            layer,
-            NoteKind::Approximated,
-            rustgis_data::loss::LossCode::ApproximatedLevels,
-            "symbol levels of polygon fills: each feature's fills drawn together, one feature after another",
-        );
+    // A renderer read (a heat map's too) sets the layer's shadow and glow, to none where QGIS
+    // draws no effect.
+    if style.renderer.is_some() || style.heat.is_some() {
+        style.shadow.get_or_insert(None);
+        style.glow.get_or_insert(None);
     }
     // Classes switched off are kept only where they matter: in a point cluster or displacement
     // renderer, which leaves them out of its groups. Elsewhere a switched-off class draws
@@ -101,8 +71,13 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
             report.approximated(layer, order_by);
         }
     }
-    if has_effect(r) {
-        report.skipped(layer, "draw effects (shadows, glows, blurs and the like)");
+    // The renderer's own effect is the layer's, drawn under all of it as QGIS draws it; a wrapper's
+    // wins over the one inside it, read after: how the one inside would be drawn isn't said.
+    let had = (style.shadow.flatten().is_some(), style.glow.flatten().is_some());
+    if let Some(fx) = super::effects::read_taking(r, reference, layer, report, (!had.0, !had.1))
+        && take_effects(style, fx)
+    {
+        super::effects::dropped(report, layer, "a shadow or glow of the renderer inside another renderer that has its own");
     }
     // The symbols the renderer names, by name.
     let symbols: BTreeMap<String, Node> = child(r, "symbols")
@@ -119,8 +94,13 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     let turned = symbols.values().any(|n| symbol::turns_by_field(*n));
     // Every symbol's data-defined expressions: the first that has any are the layer's.
     let by: std::cell::RefCell<Vec<SymbolBy>> = std::cell::RefCell::new(Vec::new());
+    // Every symbol layer's shadows and glows.
+    let effects: std::cell::RefCell<Vec<super::effects::Effects>> = std::cell::RefCell::new(Vec::new());
     let read = |n: Node, report: &mut Report| {
         let c = symbol::read(n, reference, turned, levels, layer, report);
+        if let Ok(mut all) = effects.try_borrow_mut() {
+            all.extend(c.effects.iter().copied());
+        }
         if let (Some(r), Ok(mut had)) = (&c.rotation, rotation.try_borrow_mut())
             && *had.get_or_insert_with(|| r.clone()) != *r
         {
@@ -140,15 +120,9 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
             let Some(c) = sym(Some("0"), report).or_else(|| symbols.values().next().map(|n| read(*n, report))) else {
                 return;
             };
-            style.line_strokes = Some(if c.stacked() { c.strokes.clone() } else { Vec::new() });
-            style.fill_layers = Some(c.fills.clone());
-            style.renderer = Some(Renderer::Single(c.symbol));
+            single(style, &c);
         }
-        "nullSymbol" => {
-            style.renderer = Some(Renderer::Single(symbol::hidden()));
-            style.line_strokes = Some(Vec::new());
-            style.fill_layers = Some(Vec::new());
-        }
+        "nullSymbol" => nothing_drawn(style),
         "categorizedSymbol" => categorized(r, layer, style, report, &sym),
         "graduatedSymbol" => graduated(r, layer, style, report, &sym),
         "RuleRenderer" => rules(r, layer, style, report, &sym),
@@ -157,7 +131,10 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
             if let Some(inner) = child(r, "renderer-v2").filter(|_| depth < 8) {
                 read_depth(inner, layer, style, report, depth + 1);
             }
-            grouping(r, kind, layer, style, report);
+            // Around a renderer that draws no point, QGIS groups none: nor does RustGIS.
+            if !style.draws_nothing {
+                grouping(r, kind, layer, style, report);
+            }
         }
         "invertedPolygonRenderer" | "mergedFeatureRenderer" => {
             report.approximated(layer, format!("its {} renderer, drawn by the renderer inside it", wrapper_name(kind)));
@@ -168,6 +145,13 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
         "heatmapRenderer" => heatmap(r, layer, style, report),
         other => report.skipped(layer, format!("its {other} renderer")),
     }
+    // Those of the symbols the renderer keeps, where it set them; else every symbol's read.
+    let read_all = effects.try_borrow_mut().map(|mut all| std::mem::take(&mut *all)).unwrap_or_default();
+    let effects = match style.kept_effects.take() {
+        Some(kept) => kept.into_iter().map(|(shadow, glow)| super::effects::Effects { shadow, glow }).collect(),
+        None => read_all,
+    };
+    symbol_effects(&effects, layer, style, report);
     // A renderer read here (not by the one inside a wrapper) says whether its markers turn.
     let wrapper = matches!(kind, "pointCluster" | "pointDisplacement" | "invertedPolygonRenderer" | "mergedFeatureRenderer");
     if style.renderer.is_some() && !wrapper {
@@ -190,6 +174,69 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
             }
         };
         style.symbol_by = Some(one);
+        // Its polygons' outlines: one level for the layer. With every kept class's outline at its
+        // top fill's pass, each is drawn with that fill; else all at the highest any class sets.
+        let all = std::mem::take(&mut style.outlines);
+        let level = if all.iter().all(|o| o.pass == o.top) { None } else { all.iter().map(|o| o.pass).max() };
+        if let Some(l) = level
+            && all.iter().any(|o| o.pass != l)
+        {
+            report.lost(
+                layer,
+                NoteKind::Approximated,
+                LossCode::ApproximatedLevels,
+                format!("polygon outlines at different symbol levels in its classes, all drawn at level {l}"),
+            );
+        }
+        style.fill_outline_level = Some(level);
+    }
+}
+
+/// Gives `style` the shadow and the glow of `fx` it hasn't one of yet: renderers are read outermost
+/// first, so a wrapper's shadow wins over the one inside it. Whether `fx` had one `style` already
+/// had.
+fn take_effects(style: &mut Style, fx: super::effects::Effects) -> bool {
+    let mut lost = false;
+    if let Some(sh) = fx.shadow {
+        match style.shadow {
+            Some(Some(_)) => lost = true,
+            _ => style.shadow = Some(Some(sh)),
+        }
+    }
+    if let Some(g) = fx.glow {
+        match style.glow {
+            Some(Some(_)) => lost = true,
+            _ => style.glow = Some(Some(g)),
+        }
+    }
+    lost
+}
+
+/// Its symbol layers' shadows and glows (`all`) as the layer's, where the renderer gave it none: the
+/// first of each, drawn under the whole layer rather than under each feature's symbol layer in
+/// turn, as QGIS draws it. Different ones, or ones besides the renderer's, are noted.
+fn symbol_effects(all: &[super::effects::Effects], layer: &str, style: &mut Style, report: &mut Report) {
+    if all.is_empty() {
+        return;
+    }
+    let shadow = all.iter().find_map(|f| f.shadow);
+    let glow = all.iter().find_map(|f| f.glow);
+    let had = (style.shadow.flatten().is_some(), style.glow.flatten().is_some());
+    if take_effects(style, super::effects::Effects { shadow, glow }) {
+        super::effects::dropped(report, layer, "its symbol layers' shadows and glows besides the layer's own");
+    }
+    if (shadow.is_some() && !had.0) || (glow.is_some() && !had.1) {
+        super::effects::approximated(
+            report,
+            layer,
+            "a symbol layer's drop shadow or outer glow, drawn under the whole layer, not under each feature in turn",
+        );
+    }
+    // Only a kind taken from them can be drawn as their first; one the renderer had is left out.
+    let differ = (!had.0 && all.iter().any(|f| f.shadow.is_some_and(|sh| Some(sh) != shadow)))
+        || (!had.1 && all.iter().any(|f| f.glow.is_some_and(|g| Some(g) != glow)));
+    if differ {
+        super::effects::approximated(report, layer, "different shadows and glows in its symbol layers or classes, all drawn as the first");
     }
 }
 
@@ -238,6 +285,7 @@ fn two_and_a_half_d<'a, 'i>(
     style.fill_layers = Some(c.fills.clone());
     let roof_fill = c.symbol.fill;
     style.renderer = Some(Renderer::Single(c.symbol));
+    style.outlines.extend(c.outline_level);
     let wall = sub(1);
     // Wall shading: QGIS's walls lighter or darker by the way they face.
     let shading = wall
@@ -410,8 +458,8 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     let mut note = |kind: NoteKind, text: String| notes.push((kind, text));
     // One inside it gives way, its notes with it.
     if style.cluster.is_some() || style.displacement.is_some() {
-        for (k, t) in std::mem::take(&mut style.grouping_notes) {
-            report.forget(layer, k, &t);
+        for (k, loss, t) in std::mem::take(&mut style.grouping_notes) {
+            report.forget_coded(layer, k, loss, &t);
         }
         let inner = if style.cluster.is_some() { "point cluster" } else { "point displacement" };
         note(NoteKind::Skipped, format!("the {inner} renderer inside its {what} renderer (RustGIS draws one of them: the outer)"));
@@ -419,6 +467,24 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     }
     let distance = grouping_distance(r, what, &mut note);
     let centre = child(r, "symbol");
+    // RustGIS draws the centre in its own way: the symbol's shadows and glows are left out, said
+    // (coded) with the other grouping notes, so they go where the grouping does.
+    let mut fx = Report::default();
+    if let Some(sym) = centre
+        && !super::symbol::left_out(marker_layers(sym).0.into_iter(), None, layer, &mut fx).is_empty()
+    {
+        super::effects::dropped(&mut fx, layer, format!("drop shadows and outer glows of a {what} renderer's own symbol"));
+    }
+    let mut coded: Vec<(NoteKind, Option<LossCode>, String)> = Vec::new();
+    for n in fx.notes {
+        for _ in 0..n.count.max(1) {
+            match n.loss {
+                Some(code) => report.lost(layer, n.kind, code, n.text.clone()),
+                None => report.note(layer, n.kind, n.text.clone()),
+            }
+            coded.push((n.kind, n.loss, n.text.clone()));
+        }
+    }
     if cluster {
         let mut c = Cluster { distance, ..Cluster::default() };
         match centre {
@@ -485,7 +551,7 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     for (kind, text) in &notes {
         report.note(layer, *kind, text.clone());
     }
-    style.grouping_notes.extend(notes);
+    style.grouping_notes.extend(notes.into_iter().map(|(k, t)| (k, None, t)).chain(coded));
 }
 
 /// A point cluster or displacement renderer's distance (`tolerance` in its `toleranceUnit`) in
@@ -949,7 +1015,15 @@ fn field_of(attr: &str, layer: &str, report: &mut Report) -> Option<String> {
 
 /// A switched-off class (`render="false"`): it draws nothing.
 fn switched_off() -> Converted {
-    Converted { symbol: symbol::hidden(), strokes: Vec::new(), rotation: None, by: Default::default(), fills: Vec::new() }
+    Converted {
+        symbol: symbol::hidden(),
+        strokes: Vec::new(),
+        rotation: None,
+        by: Default::default(),
+        fills: Vec::new(),
+        outline_level: None,
+        effects: Vec::new(),
+    }
 }
 
 type SymbolOf<'a> = dyn Fn(Option<&str>, &mut Report) -> Option<Converted> + 'a;
@@ -978,7 +1052,10 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
                     layer,
                     format!("its classes by the expression `{shown}`, empty or too long to read: every feature drawn {drawn}"),
                 );
-                single(style, &c.unwrap_or_else(switched_off));
+                match c {
+                    Some(c) => single(style, &c),
+                    None => nothing_drawn(style),
+                }
                 return;
             };
             // Its first drawn category is taken below, for where the expression can't be read.
@@ -991,6 +1068,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
     let mut other = symbol::hidden();
     let mut other_strokes = Vec::new();
     let (mut class_fills, mut other_fills) = (BTreeMap::new(), Vec::new());
+    let mut other_outline = None;
     let mut bools: Vec<String> = Vec::new();
     // The classes switched off, and whether the rest is (none listed for it: QGIS draws it not).
     let mut off = std::collections::BTreeSet::new();
@@ -1001,6 +1079,13 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
         let c = if switched {
             switched_off()
         } else {
+            // (A category past the classes kept isn't read: its symbol would count where it draws
+            // none. One for the rest still is.)
+            let rest = cat.attribute("value").is_none_or(|v| v.is_empty() || v == "NULL");
+            if classes.len() >= MAX_CLASSES && !rest {
+                report.skipped(layer, format!("categories past the first {MAX_CLASSES}"));
+                continue;
+            }
             let Some(c) = sym(cat.attribute("symbol"), report) else { continue };
             if let Some(by) = style.categories_by.as_mut().filter(|b| b.first.is_none()) {
                 by.first = Some((c.symbol, if c.stacked() { c.strokes.clone() } else { Vec::new() }, c.fills.clone()));
@@ -1028,6 +1113,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
                 other = c.symbol;
                 other_strokes = if c.stacked() { c.strokes.clone() } else { Vec::new() };
                 other_fills.clone_from(&c.fills);
+                other_outline = c.outline_level;
                 continue;
             }
             if classes.len() >= MAX_CLASSES {
@@ -1049,9 +1135,11 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
             if switched {
                 off.insert(v.clone());
             }
+            style.outlines.extend(c.outline_level);
             classes.push((v, c.symbol));
         }
     }
+    style.outlines.extend(other_outline.filter(|_| style.other_values && !other_off));
     style.line_strokes = Some(Vec::new());
     style.fill_layers = Some(Vec::new());
     style.renderer = Some(Renderer::Unique {
@@ -1099,6 +1187,8 @@ fn graduated(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: 
         if let Some((_, _, c, ..)) = ranges.first() {
             style.fill_layers = Some(c.fills.clone());
             style.renderer = Some(Renderer::Single(c.symbol));
+            style.outlines.extend(c.outline_level);
+            style.kept_effects = Some(c.effects.iter().map(|f| (f.shadow, f.glow)).collect());
         }
         return;
     };
@@ -1118,6 +1208,7 @@ fn graduated(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: 
     let mut class_strokes: BTreeMap<usize, Vec<LineStroke>> = BTreeMap::new();
     let mut class_fills = BTreeMap::new();
     for (i, (_, _, c, label, _)) in ranges.iter().enumerate() {
+        style.outlines.extend(c.outline_level);
         if let Some(l) = label.as_ref().filter(|l| !l.is_empty()) {
             class_labels.insert(i, l.clone());
         }
@@ -1165,7 +1256,8 @@ impl Rule<'_, '_> {
 fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &SymbolOf) {
     let mut leaves = Vec::new();
     let mut left = 0;
-    if let Some(root) = child(r, "rules") {
+    let root = child(r, "rules");
+    if let Some(root) = root {
         flatten(root, Vec::new(), (None, None), Vec::new(), &mut leaves, 0, &mut left);
     }
     if left > 0 {
@@ -1185,6 +1277,12 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
     // Rules that draw: those with a symbol and not switched off.
     let drawn: Vec<&Rule> =
         leaves.iter().filter(|l| l.node.attribute("symbol").is_some() && l.node.attribute("active") != Some("0")).collect();
+    // None draws (each switched off, or with no symbol): QGIS draws no feature, as its null
+    // renderer. (Not where rules past those read were left out, said above: one of them may draw.)
+    if drawn.is_empty() && root.is_some() && left == 0 {
+        nothing_drawn(style);
+        return;
+    }
     // Every rule picks values of one field (an else rule for the rest), at every scale: Unique
     // Values.
     let mut field: Option<String> = None;
@@ -1192,6 +1290,8 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
     let mut other: Option<Converted> = None;
     let mut other_label: Option<String> = None;
     let mut simple = !drawn.is_empty() && !drawn.iter().any(|l| l.scaled());
+    // Values past the classes kept (one rule can pick many: `"f" IN (…)`), said below.
+    let mut past = 0usize;
     for rule in drawn.iter().filter(|_| simple) {
         let label = rule.node.attribute("label").map(str::to_string);
         if !rule.else_of.is_empty() {
@@ -1211,10 +1311,17 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
         match parts.as_deref() {
             Some([(f, values)]) if field.as_ref().is_none_or(|g| g.eq_ignore_ascii_case(f)) => {
                 field = Some(f.clone());
+                // (A rule past the classes kept isn't read: its symbol would count where it draws none.)
+                if classes.len() >= MAX_CLASSES {
+                    past += values.len();
+                    continue;
+                }
                 let Some(c) = sym(rule.node.attribute("symbol"), report) else { continue };
                 for v in values {
                     if classes.len() < MAX_CLASSES {
                         classes.push((v.clone(), c.clone(), label.clone()));
+                    } else {
+                        past += 1;
                     }
                 }
             }
@@ -1225,6 +1332,14 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
         }
     }
     if simple && let Some(field) = field {
+        if past > 0 {
+            report.lost(
+                layer,
+                NoteKind::Skipped,
+                LossCode::DroppedOverLimit,
+                format!("{past} rule values past the first {MAX_CLASSES} classes"),
+            );
+        }
         unique(style, field, None, classes, other.as_ref(), other_label);
         return;
     }
@@ -1249,9 +1364,23 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
         layer,
         format!("its {} rules (filters too long or too many to class by), drawn with the first rule's symbol", drawn.len()),
     );
-    if let Some(c) = drawn.first().and_then(|r| sym(r.node.attribute("symbol"), report)) {
+    // Only that symbol's shadow and glow, not those of the rules read before giving up.
+    let first = drawn.first().and_then(|r| sym(r.node.attribute("symbol"), report));
+    style.kept_effects = Some(first.iter().flat_map(|c| c.effects.iter().map(|f| (f.shadow, f.glow))).collect());
+    if let Some(c) = first {
         single(style, &c);
     }
+}
+
+/// No feature drawn: QGIS's null renderer, a rule-based one with no rule that draws, and
+/// categories by an expression that doesn't read with none switched on. An extrusion the layer
+/// had is taken off: its roofs and walls would still be drawn.
+fn nothing_drawn(style: &mut Style) {
+    style.renderer = Some(Renderer::Single(symbol::hidden()));
+    style.line_strokes = Some(Vec::new());
+    style.fill_layers = Some(Vec::new());
+    style.extrusion = Some(None);
+    style.draws_nothing = true;
 }
 
 /// One symbol for every feature, with its stacked strokes and fills.
@@ -1259,6 +1388,7 @@ fn single(style: &mut Style, c: &Converted) {
     style.line_strokes = Some(if c.stacked() { c.strokes.clone() } else { Vec::new() });
     style.fill_layers = Some(c.fills.clone());
     style.renderer = Some(Renderer::Single(c.symbol));
+    style.outlines.extend(c.outline_level);
 }
 
 /// A Unique Values renderer on `field`, or by `expression`, with these classes (value, symbol,
@@ -1276,6 +1406,7 @@ fn unique(
     let mut class_strokes = BTreeMap::new();
     let mut class_fills = BTreeMap::new();
     let mut class_labels = BTreeMap::new();
+    style.outlines.extend(classes.iter().map(|(_, c, _)| c.outline_level).chain(other.map(|c| c.outline_level)).flatten());
     for (v, c, label) in &classes {
         if c.stacked() {
             class_strokes.insert(v.clone(), c.strokes.clone());

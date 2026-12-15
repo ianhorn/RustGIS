@@ -6,7 +6,7 @@ use super::*;
 pub(in crate::cmd::layout) const SCALE_BAR_LOOK_KEYS: [&str; 7] = ["style", "units", "divisions", "color", "fill", "textSize", "decimals"];
 
 /// Keys read by [`changed_indicators`] (`layout.update`'s `"extentIndicator"` object).
-const UPDATE_INDICATOR_KEYS: &[&str] = &["of", "color", "width", "remove"];
+const UPDATE_INDICATOR_KEYS: &[&str] = &["of", "color", "width", "fill", "remove"];
 
 /// A map frame's extent indicators with the one the object `v` names restyled, or removed with
 /// `"remove": true`. `of` is the frame it outlines; left out, the frame's only one (#3394).
@@ -31,6 +31,7 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
     if let Some(i) = list.get_mut(at) {
         // Read before a removal too: a bad colour or width is refused either way.
         (i.color, i.width) = indicator_style(v, (i.color, i.width))?;
+        i.fill = indicator_fill(v, i.fill)?;
     }
     if remove {
         list.remove(at);
@@ -38,12 +39,141 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
     Ok(list)
 }
 
+/// What a north arrow that is given an `image` is told: its drawing is an SVG.
+const NORTH_NO_IMAGE: &str = "a north arrow takes an svg or a path, not an image";
+
+/// Why an arrow's SVG of more than [`rustgis_render::NORTH_SVG_BYTES`] is refused.
+fn too_long() -> String {
+    format!("the north arrow's SVG is over {} KiB", rustgis_render::NORTH_SVG_BYTES >> 10)
+}
+
+/// What a north arrow that has an SVG after `p` is told of the keys `p` gives that it takes and
+/// doesn't draw (#4308), said as `title`: `style`, `font`, `fallback` and the halo keys, since the
+/// SVG draws the whole arrow, the `N` too; and `fill` or `outline`, which reach the SVG only
+/// through its `param(fill)` and `param(outline)`, when it has none for them.
+pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: usize, id: u32, p: &Value, title: &str) {
+    let Some(ElementKind::NorthArrow { svg: Some(text), fill, outline, .. }) =
+        s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind)
+    else {
+        return;
+    };
+    // Nothing to report unless a key the SVG doesn't draw is given: most updates give none and cost nothing here.
+    if !["style", "font", "fallback", "fill", "outline"].into_iter().chain(HALO_KEYS).any(|k| gives(p, k)) {
+        return;
+    }
+    // An SVG that can't be drawn leaves the built-in arrow, which applies every one of these keys:
+    // the view and every export say what happened to the SVG.
+    if rustgis_render::north_svg(text, *fill, *outline).is_err() {
+        return;
+    }
+    // Only read when a colour is given: the SVG may be 256 KiB.
+    let takes = if gives(p, "fill") || gives(p, "outline") {
+        rustgis_render::north_svg_takes_colours(text)
+    } else {
+        rustgis_render::NorthSvgParams::ALL
+    };
+    // Each colour given: neither its colour nor its opacity reaches the SVG, only its opacity does,
+    // or only its colour does and the colour given isn't opaque.
+    let mut bare: Vec<&str> = Vec::new();
+    let mut partly: Vec<String> = Vec::new();
+    for (key, colour, alpha, a) in
+        [("fill", takes.fill, takes.fill_opacity, fill.a()), ("outline", takes.outline, takes.outline_opacity, outline.a())]
+    {
+        if !gives(p, key) {
+            continue;
+        }
+        match (colour, alpha) {
+            (false, false) => bare.push(key),
+            (false, true) => partly.push(format!("{key}'s colour isn't applied, only its opacity: the SVG has no param({key}) to set")),
+            (true, false) if a < 255 => partly.push(format!("{key}'s opacity isn't applied: the SVG has no param({key}-opacity) to set")),
+            _ => {}
+        }
+    }
+    let given: Vec<&str> = ["style", "font", "fallback"].into_iter().chain(HALO_KEYS).filter(|k| gives(p, k)).collect();
+    let verb = |n: usize| if n == 1 { "isn't" } else { "aren't" };
+    if !given.is_empty() {
+        s.notify(format!("{title}: {} {} drawn: the SVG draws the arrow, the N too", given.join(", "), verb(given.len())), false);
+    }
+    if !bare.is_empty() {
+        let mut missing: Vec<String> = bare.iter().flat_map(|k| [format!("param({k})"), format!("param({k}-opacity)")]).collect();
+        let last = missing.pop().unwrap_or_default();
+        let missing = if missing.is_empty() { last } else { format!("{} or {last}", missing.join(", ")) };
+        s.notify(format!("{title}: {} {} applied: the SVG has no {missing} to set", bare.join(", "), verb(bare.len())), false);
+    }
+    if !partly.is_empty() {
+        s.notify(format!("{title}: {}", partly.join("; ")), false);
+    }
+}
+
+/// A north arrow's SVG after `p` (#4308): `svg` (its text) or `path` (a file), checked to draw in
+/// `fill` and `outline` as a marker's image is, before anything changes; `null` or blank removes it;
+/// `now` when `p` gives neither (checked again then, as a new colour may change what it costs, unless
+/// it already couldn't be drawn in the colours `was`: it stays, said by the view and every export).
+/// A file is read on the command's thread, at most the [`rustgis_render::NORTH_SVG_BYTES`] an
+/// arrow's SVG may be, as [`picture_given`] reads a picture.
+fn north_svg_given(
+    p: &Value,
+    now: Option<&std::sync::Arc<str>>,
+    was: (Rgba, Rgba),
+    fill: Rgba,
+    outline: Rgba,
+) -> Result<Option<std::sync::Arc<str>>, String> {
+    // Null or blank gives none: beside a `path` it gives the path, alone it takes the SVG away.
+    let svg = p.get("svg").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
+    let path = north_path_param(p)?;
+    let text = match (svg, path) {
+        (Some(_), Some(_)) => return Err("give a north arrow an svg or a path, not both".into()),
+        // Refused before it is copied, as the file is before it is read.
+        (Some(Value::String(t)), None) if t.len() > rustgis_render::NORTH_SVG_BYTES => return Err(too_long()),
+        (Some(Value::String(t)), None) => t.as_str().into(),
+        (Some(_), None) => return Err("svg is the text of an SVG image".into()),
+        (None, Some(path)) => {
+            let max = rustgis_render::NORTH_SVG_BYTES;
+            let bytes = crate::cmd::graphics::read_picture_file(path, max).map_err(|e| match e {
+                crate::cmd::graphics::PictureFileError::TooLarge(_) => too_long(),
+                e => e.message(picture_named(path)),
+            })?;
+            let text = String::from_utf8(bytes).map_err(|_| "the north arrow's SVG file isn't UTF-8 text".to_string())?;
+            // A blank file is no SVG: it would take the arrow's away, which only `svg: null` says.
+            if text.trim().is_empty() {
+                return Err("the north arrow's SVG file is empty".into());
+            }
+            text.into()
+        }
+        // `svg: null` alone takes it away.
+        (None, None) if p.get("svg").is_some() => return Ok(None),
+        (None, None) => match now {
+            // Only a new colour can change what the SVG costs: other edits keep the one there is.
+            Some(t) if p.get("fill").is_none() && p.get("outline").is_none() => return Ok(Some(t.clone())),
+            // A saved text that already can't be drawn stays as it is: the view and every export say
+            // so and draw the built-in arrow, and a colour edit isn't refused for it.
+            Some(t) if rustgis_render::north_svg(t, was.0, was.1).is_err() => return Ok(Some(t.clone())),
+            // The same text, so what the element holds stays where its drawn answers are kept.
+            Some(t) => t.clone(),
+            None => return Ok(None),
+        },
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    // Drawn once here, from the text the element will hold, so its first frame finds it kept.
+    rustgis_render::north_svg(&text, fill, outline).map_err(|why| match why {
+        rustgis_render::MarkerRefusal::TooManyBytes => too_long(),
+        why => format!("the north arrow's image {}", why.what()),
+    })?;
+    Ok(Some(text))
+}
+
 /// A north arrow or scale bar with the options in `p` over `kind`'s; `None` for other elements
 /// or when `p` has none. A bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<Option<ElementKind>, String> {
     match kind {
-        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name, halo } => {
-            if ["style", "fill", "outline", "font", "fallback"].iter().chain(HALO_KEYS.iter()).all(|k| p.get(k).is_none()) {
+        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name, halo, svg } => {
+            // The mistake the call says, before a `path` is read.
+            if gives(p, "image") {
+                return Err(NORTH_NO_IMAGE.into());
+            }
+            if ["style", "fill", "outline", "font", "fallback", "svg", "path"].iter().chain(HALO_KEYS.iter()).all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
             let style = match given_name(p, "style", "classic, compass, triangle or star")? {
@@ -53,15 +183,10 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             };
             let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
             let halo = text_halo(p, *halo)?;
-            Ok(Some(ElementKind::NorthArrow {
-                frame: *frame,
-                style,
-                fill: color(p, "fill", *fill)?,
-                outline: color(p, "outline", *outline)?,
-                font,
-                font_name,
-                halo,
-            }))
+            let was = (*fill, *outline);
+            let (fill, outline) = (color(p, "fill", *fill)?, color(p, "outline", *outline)?);
+            let svg = north_svg_given(p, svg.as_ref(), was, fill, outline)?;
+            Ok(Some(ElementKind::NorthArrow { frame: *frame, style, fill, outline, font, font_name, halo, svg }))
         }
         ElementKind::ScaleBar {
             frame,
@@ -213,11 +338,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 fn update_element(s: &mut Session, p: &Value) -> CmdResult {
-    let id = element_id(p)?;
+    let id = element_id(s, p)?;
     // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
     if let Ok(li) = index(s, p)
         && is_profile(s, li, id)
     {
+        // An svg is a north arrow's alone, even null.
+        if p.get("svg").is_some() {
+            return Err("only a north arrow takes an svg".into());
+        }
         // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
         if p.get("divisionValue").is_some() {
             return Err(ONLY_SCALE_BAR_DETAILS.into());
@@ -249,6 +378,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         ps(p, "text").map(|t| crate::cmd::within("text", "a text element's text", t, rustgis_map::layout::MAX_TEXT_CHARS)).transpose()?;
     let new_title = ps(p, "title").map(|t| crate::cmd::within("title", "a legend's, colorbar's or chart's title", t, 200)).transpose()?;
     let li = index(s, p)?;
+    if let (Some(n), Some(l)) = (&new_name, s.project.layouts.get(li)) {
+        name_free(l, id, n)?;
+    }
     // How the element and its frame's profiles run off the page before this change (#3389): said
     // after it only where that changed, so a move, a resize, a turn, a wider stroke or an element
     // shown again is told, and a colour picked step by step isn't told again.
@@ -276,7 +408,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         given_name(p, "title", "text")?;
     }
     let null_changes =
-        |k: &str| matches!(k, "dash" | "background" | "border" | "anchor") || current.is_some_and(|kind| kind.null_resets(k));
+        |k: &str| matches!(k, "dash" | "background" | "border" | "anchor" | "shadow") || current.is_some_and(|kind| kind.null_resets(k));
     let changes = p.as_object().is_some_and(|o| {
         o.iter().any(|(k, v)| (!v.is_null() || null_changes(k.as_str())) && !matches!(k.as_str(), "layout" | "element" | "locked"))
     });
@@ -285,6 +417,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A new layer (tables and charts) or field (charts) must exist in the frame's map.
     let checked = checked_update(s, p, li, id)?;
+    // A map frame's new shape (#3457): any `layout.addFrame` takes.
+    let new_shape = match (current, p.get("shape").filter(|v| !v.is_null())) {
+        (_, None) => None,
+        (Some(ElementKind::MapFrame { .. }), Some(_)) => Some(super::frame::frame_shape(p)?),
+        (_, Some(_)) => return Err("only map frames have a shape".into()),
+    };
     // Only tables have rows: read before anything changes.
     let new_rows = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
         Some(ElementKind::Table { .. }) => table_rows(p)?,
@@ -299,6 +437,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let new_sort = table_sort_update(s, p, li, id, checked.as_ref())?;
     let new_descending = table_switch(p, "descending")?;
     let new_selected_only = table_switch(p, "selectedOnly")?;
+    let new_in_frame_only = table_switch(p, "inFrameOnly")?;
     // A chart's options, read over its own on the layer it will chart.
     let (new_chart, chart_field, chart_said) = match chart_update(s, p, li, id, checked.as_ref())? {
         Some((o, f, said)) => (Some(o), f, said),
@@ -333,7 +472,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // `true` adds the default one, an object changes the options it names, and null (not set)
     // leaves it as it is.
     let held;
-    let (restyled, new_grid, new_indicator, new_numbers, new_border, new_sections) = {
+    // The steps a change of grid type clears, said once the update is made (#4067).
+    let mut cleared = None;
+    let (restyled, new_grid, new_indicator, new_numbers, new_hidden, new_border, new_sections) = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         let kind = &l.element(id).ok_or_else(|| format!("no element {id}"))?.kind;
         // `"extentIndicator": false` takes the frame's indicators away; an object restyles or
@@ -352,6 +493,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             (_, Some(_)) => return Err("only map frames number their extent indicators".into()),
             _ => None,
         };
+        // Whether the frame leaves out its map's graticule (#3261).
+        let hidden = map_graticule_off(p)?;
+        if hidden.is_some() && !matches!(kind, ElementKind::MapFrame { .. }) {
+            return Err("only map frames take mapGraticule".into());
+        }
         // `"border": null` gives the frame the default border back; an object changes the colour
         // and width it names, a width of 0 drawing none (#2557).
         let border = match (kind, p.get("border")) {
@@ -366,10 +512,16 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             (_, Some(_)) => return Err("only map frames have a border".into()),
         };
         let grid = match (kind, p.get("grid").filter(|v| !v.is_null())) {
-            (ElementKind::MapFrame { grid, .. }, Some(v)) => Some(match v {
-                Value::Bool(false) => None,
-                Value::Bool(true) => Some(grid.clone().unwrap_or_default()),
-                Value::Object(_) => Some(grid_params(v, grid.clone().unwrap_or_default())?),
+            (ElementKind::MapFrame { .. }, Some(v)) => Some(match v {
+                Value::Bool(false) => Vec::new(),
+                // The default grid where there is none; the frame's grids as they are otherwise.
+                Value::Bool(true) if kind.grid_list().next().is_none() => vec![Grid::default()],
+                Value::Bool(true) => kind.grid_list().cloned().collect(),
+                Value::Object(_) => {
+                    let (new, said) = grids_changed(kind, v, false)?;
+                    cleared = said;
+                    new
+                }
                 _ => return Err("grid is an object of grid options, or false to remove it".into()),
             }),
             (_, Some(_)) => return Err("only map frames have a grid".into()),
@@ -397,7 +549,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             said.extend(held_width(v, "border width", (0.0, rustgis_map::layout::MAX_FRAME_BORDER_WIDTH)));
         }
         held = said;
-        (restyle(kind, p)?, grid, indicator, numbers, border, sections)
+        (restyle(kind, p)?, grid, indicator, numbers, hidden, border, sections)
     };
     // A line turned to an "angle" or made a "length" long, about its centre: its new box,
     // direction and heads.
@@ -413,6 +565,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             if p.get("dir").is_some_and(|v| !v.is_null()) {
                 return Err("give a line a dir or an angle and length, not both".into());
             }
+            // A length given is held to what layout.addElement takes, refused outside it rather
+            // than changed by line_at_angle without a word.
+            if length.is_some_and(|n| n < super::elements::LINE_LENGTH_MM.0 || n > super::elements::LINE_LENGTH_MM.1) {
+                return Err("length is 0.1 mm or more and up to 5000 mm".into());
+            }
             let r = (e.x, e.y, e.w, e.h);
             let length = length.unwrap_or_else(|| line_length(r, *dir));
             if length <= 0.0 {
@@ -424,7 +581,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 Some(ElementKind::Line { head, .. }) => *head,
                 _ => *head,
             };
-            Some(line_at_angle((e.x + e.w / 2.0, e.y + e.h / 2.0), length, angle, head))
+            Some(checked_line_at_angle((e.x + e.w / 2.0, e.y + e.h / 2.0), length, angle, head)?)
         }
     };
     let map_name = match ps(p, "map") {
@@ -441,6 +598,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let kind_now = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
     if gives(p, "color") && matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
         return Err(NORTH_ARROW_NO_COLOR.into());
+    }
+    if p.get("svg").is_some() && !matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
+        return Err("only a north arrow takes an svg".into());
     }
     if gives(p, "outline") && matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
         return Err(SCALE_BAR_NO_OUTLINE.into());
@@ -461,14 +621,27 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         return Err(ONLY_COLOR_UPDATED.into());
     }
     let shape = matches!(kind_now, Some(ElementKind::NorthArrow { .. } | ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. }));
-    if gives(p, "fill") && !shape && !matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
+    // A text's fill and outline (#3459) are its letters', read below.
+    let text = matches!(kind_now, Some(ElementKind::Text { .. }));
+    if gives(p, "fill") && !shape && !text && !matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
         return Err(ONLY_FILL.into());
     }
-    if gives(p, "outline") && !shape {
+    if gives(p, "outline") && !shape && !text {
         return Err(ONLY_OUTLINE.into());
     }
     // A colour that isn't text is refused, as `color` does when adding.
     let col = given_color(p, "color")?;
+    // A text's outline and fill, checked before anything changes; a new outline takes the
+    // text's colour, the new one when it is given too.
+    let new_outline_fill = match kind_now {
+        Some(ElementKind::Text { outline, fill, color, size, .. }) => {
+            // At the size it will have: a hatch's lines are checked against their spacing there.
+            let fonts = rustgis_map::graphics::FONT_SIZE;
+            let size = f(p, "size").map_or(*size, |v| v.clamp(*fonts.start(), *fonts.end()));
+            Some(text_outline_fill(p, (*outline, *fill), (col.unwrap_or(*color), size))?)
+        }
+        _ => None,
+    };
     // A legend's font, checked before anything changes.
     let new_legend_font = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
         Some(ElementKind::Legend { font, font_name, .. }) if gives_font(p) => Some(text_font(p, (*font, font_name.clone()))?),
@@ -626,6 +799,16 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             BackgroundParam::Absent => None,
         }
     };
+    // Its soft shadow (#3458): the keys given over those it has, or none with null.
+    let new_shadow = {
+        let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
+        match element_shadow(p, e.shadow)? {
+            ShadowParam::Set(_) if !e.kind.casts_shadow() => return Err(NO_SHADOW.into()),
+            ShadowParam::Set(sh) => Some(Some(sh)),
+            ShadowParam::Remove => Some(None),
+            ShadowParam::Absent => None,
+        }
+    };
     // Where it follows its frame's map (#3925): the keys given over those it has, or none with null.
     let new_anchor = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
@@ -724,6 +907,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // file is read on another element.
     let new_picture = match kind_now {
         Some(ElementKind::Picture { .. }) => picture_given(p)?,
+        // (`restyle` has refused an `image` for a north arrow already.)
+        Some(ElementKind::NorthArrow { .. }) => None,
         _ if gives_picture(p) => return Err(ONLY_PICTURE_FILE.into()),
         _ => None,
     };
@@ -738,7 +923,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         (Some(rustgis_map::layout::Element { name, kind: ElementKind::Table { layer, fields, .. }, .. }), Some(to))
             if new_fields.is_none() && !fields.is_empty() && !to.eq_ignore_ascii_case(layer) =>
         {
-            Some(format!("Update Element: {name} ({id}) shows every field of {to}: its {} chosen field(s) were {layer}'s", fields.len()))
+            Some(format!(
+                "Update Element: {name} ({id}) shows every field of {to}: its {} chosen field(s) belonged to {layer}",
+                fields.len()
+            ))
         }
         _ => None,
     };
@@ -754,9 +942,23 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let l = active(s, p)?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
     // A text or scale bar with no ink isn't measured: given a colour that shows it, it is told
-    // (#2346, #2581).
-    let shown = col.is_some_and(|c| c.a() > 0)
-        && matches!(&e.kind, ElementKind::Text { color, .. } | ElementKind::ScaleBar { color, .. } if color.a() == 0);
+    // (#2346, #2581), as a text that showed nothing is when its outline or fill comes to show
+    // (#3459).
+    let shown = match &e.kind {
+        ElementKind::Text { color, outline, fill, .. } => {
+            let (o, f) = new_outline_fill.unwrap_or((*outline, *fill));
+            !rustgis_map::layout::text_shows(*color, *fill, *outline) && rustgis_map::layout::text_shows(col.unwrap_or(*color), f, o)
+        }
+        ElementKind::ScaleBar { color, .. } => col.is_some_and(|c| c.a() > 0) && color.a() == 0,
+        _ => false,
+    };
+    // A text's outline reaching further past its letters can take their ink off the page (#3459):
+    // measured then, not on a colour alone, which the pane gives at each step of a pick.
+    let reach = |o: Option<rustgis_map::layout::TextOutline>| o.filter(|o| o.color.a() > 0).map_or(0.0, |o| o.in_range().width);
+    let outline_reaches = match (&e.kind, new_outline_fill) {
+        (ElementKind::Text { outline, .. }, Some((o, _))) => reach(o) > reach(*outline),
+        _ => false,
+    };
     let num = |k: &str, lo: f64, hi: f64| f(p, k).map(|v| v.clamp(lo, hi));
     if let Some(v) = num("x", -5000.0, 5000.0) {
         e.x = v;
@@ -784,6 +986,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(v) = new_background {
         e.background = v;
+    }
+    if let Some(v) = new_shadow {
+        e.shadow = v;
     }
     if let Some(v) = new_anchor {
         e.anchor = v;
@@ -815,10 +1020,18 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(indicators) = new_indicator {
         e.kind.set_extent_indicators(indicators);
     }
+    if let Some(on) = new_hidden
+        && let ElementKind::MapFrame { hide_graticule, .. } = &mut e.kind
+    {
+        *hide_graticule = on;
+    }
     if let Some(on) = new_numbers
         && let ElementKind::MapFrame { extent_numbers, .. } = &mut e.kind
     {
         *extent_numbers = on;
+    }
+    if let Some(list) = new_grid {
+        e.kind.set_grid_list(list);
     }
     match &mut e.kind {
         ElementKind::Text {
@@ -836,10 +1049,15 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             line_spacing,
             case,
             halo,
+            outline,
+            fill,
             ..
         } => {
             if let Some(h) = new_halo {
                 *halo = h;
+            }
+            if let Some((o, f)) = new_outline_fill {
+                (*outline, *fill) = (o, f);
             }
             if let Some(((i, a, l), (f, n))) = new_text_style {
                 (*italic, *align, *letter_spacing, *font, *font_name) = (i, a, l, f, n);
@@ -994,7 +1212,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 *reverse = v;
             }
         }
-        ElementKind::MapFrame { map, center, scale, grid, bearing, pitch, border_color, border_width, sections, .. } => {
+        ElementKind::MapFrame { map, center, scale, bearing, pitch, border_color, border_width, sections, shape, .. } => {
+            if let Some(v) = new_shape {
+                *shape = v;
+            }
             if let Some((new, _)) = &new_sections {
                 sections.clone_from(new);
             }
@@ -1010,9 +1231,6 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             if let Some(v) = f(p, "pitch") {
                 *pitch = rustgis_map::camera::normalize_pitch(v);
             }
-            if let Some(g) = new_grid {
-                *grid = g;
-            }
             if let Some(v) = num("scale", rustgis_map::layout::MIN_FRAME_SCALE, rustgis_map::layout::MAX_FRAME_SCALE) {
                 *scale = v;
             }
@@ -1020,7 +1238,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 *center = c;
             }
         }
-        ElementKind::Table { rows, layer, fields, text_size, header, sort, descending, selected_only, .. } => {
+        ElementKind::Table { rows, layer, fields, text_size, header, sort, descending, selected_only, in_frame_only, .. } => {
             if let Some(v) = new_rows {
                 *rows = v;
             }
@@ -1049,6 +1267,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(v) = new_selected_only {
                 *selected_only = v;
+            }
+            if let Some(v) = new_in_frame_only {
+                *in_frame_only = v;
             }
         }
         ElementKind::Chart {
@@ -1108,10 +1329,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let fit = tells_legend_fit(&e.kind, p);
     // `null` included: it gives a text size or the header back.
     let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
+    let grid_keys = [GRID_OPTION_KEYS, &["index"]].concat();
     for (key, name, known) in [
         ("extentIndicator", "layout.update extentIndicator", UPDATE_INDICATOR_KEYS),
         ("border", "layout.update border", OUTLINE_STYLE_KEYS),
-        ("grid", "layout.update grid", GRID_OPTION_KEYS),
+        ("grid", "layout.update grid", grid_keys.as_slice()),
         ("barOutline", "layout.update barOutline", OUTLINE_STYLE_KEYS),
     ] {
         if let Some(v) = p.get(key)
@@ -1169,6 +1391,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(text) = p.get("grid").and_then(|grid| grid.get("crs")).and_then(Value::as_str) {
         crate::cmd::say_crs_note(s, text);
     }
+    if let Some(text) = cleared {
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedGridTypeStep, text);
+    }
     // Its frame drawn at another scale or width, or the text under its bar changed: a
     // publication's scale bar box measured again.
     let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
@@ -1207,10 +1432,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         || (is_legend && ["titleBold", "titleColor", "titleSizeFactor"].iter().any(|k| p.get(*k).is_some()))
     {
         say_text_fit(s, li, id, true);
-    } else if given(&["x", "y", "rotation", "valign"]) || p.get("anchor").is_some() {
+    } else if given(&["x", "y", "rotation", "valign"]) || p.get("anchor").is_some() || outline_reaches {
         // A move, a turn or a block alignment changes no line a text breaks into, but can take its
         // ink past the page's edge (#2703); a scale bar's labels move with it (#2581). An anchor,
-        // given or taken away with `null`, moves where the page draws it (#3925).
+        // given or taken away with `null`, moves where the page draws it (#3925). A text's wider
+        // outline reaches further past its letters (#3459).
         say_text_fit(s, li, id, false);
     }
     say_fit_unread(s, li, id, p);
@@ -1250,7 +1476,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     // The element keeps its own notice, which says how far past which edge; its frame's profiles
     // and the elements anchored to it are said in one (#4013).
-    if let Some(own) = if shown { off_page(s, li, id) } else { off_page_changed(s, li, id, off_before.as_ref()) } {
+    // Compared with before even when its ink comes to show: a background already past the edge
+    // isn't told again, and an element hidden before has nothing to compare with.
+    if let Some(own) = off_page_changed(s, li, id, off_before.as_ref()) {
         s.warn(rustgis_render::layout::element_off_page_notice(&own));
     }
     let mut off = Vec::new();
@@ -1262,8 +1490,14 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         off.extend(now.filter(|o| !before.as_ref().is_some_and(|b| same_off_page(o, b))));
     }
     say_off_pages(s, &off);
+    // A frame given a layer's polygons as its shape, or another map, says when they can't shape
+    // it (#3457).
+    if gives(p, "shape") || gives(p, "map") {
+        super::frame::say_frame_shape(s, li, id);
+    }
     say_text_fits(s, li, &anchored_ids, false);
     say_held(s, "Element Properties", held);
+    say_svg_arrow_keys_ignored(s, li, id, p, "Element Properties");
     if let Some(w) = font_told {
         return Ok(json!({"warning": w}));
     }

@@ -78,6 +78,24 @@ impl Spec {
             self.nearest
         )
     }
+
+    /// Key identifying what `self` fetches (source kind, address, subdomains, zoom bounds,
+    /// tile size and TMS y-axis), ignoring pure display fields such as `nearest`, `attribution`,
+    /// `layers`, `style_layers` and `hidden_layers` so display-only edits keep recorded fetch
+    /// status (#4086).
+    pub(crate) fn status_key(&self) -> String {
+        format!(
+            "{:?}|{}:{}|{}|{}|{}|{}|{}",
+            self.kind,
+            self.url.len(),
+            self.url,
+            self.subdomains.iter().map(|s| format!("{}:{s}", s.len())).collect::<String>(),
+            self.min_zoom,
+            self.max_zoom,
+            self.tile_size,
+            self.tms,
+        )
+    }
 }
 
 /// A style whose sources all have tile addresses.
@@ -693,6 +711,9 @@ fn local_path(url: &str) -> Result<String, String> {
 fn read_local_style(path: &str) -> Result<Value, String> {
     let p = local_path(path)?;
     pmtiles::check_local_path(&p, "a style file", &["json"])?;
+    // Read again each minute and after a reload, under the guard of the thread that asks: the
+    // layer's when the map is drawn (#4005).
+    rustgis_data::open_guard::check(std::path::Path::new(&p)).map_err(|e| rustgis_data::io_text(&e))?;
     let too_big = || format!("{p}: a style file is at most {} MB", MAX_LOCAL_STYLE >> 20);
     let len = std::fs::metadata(&p).map_err(|e| format!("{p}: {e}"))?.len();
     if len > MAX_LOCAL_STYLE {
@@ -988,7 +1009,7 @@ mod tests {
             let src = &style.sources.first().unwrap().1;
             let frame = crate::draw::tests::world_frame();
             let mut error = None;
-            crate::draw::tiles_in(src, &frame.extent(64, 64), None, &frame, 0.0, &mut false, &mut error);
+            crate::draw::tiles_in(src, &frame.extent(64, 64), None, &frame, 0.0, &mut false, &mut error, None);
             cache::wait(std::time::Duration::from_secs(2));
             assert!(error.is_some());
         }
@@ -1620,13 +1641,13 @@ mod tests {
             let view = frame.extent(64, 64);
             for _ in 0..3 {
                 let (mut pending, mut error) = (false, None);
-                crate::draw::tiles_in(src, &view, None, &frame, 0.0, &mut pending, &mut error);
+                crate::draw::tiles_in(src, &view, None, &frame, 0.0, &mut pending, &mut error, None);
                 assert_eq!(error.is_some(), bad);
             }
             assert_eq!(history.records().iter().filter(|r| r.network.is_some()).count(), usize::from(bad));
             history.clear();
             let (mut pending, mut error) = (false, None);
-            crate::draw::tiles_in(src, &view, None, &frame, 0.0, &mut pending, &mut error);
+            crate::draw::tiles_in(src, &view, None, &frame, 0.0, &mut pending, &mut error, None);
             assert_eq!(
                 history.records().iter().filter(|r| r.network.is_some()).count(),
                 usize::from(bad),
@@ -1658,7 +1679,7 @@ mod tests {
             view.max_y -= padding;
             let mut pending = false;
             let mut error = None;
-            crate::draw::tiles_in(src, &view, Some(&reach), &frame, 1.0, &mut pending, &mut error);
+            crate::draw::tiles_in(src, &view, Some(&reach), &frame, 1.0, &mut pending, &mut error, None);
             assert_eq!(error.is_some(), refused, "{error:?}");
         }
         cache::wait(std::time::Duration::from_secs(2));
@@ -1956,7 +1977,7 @@ mod tests {
             );
             let gpu = crate::shapes::vector_tiles(&spec, &frame, &view, None, Some((64, 64))).unwrap();
             assert_eq!(gpu.error.is_some(), refused, "label-only GPU: {host}");
-            let placed = crate::draw::place(&spec, 1.0, &frame, &view, &view, Some((64, 64))).unwrap();
+            let placed = crate::draw::place(&spec, 1.0, &frame, &view, &view, Some((64, 64)), &view).unwrap();
             assert_eq!(placed.error.is_some(), refused, "label-only placement: {host}");
         }
         cache::wait(std::time::Duration::from_secs(2));

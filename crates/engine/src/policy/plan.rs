@@ -79,7 +79,7 @@ pub struct Review {
     pub lines: Vec<(usize, String)>,
     /// What is shown has secrets taken out (a key, a password, a `CREATE SECRET`'s options), which
     /// the request still runs with: a card says so, so the text isn't taken for all of it.
-    pub sql_hidden: bool,
+    pub secrets_hidden: bool,
 }
 pub(super) const MAX_NODES: usize = 1_000;
 const MAX_DEPTH: usize = 4;
@@ -698,7 +698,11 @@ impl<'a> Builder<'a> {
             self.bind(&mut n, params, None)?;
             return Ok(n);
         }
-        let spec = *self.s.registry.get(id).ok_or_else(|| format!("unknown command '{id}'"))?;
+        let spec = *self
+            .s
+            .registry
+            .get(id)
+            .ok_or_else(|| rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{id}'")))?;
         // `~` and a relative path are resolved first, so the node's effects, its bound files and
         // the access check all see the file the command will use (#3390).
         let resolved = self.s.given_paths(self.agent, id, params)?;
@@ -1113,6 +1117,16 @@ impl<'a> Builder<'a> {
             self.charge(&path)?;
             n.file_given = Some(path.into());
         }
+        // The archive or style file Add Tile Layer names is bound as Add Data's file is (#4005).
+        // It still asks, since what it reads can't all be listed; only the file it names is checked.
+        if n.id() == "map.addTiles"
+            && n.wires.is_empty()
+            && n.file_given.is_none()
+            && let Some(path) = crate::cmd::tiles::added_file(params)
+        {
+            self.charge(&path.to_string_lossy())?;
+            n.file_given = Some(path);
+        }
         if n.id() == "locator.find" {
             let path = crate::cmd::sharing::locator_path(self.s, params)?;
             n.display.places.push(path.clone());
@@ -1484,14 +1498,14 @@ impl Plan {
             steps: &mut Vec<String>,
             edits: &mut usize,
             details: &mut Vec<ReviewDetail>,
-            sql_hidden: &mut bool,
+            secrets_hidden: &mut bool,
         ) -> Result<(), String> {
             if !n.display.targets.is_empty() || !n.display.places.is_empty() {
                 details.push(n.display.clone());
             }
             if n.effects.iter().any(|e| !matches!(e, Effect::Edits | Effect::History)) {
                 let (reviewed, hidden) = shown_params(n)?;
-                *sql_hidden |= hidden;
+                *secrets_hidden |= hidden;
                 let mut line = format!("{} {}", n.id(), reviewed);
                 if let Op::Plugin(_, p) = &n.op {
                     line.push_str(&format!(
@@ -1518,15 +1532,15 @@ impl Plan {
                 *edits += 1;
             }
             for c in &n.children {
-                shown(c, steps, edits, details, sql_hidden)?;
+                shown(c, steps, edits, details, secrets_hidden)?;
             }
             Ok(())
         }
         let mut steps = Vec::new();
         let mut edits = 0;
         let mut details = Vec::new();
-        let mut sql_hidden = false;
-        shown(&self.root, &mut steps, &mut edits, &mut details, &mut sql_hidden)?;
+        let mut secrets_hidden = false;
+        shown(&self.root, &mut steps, &mut edits, &mut details, &mut secrets_hidden)?;
         let defaults = self.picked.as_ref().map(|(active, selection)| {
             let name = |id: &u32| {
                 rustgis_data::diagnostics::Redacted::new(
@@ -1537,7 +1551,7 @@ impl Plan {
             (active.as_ref().map(name), selection.iter().map(name).collect())
         });
         let (shown_root, root_hidden) = shown_params(&self.root)?;
-        sql_hidden |= root_hidden;
+        secrets_hidden |= root_hidden;
         let what = format!("{} {}", self.root.id(), shown_root);
         /// Finds the strongest reason across all frozen steps, including nested tools.
         fn all_effects(n: &Node) -> Effects {
@@ -1572,7 +1586,7 @@ impl Plan {
         if bounded_size(&(&what, &why, &steps, &details, &defaults, &explanation, &lines), MAX_REVIEW).is_err() {
             return Err("too long to show in full; run it yourself or ask for a smaller request".into());
         }
-        Ok(Review { what, why, steps, remember, edits, defaults, explanation, details, lines, sql_hidden })
+        Ok(Review { what, why, steps, remember, edits, defaults, explanation, details, lines, secrets_hidden })
     }
 }
 

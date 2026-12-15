@@ -122,7 +122,7 @@ _GeoLibre: docs/features.md › Layers, styling, and labels; docs/user-guide/sty
   every view); kernel density is also an analysis tool (_Roadmap: style and map_).
 - [x] **More classification methods**: standard deviation, geometric interval, manual breaks.
 - [ ] **Symbol library**: a marker library, custom SVG/PNG markers, fill patterns, pie/donut/bar
-  diagrams, arrow lines, inverted-polygon masks, geometry generators. Partial: 5 marker shapes,
+  diagrams, inverted-polygon masks, geometry generators. Partial: 5 marker shapes, arrow lines,
   pie/bar diagrams on features from several fields (`layer.diagram`), each slice or bar labelled
   with its value, percent or both, and the categories listed in layout legends (_Roadmap:
   style and map_ for markers, patterns and a library).
@@ -169,7 +169,7 @@ _GeoLibre: docs/features.md › Attribute data and expressions; docs/arcgis-edit
   (_Roadmap: style and map_).
 - [x] **Selection gestures**: polygon, freehand, radius.
 - [ ] **Charts panel and dashboards**: histogram, scatter, bar, line, box and pie charts,
-  indicators, cross-filtering. Partial: Exploratory Analysis, Infographics, layout/report charts
+  indicators, cross-filtering. Partial: Exploratory Analysis, Infographics (grouped bars and scatter plots), layout/report charts
   (_Roadmap: analyse_ for charts linked to the selection).
 
 ## Analysis

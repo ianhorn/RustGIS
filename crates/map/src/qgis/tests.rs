@@ -305,9 +305,79 @@ fn hostile_files_are_refused_or_bounded() {
     assert_eq!(closers, 2, "one closing note a kind");
     let approximated = r.notes.iter().find(|n| n.kind == NoteKind::Approximated && n.text.ends_with(" more note(s) not listed"));
     assert_eq!(approximated.map(|n| (n.text.as_str(), n.count)), Some(("503 more note(s) not listed", 503)));
+    // A note withdrawn past the cap comes out of its closing note; with its last one, the closing
+    // note goes (a coded one too).
+    r.forget("a", NoteKind::Approximated, "past the cap again");
+    let approximated = r.notes.iter().find(|n| n.kind == NoteKind::Approximated && n.text.ends_with(" more note(s) not listed"));
+    assert_eq!(approximated.map(|n| (n.text.as_str(), n.count)), Some(("502 more note(s) not listed", 502)));
+    let code = rustgis_data::loss::LossCode::DroppedStyleEffect;
+    r.lost("a", NoteKind::Skipped, code, "a coded one past the cap");
+    assert!(r.notes.iter().any(|n| n.loss == Some(code) && n.text == "1 more note(s) not listed"));
+    r.forget_coded("a", NoteKind::Skipped, Some(code), "a coded one past the cap");
+    assert!(!r.notes.iter().any(|n| n.loss == Some(code)), "{:?}", r.notes.last());
+    // One never said past the cap (or said for another layer) takes nothing away.
+    r.forget("b", NoteKind::Approximated, "past the cap once more");
+    r.forget("a", NoteKind::Approximated, "never said");
+    r.approximated("a", "past the cap once more");
+    let approximated = r.notes.iter().find(|n| n.kind == NoteKind::Approximated && n.text.ends_with(" more note(s) not listed"));
+    assert_eq!(approximated.map(|n| n.count), Some(503), "the closing note is still found");
     let mut few = Report::default();
     few.skipped("a", "one");
     assert!(!few.notes.iter().any(|n| n.text.contains("not listed")), "under the cap, nothing is counted apart");
+}
+
+/// A provisional note said past the cap is withdrawn from its closing note however many other
+/// notes came past the cap before it, and after its report is merged into another (#4378).
+#[test]
+fn a_note_past_many_past_the_cap_can_be_withdrawn() {
+    let closing = |r: &Report| r.notes.iter().find(|n| n.text.ends_with(" more note(s) not listed")).map(|n| (n.text.clone(), n.count));
+    let mut r = Report::default();
+    // The cap, then as many different notes again past it, then the provisional one.
+    for i in 0..(2 * MAX_NOTES) {
+        r.approximated("a", format!("note {i}"));
+    }
+    r.approximated("a", "provisional");
+    assert_eq!(closing(&r), Some((format!("{} more note(s) not listed", MAX_NOTES + 1), MAX_NOTES + 1)));
+    r.forget("a", NoteKind::Approximated, "provisional");
+    assert_eq!(closing(&r), Some((format!("{MAX_NOTES} more note(s) not listed"), MAX_NOTES)));
+    // Withdrawn once, it takes nothing more away.
+    r.forget("a", NoteKind::Approximated, "provisional");
+    assert_eq!(closing(&r).map(|c| c.1), Some(MAX_NOTES));
+    // Merged into another report, the notes past the cap are that layer's and can be withdrawn.
+    let mut other = Report::default();
+    for i in 0..MAX_NOTES {
+        other.skipped("x", format!("note {i}"));
+    }
+    other.skipped("x", "provisional");
+    let mut merged = Report::default();
+    merged.merge_as("print layouts", &other);
+    assert_eq!(closing(&merged).map(|c| c.1), Some(1));
+    merged.forget("x", NoteKind::Skipped, "provisional");
+    assert_eq!(closing(&merged).map(|c| c.1), Some(1), "under its old layer it isn't found");
+    merged.forget("print layouts", NoteKind::Skipped, "provisional");
+    assert_eq!(closing(&merged), None, "the closing note goes with its last note");
+    // A report that never reached the cap has no closing note, and withdrawing changes nothing.
+    let mut few = Report::default();
+    few.approximated("a", "provisional");
+    few.forget("a", NoteKind::Approximated, "never said");
+    assert_eq!((few.notes.len(), closing(&few)), (1, None));
+}
+
+/// Past [`MAX_PAST`] remembered notes, a further one stays counted when withdrawn (more, never
+/// fewer); one remembered before is still withdrawn.
+#[test]
+fn notes_past_the_remembered_ones_stay_counted() {
+    let count = |r: &Report| r.notes.iter().find(|n| n.text.ends_with(" more note(s) not listed")).map(|n| n.count);
+    let mut r = Report::default();
+    for i in 0..(MAX_NOTES + MAX_PAST) {
+        r.approximated("a", format!("note {i}"));
+    }
+    r.approximated("a", "after");
+    assert_eq!(count(&r), Some(MAX_PAST + 1));
+    r.forget("a", NoteKind::Approximated, "after");
+    assert_eq!(count(&r), Some(MAX_PAST + 1), "not remembered, it stays counted");
+    r.forget("a", NoteKind::Approximated, &format!("note {MAX_NOTES}"));
+    assert_eq!(count(&r), Some(MAX_PAST), "a remembered one is withdrawn");
 }
 
 #[test]
@@ -409,7 +479,7 @@ fn pattern_fills_carry_over_as_stacked_fills() {
         <Option name="size" value="0.2"/><Option name="size_unit" value="MM"/><Option name="outline_style" value="no"/></Option></layer></symbol></layer>"#;
     let (fills, renderer, report) = read(&format!("{}{dots}", simple("solid")));
     assert_eq!(fills.len(), 2, "{fills:?}");
-    assert_eq!(fills[0], FillLayer { color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }, "bottom first");
+    assert_eq!(fills[0], FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }, "bottom first");
     let mm = |v: f32| v * 96.0 / 25.4;
     let FillPattern::Dots { size, spacing, displacement, outline, .. } = fills[1].pattern else { panic!("{fills:?}") };
     assert_eq!(fills[1].color, Some(Rgba::rgb(0, 0, 255)));
@@ -649,15 +719,44 @@ fn a_labels_wrapping_and_repeat_carry_over() {
     assert_eq!(c.repeat, Some(30.0));
     let (c, _) = read(r#"<placement placement="2" repeatDistance="30" repeatDistanceUnit="1"/>"#);
     assert!(c.repeat.is_some_and(|r| (r - 30.0 * 72.0 / 25.4).abs() < 1e-3), "{:?}", c.repeat);
+    // An overrun along a line, in its units; 0, QGIS's default, and labels off lines set none.
+    let (c, _) = read(r#"<placement placement="2" overrunDistance="5" overrunDistanceUnit="MM"/>"#);
+    assert!(c.overrun.is_some_and(|o| (o - 5.0 * 72.0 / 25.4).abs() < 1e-3), "{:?}", c.overrun);
+    assert_eq!(read(r#"<placement placement="2" overrunDistance="0"/>"#).0.overrun, None);
+    // Lines labelled otherwise use it in QGIS, not here, and that is said; horizontal ones use
+    // none. Past RustGIS's range it is held, and said.
+    let (c, report) = read(r#"<placement placement="1" overrunDistance="5"/>"#);
+    assert_eq!(c.overrun, None);
+    assert!(report.notes.iter().any(|n| n.text.contains("overrun distances off parallel and curved")), "{:?}", report.notes);
+    // A style file names its geometry apart: a point's (0) uses none, so nothing is said.
+    let qml = r#"<qgis version="4.2.3"><labeling type="simple"><settings><text-style fieldName="name"/>
+        <placement placement="1" overrunDistance="5"/></settings></labeling><layerGeometryType>0</layerGeometryType></qgis>"#;
+    let mut report = Report::default();
+    assert!(read_style(qml, "Towns", &mut report).unwrap().labels.is_some());
+    assert!(!report.notes.iter().any(|n| n.text.contains("overrun")), "{:?}", report.notes);
+    // A distance that overflows when turned into points is held like any other past 200.
+    let (c, report) = read(r#"<placement placement="2" overrunDistance="1e308"/>"#);
+    assert_eq!(c.overrun, Some(200.0));
+    assert!(report.notes.iter().any(|n| n.text.contains("held to 200")), "{:?}", report.notes);
+    let (c, report) = read(r#"<placement placement="4" overrunDistance="5"/>"#);
+    assert_eq!(c.overrun, None);
+    assert!(!report.notes.iter().any(|n| n.text.contains("overrun")), "{:?}", report.notes);
+    let (c, report) = read(r#"<placement placement="2" overrunDistance="100" overrunDistanceUnit="MM"/>"#);
+    assert_eq!(c.overrun, Some(200.0));
+    assert!(report.notes.iter().any(|n| n.text.contains("overrun distances past 200 points")), "{:?}", report.notes);
+    let (_, report) = read(r#"<placement placement="2" overrunDistance="5" overrunDistanceUnit="MM"/>"#);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
     // Round polygons RustGIS labels once, and says so.
     let (c, report) = read(r#"<placement placement="7" repeatDistance="30"/>"#);
     assert_eq!(c.repeat, None);
     assert!(report.notes.iter().any(|n| n.text.contains("repeated round polygons")), "{:?}", report.notes);
     let qgs = r#"<qgis version="4.2.3"><projectlayers><maplayer type="vector" geometry="Polygon" labelsEnabled="1"><id>p</id><datasource>/d/p.shp</datasource><layername>P</layername><provider>ogr</provider>
-        <labeling type="simple"><settings><text-style fieldName="nr"/><placement placement="2" repeatDistance="30"/></settings></labeling></maplayer></projectlayers></qgis>"#;
+        <labeling type="simple"><settings><text-style fieldName="nr"/><placement placement="2" repeatDistance="30" overrunDistance="5"/></settings></labeling></maplayer></projectlayers></qgis>"#;
     let mut report = Report::default();
     let p = read_project(qgs, "", &mut report).unwrap();
     assert_eq!(p.layers[0].style.labels.as_ref().unwrap().default.repeat, None);
+    assert_eq!(p.layers[0].style.labels.as_ref().unwrap().default.overrun, None, "a polygon's outline");
+    assert!(!report.notes.iter().any(|n| n.text.contains("overrun")), "QGIS uses none on a polygon: {:?}", report.notes);
     assert!(report.notes.iter().any(|n| n.text.contains("repeated round polygons")), "{:?}", report.notes);
     // A placement QGIS doesn't repeat (horizontal, inside the polygon) keeps the distance unused:
     // not noted.
@@ -733,7 +832,7 @@ fn files_of_qgis_1_and_2_read_by_their_old_names() {
 #[test]
 fn what_rustgis_has_no_place_for_is_noted() {
     let effect = r#"<effect enabled="1" type="effectStack"><effect type="drawSource"><Option type="Map"><Option name="enabled" value="1"/></Option></effect>
-        <effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/></Option></effect></effect>"#;
+        <effect type="innerShadow"><Option type="Map"><Option name="enabled" value="1"/></Option></effect></effect>"#;
     let plain = r#"<effect enabled="1" type="effectStack"><effect type="drawSource"><Option type="Map"><Option name="enabled" value="1"/></Option></effect>
         <effect type="outerGlow"><Option type="Map"><Option name="enabled" value="0"/></Option></effect></effect>"#;
     let qgs = format!(
@@ -800,6 +899,370 @@ fn what_rustgis_has_no_place_for_is_noted() {
     // Its time by a date field is read now, not noted.
     assert!(!said("A", "time settings"), "{:?}", report.notes);
     assert_eq!(p.layers.iter().find(|l| l.name == "A").and_then(|l| l.style.time.as_deref()), Some("day"));
+}
+
+/// A corpus style, read for a layer named "polygons".
+fn corpus_style(file: &str) -> (Style, Report) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml").join(file);
+    let mut report = Report::default();
+    let s = read_style(&std::fs::read_to_string(path).unwrap(), "polygons", &mut report).unwrap();
+    (s, report)
+}
+
+/// QGIS's drop shadow and outer glow carry over as the layer's shadow and glow (#882 piece 9a):
+/// the renderer's as they are, a symbol layer's under the whole layer, noted; sizes in
+/// millimetres as points, QGIS's angle clockwise from up, its blur and glow spread scaled to draw
+/// as QGIS 4.4.0 draws them. The effects RustGIS hasn't are noted,
+/// and a style without any takes the layer's off.
+#[test]
+fn drop_shadows_and_outer_glows_carry_over_as_the_layers() {
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    // The corpus's drop shadow on its fill layer, alone in its stack: 2 mm at 135°, blurred 2.645 mm.
+    let (s, report) = corpus_style("effect-dropShadow.qml");
+    let sh = s.shadow.flatten().expect("a shadow");
+    let d = 2.0 * 96.0 / 25.4;
+    assert!(near(sh.dx, d * std::f64::consts::FRAC_1_SQRT_2) && near(sh.dy, sh.dx), "{sh:?}");
+    assert!(near(sh.blur, 1.5 * 2.645 * 96.0 / 25.4) && sh.opacity == 1.0 && sh.color == Rgba::rgb(0, 0, 0), "{sh:?}");
+    assert_eq!(s.glow, Some(None));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("drawn under the whole layer")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("no Source effect with it")), "{t:?}");
+    assert!(!t.iter().any(|t| t.contains("draw effects")), "{t:?}");
+
+    // The outer glow: white, half opaque, spread 2 mm.
+    let (s, _) = corpus_style("effect-outerGlow.qml");
+    let g = s.glow.flatten().expect("a glow");
+    assert!(near(g.spread, d / 2.0) && g.opacity == 0.5 && g.color == Rgba::rgb(255, 255, 255), "{g:?}");
+    assert_eq!(s.shadow, Some(None));
+
+    // As QGIS's dialog makes them, the source drawn after: the renderer's shadow, 1.5 mm to the
+    // right, 60% opaque, read as it is (only its Multiply said, drawn normally); a symbol layer's
+    // blue glow under the whole layer.
+    let (s, report) = corpus_style("effect-renderer-dropShadow-source.qml");
+    let sh = s.shadow.flatten().expect("a shadow");
+    assert!(near(sh.dx, 1.5 * 96.0 / 25.4) && near(sh.dy, 0.0) && near(sh.opacity, 0.6), "{sh:?}");
+    assert_eq!(texts(&report), ["drop shadows' blending modes, drawn as RustGIS blends them"]);
+    let (s, report) = corpus_style("effect-outerGlow-source.qml");
+    let g = s.glow.flatten().expect("a glow");
+    assert!(near(g.spread, 0.5 * 96.0 / 25.4) && g.color == Rgba::rgb(0, 0, 255), "{g:?}");
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("drawn under the whole layer")) && !t.iter().any(|t| t.contains("no Source")), "{t:?}");
+
+    // An inner glow is noted, and leaves the layer neither shadow nor glow.
+    let (s, report) = corpus_style("effect-innerGlow.qml");
+    assert_eq!((s.shadow, s.glow), (Some(None), Some(None)));
+    assert!(texts(&report).iter().any(|t| t == "draw effects RustGIS hasn't: inner glows"), "{:?}", texts(&report));
+
+    // The renderer's own, drawn with its source as QGIS's dialog makes it, is the layer's as it
+    // is; a symbol layer's glow, which the renderer hasn't, is the layer's glow.
+    let stack = |inner: &str| {
+        format!(
+            r#"<effect enabled="1" type="effectStack">{inner}<effect type="drawSource"><Option type="Map"><Option name="enabled" value="1"/></Option></effect></effect>"#
+        )
+    };
+    let shadow = r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="offset_distance" value="4"/><Option name="offset_unit" value="Point"/><Option name="offset_angle" value="90"/><Option name="blur_level" value="0"/><Option name="opacity" value="0.25"/><Option name="color" value="10,20,30,255"/></Option></effect>"#;
+    let glow = r#"<effect type="outerGlow"><Option type="Map"><Option name="enabled" value="1"/><Option name="color_type" value="1"/><Option name="color1" value="0,0,255,255"/><Option name="spread" value="1"/><Option name="spread_unit" value="Pixel"/></Option></effect>"#;
+    let qml = |renderer: &str, layer: &str| {
+        format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{renderer}<symbols><symbol type="fill" name="0" alpha="1">
+            <layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="color" value="1,2,3,255"/></Option>{layer}</layer></symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let mut report = Report::default();
+    let s = read_style(&qml(&stack(shadow), &stack(glow)), "polygons", &mut report).unwrap();
+    let sh = s.shadow.flatten().unwrap();
+    assert!(near(sh.dx, 4.0 * 96.0 / 72.0) && near(sh.dy, 0.0) && sh.blur == 0.0 && sh.opacity == 0.25, "{sh:?}");
+    assert_eq!(sh.color, Rgba::rgb(10, 20, 30));
+    assert!(s.glow.flatten().is_some(), "the symbol layer's glow, the renderer having none");
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("under the whole layer")) && !t.iter().any(|t| t.contains("besides the layer's own")), "{t:?}");
+    assert!(!t.iter().any(|t| t.contains("no Source")), "{t:?}");
+    // A glow coloured by a ramp takes its first colour, said.
+    let mut report = Report::default();
+    let s = read_style(&qml(&stack(glow), ""), "polygons", &mut report).unwrap();
+    let g = s.glow.flatten().unwrap();
+    assert_eq!((g.color, g.spread), (Rgba::rgb(0, 0, 255), 0.5));
+    assert!(texts(&report).iter().any(|t| t.contains("ramp, drawn in its first colour")));
+
+    // Applied, they are the layer's; a style without any takes them off.
+    let mut l = polygons_in(rustgis_data::raster::Crs::Epsg(2056));
+    s.apply(&mut l);
+    assert_eq!((l.shadow, l.glow), (None, Some(g)));
+    corpus_style("effect-dropShadow.qml").0.apply(&mut l);
+    assert!(l.shadow.is_some() && l.glow.is_none());
+    corpus_style("effect-drawSource.qml").0.apply(&mut l);
+    assert_eq!((l.shadow, l.glow), (None, None));
+    // A heat map style, which sets no renderer of RustGIS's, takes them off too.
+    let mut p = points_in(rustgis_data::raster::Crs::Epsg(2056));
+    p.shadow = Some(crate::effects::DropShadow::default());
+    let (heat, _) = corpus_style("renderer-heatmapRenderer.qml");
+    assert!(heat.heat.is_some() && heat.renderer.is_none(), "{heat:?}");
+    heat.apply(&mut p);
+    assert_eq!((p.shadow, p.glow), (None, None));
+}
+
+/// A shadow and a glow are each the outermost one QGIS gives: a glow alone on a wrapper renderer
+/// or on the renderer leaves the shadow inside it, or a symbol layer's, the layer's. An
+/// annotation's or a layout item's symbol says its shadow is left out.
+#[test]
+fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let on = r#"<Option type="Map"><Option name="enabled" value="1"/></Option>"#;
+    let stack = |inner: &str| format!(r#"<effect enabled="1" type="effectStack">{inner}<effect type="drawSource">{on}</effect></effect>"#);
+    let shadow = stack(&format!(r#"<effect type="dropShadow">{on}</effect>"#));
+    let glow = stack(&format!(r#"<effect type="outerGlow">{on}</effect>"#));
+    let symbol = |kind: &str, class: &str, fx: &str| {
+        format!(
+            r#"<symbols><symbol type="{kind}" name="0" alpha="1"><layer class="{class}" enabled="1"><Option type="Map"><Option name="color" value="1,2,3,255"/></Option>{fx}</layer></symbol></symbols>"#
+        )
+    };
+    // A point cluster renderer with a glow, round a single symbol with a shadow.
+    let inner = format!(r#"<renderer-v2 type="singleSymbol">{shadow}{}</renderer-v2>"#, symbol("marker", "SimpleMarker", ""));
+    let qml = format!(r#"<qgis version="4.4.0"><renderer-v2 type="pointCluster" tolerance="3">{glow}{inner}</renderer-v2></qgis>"#);
+    let mut report = Report::default();
+    let s = read_style(&qml, "points", &mut report).unwrap();
+    assert!(s.shadow.flatten().is_some() && s.glow.flatten().is_some(), "{:?} {:?}", s.shadow, s.glow);
+    assert!(!texts(&report).iter().any(|t| t.contains("left out") && t.contains("glow")), "{:?}", texts(&report));
+    // The cluster's own symbol (RustGIS draws its own circle): its shadow is said, coded; one without
+    // effects says nothing.
+    for (fx, said) in [(shadow.as_str(), true), ("", false)] {
+        let centre = format!(
+            r#"<symbol type="marker" name="centerSymbol" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"/>{fx}</layer></symbol>"#
+        );
+        let qml = format!(r#"<qgis version="4.4.0"><renderer-v2 type="pointCluster" tolerance="3">{inner}{centre}</renderer-v2></qgis>"#);
+        let mut report = Report::default();
+        read_style(&qml, "points", &mut report).unwrap();
+        let coded = report.notes.iter().any(|n| {
+            n.text.contains("point cluster renderer's own symbol") && n.loss == Some(rustgis_data::loss::LossCode::DroppedStyleEffect)
+        });
+        assert_eq!(coded, said, "{:?}", report.notes);
+        // Where the clusters don't go on (a layer that isn't of points), it is taken back.
+        let mut report = Report::default();
+        let s = read_style(&qml, "points", &mut report).unwrap();
+        s.not_grouped("points", &mut report);
+        assert!(!report.notes.iter().any(|n| n.text.contains("renderer's own symbol")), "{:?}", report.notes);
+    }
+    // The renderer's glow and a symbol layer's shadow: both, the shadow under the whole layer.
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{glow}{}</renderer-v2></qgis>"#,
+        symbol("fill", "SimpleFill", &shadow)
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(s.shadow.flatten().is_some() && s.glow.flatten().is_some(), "{:?} {:?}", s.shadow, s.glow);
+    let t = texts(&report);
+    assert!(
+        t.iter().any(|t| t.contains("drawn under the whole layer")) && !t.iter().any(|t| t.contains("besides the layer's own")),
+        "{t:?}"
+    );
+    // A shadow in one symbol layer and a glow in another: both, nothing said to differ.
+    let two = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">
+        <layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer><layer class="SimpleFill" enabled="1"><Option type="Map"/>{glow}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    let s = read_style(&two, "polygons", &mut report).unwrap();
+    assert!(s.shadow.flatten().is_some() && s.glow.flatten().is_some());
+    assert!(!texts(&report).iter().any(|t| t.contains("different shadows")), "{:?}", texts(&report));
+    // The same shadow on both: the symbol layer's is left out, said.
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{shadow}{}</renderer-v2></qgis>"#,
+        symbol("fill", "SimpleFill", &shadow)
+    );
+    let mut report = Report::default();
+    read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(texts(&report).iter().any(|t| t.contains("besides the layer's own")), "{:?}", texts(&report));
+
+    // A renderer's effect saved on its own (no stack, no `enabled` attribute) is read; its blur from
+    // before blurs had a unit is pixels, which QGIS reads as millimetres times 0.2645.
+    let lone = r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blur_level" value="10"/></Option></effect>"#;
+    let qml = format!(
+        r#"<qgis version="2.18.0"><renderer-v2 type="singleSymbol">{lone}{}</renderer-v2></qgis>"#,
+        symbol("fill", "SimpleFill", "")
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    let sh = s.shadow.flatten().expect("the lone shadow");
+    assert!((sh.blur - 1.5 * 2.645 * 96.0 / 25.4).abs() < 1e-3, "{sh:?}");
+    // A graduated renderer by an expression keeps its first range's symbol: a shadow of a range
+    // left out isn't the layer's.
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="graduatedSymbol" attr="value * 2"><ranges><range lower="0" upper="1" symbol="0" render="true"/><range lower="1" upper="2" symbol="1" render="true"/></ranges>
+        <symbols><symbol type="fill" name="0" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/></layer></symbol>
+        <symbol type="fill" name="1" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(matches!(s.renderer, Some(Renderer::Single(_))), "{:?}", s.renderer);
+    assert_eq!((s.shadow, s.glow), (Some(None), Some(None)));
+
+    // So does a rule-based renderer drawn with its first rule's symbol, its rules too many to
+    // class by: a later rule's shadow isn't the layer's.
+    let mut rules = String::new();
+    for i in 0..202 {
+        let sy = if i == 1 { "1" } else { "0" };
+        rules.push_str(&format!(r#"<rule key="r{i}" symbol="{sy}" filter="&quot;value&quot; &gt; {i}"/>"#));
+    }
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="RuleRenderer"><rules key="root">{rules}</rules>
+        <symbols><symbol type="fill" name="0" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/></layer></symbol>
+        <symbol type="fill" name="1" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(matches!(s.renderer, Some(Renderer::Single(_))), "{:?} {:?}", s.renderer, texts(&report));
+    assert_eq!((s.shadow, s.glow), (Some(None), Some(None)));
+
+    // An SVG fill's own symbol, read for its colour only: a blur, which RustGIS has none of, is
+    // said.
+    let blur = stack(&format!(r#"<effect type="blur">{on}</effect>"#));
+    let svg = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1"><layer class="SVGFill" enabled="1"><Option type="Map"/>
+        <symbol type="line" name="@0@0" alpha="1"><layer class="SimpleLine" enabled="1"><Option type="Map"/>{blur}</layer></symbol></layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    read_style(&svg, "polygons", &mut report).unwrap();
+    assert!(texts(&report).iter().any(|t| t.contains("draw effects RustGIS hasn't: blurs")), "{:?}", texts(&report));
+    // Its shadow is said too, a plain one says nothing.
+    for (fx, said) in [(shadow.as_str(), true), ("", false)] {
+        let svg = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1"><layer class="SVGFill" enabled="1"><Option type="Map"/>
+            <symbol type="line" name="@0@0" alpha="1"><layer class="SimpleLine" enabled="1"><Option type="Map"/>{fx}</layer></symbol></layer></symbol></symbols></renderer-v2></qgis>"#
+        );
+        let mut report = Report::default();
+        read_style(&svg, "polygons", &mut report).unwrap();
+        assert_eq!(texts(&report).iter().any(|t| t.contains("of a pattern fill's lines or markers")), said, "{:?}", texts(&report));
+    }
+
+    // Each draw-effect note carries its loss code; a shadow that only changes the next effect
+    // (QGIS's draw mode 0) is said as left out.
+    let modifier = stack(
+        r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="draw_mode" value="0"/></Option></effect>"#,
+    );
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{modifier}{}</renderer-v2></qgis>"#,
+        symbol("fill", "SimpleFill", &glow)
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(s.shadow.flatten().is_none() && s.glow.flatten().is_some(), "{:?} {:?}", s.shadow, s.glow);
+    let coded = |code: rustgis_data::loss::LossCode, text: &str| report.notes.iter().any(|n| n.loss == Some(code) && n.text.contains(text));
+    assert!(coded(rustgis_data::loss::LossCode::DroppedStyleEffect, "only change the next effect"), "{:?}", report.notes);
+    assert!(coded(rustgis_data::loss::LossCode::ApproximatedStyleEffect, "drawn under the whole layer"), "{:?}", report.notes);
+    assert!(
+        report
+            .notes
+            .iter()
+            .filter(|n| n.text.contains("shadow") || n.text.contains("glow") || n.text.contains("draw effects"))
+            .all(|n| n.loss.is_some()),
+        "{:?}",
+        report.notes
+    );
+
+    // A shadow's own Multiply is said (RustGIS draws it normally, beneath the layer), Normal isn't;
+    // an offset in map units is said with the effects' code.
+    for (mode, said) in
+        [(r#"<Option name="blend_mode" value="13"/>"#, true), ("", true), (r#"<Option name="blend_mode" value="0"/>"#, false)]
+    {
+        let fx = stack(&format!(
+            r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/>{mode}<Option name="offset_unit" value="MapUnit"/></Option></effect>"#
+        ));
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol" referencescale="25000">{fx}{}</renderer-v2></qgis>"#,
+            symbol("fill", "SimpleFill", "")
+        );
+        let mut report = Report::default();
+        read_style(&qml, "polygons", &mut report).unwrap();
+        assert_eq!(texts(&report).iter().any(|t| t.contains("blending modes")), said, "{:?}", texts(&report));
+        assert!(
+            report.notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedStyleEffect)
+                && n.text.starts_with("a shadow's or glow's sizes in map units")),
+            "{:?}",
+            report.notes
+        );
+    }
+    // A setting that is there but doesn't read is said, drawn at QGIS's default; a switched-off
+    // stack inside the stack is passed over, not said as one RustGIS hasn't.
+    for (bad, said) in
+        [(r#"<Option name="offset_distance" value="x"/>"#, true), (r#"<Option name="color" value="nope"/>"#, true), ("", false)]
+    {
+        let fx = stack(&format!(
+            r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="0"/>{bad}</Option></effect><effect enabled="0" type="effectStack">{shadow}</effect>"#
+        ));
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{fx}{}</renderer-v2></qgis>"#,
+            symbol("fill", "SimpleFill", "")
+        );
+        let mut report = Report::default();
+        let s = read_style(&qml, "polygons", &mut report).unwrap();
+        assert!(s.shadow.flatten().is_some());
+        let t = texts(&report);
+        assert_eq!(t.iter().any(|t| t.contains("settings that don't read")), said, "{t:?}");
+        assert!(!t.iter().any(|t| t.contains("stacks inside a stack")), "{t:?}");
+    }
+    // An opacity that doesn't read gives way to a transparency, as QGIS reads them; still said.
+    let fx = stack(
+        r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="opacity" value="bad"/><Option name="transparency" value="0.75"/></Option></effect>"#,
+    );
+    let qml =
+        format!(r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{fx}{}</renderer-v2></qgis>"#, symbol("fill", "SimpleFill", ""));
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    let sh = s.shadow.flatten().expect("a shadow");
+    assert!((sh.opacity - 0.25).abs() < 1e-9, "{sh:?}");
+    assert!(texts(&report).iter().any(|t| t.contains("settings that don't read")), "{:?}", texts(&report));
+    // An opacity outside 0 to 1 is drawn at its nearest, said; one within it isn't.
+    for (value, said) in [("1.5", true), ("-0.2", true), ("0.5", false)] {
+        let fx = stack(&format!(
+            r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="0"/><Option name="opacity" value="{value}"/></Option></effect>"#
+        ));
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{fx}{}</renderer-v2></qgis>"#,
+            symbol("fill", "SimpleFill", "")
+        );
+        let mut report = Report::default();
+        let s = read_style(&qml, "polygons", &mut report).unwrap();
+        let sh = s.shadow.flatten().expect("a shadow");
+        assert!((0.0..=1.0).contains(&sh.opacity), "{sh:?}");
+        assert_eq!(texts(&report).iter().any(|t| t.contains("opacity outside 0 to 1")), said, "{value}: {:?}", texts(&report));
+    }
+    // The renderer's shadow, and two different ones in its symbol layers: those are left out, not
+    // said to be drawn as the first.
+    let other = stack(
+        r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="offset_distance" value="5"/></Option></effect>"#,
+    );
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{shadow}<symbols><symbol type="fill" name="0" alpha="1">
+        <layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer><layer class="SimpleFill" enabled="1"><Option type="Map"/>{other}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    read_style(&qml, "polygons", &mut report).unwrap();
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("besides the layer's own")) && !t.iter().any(|t| t.contains("all drawn as the first")), "{t:?}");
+    // Without the renderer's, the first is drawn and the difference said.
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">
+        <layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer><layer class="SimpleFill" enabled="1"><Option type="Map"/>{other}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(texts(&report).iter().any(|t| t.contains("all drawn as the first")), "{:?}", texts(&report));
+
+    // A symbol of its own, as an annotation's or a layout item's: its shadow is said, a plain one
+    // says nothing.
+    let bare = format!(r#"<effect type="dropShadow">{on}</effect>"#);
+    for (fx, said) in [(shadow.as_str(), true), (bare.as_str(), true), ("", false)] {
+        let xml = format!(
+            r#"<symbol type="fill" name="0" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/>{fx}</layer></symbol>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let mut report = Report::default();
+        symbol::read_alone(doc.root_element(), "Notes", &mut report);
+        assert_eq!(texts(&report).iter().any(|t| t.contains("drop shadows and outer glows of annotations")), said, "{:?}", texts(&report));
+        // How it would be drawn isn't said of one left out.
+        assert!(!texts(&report).iter().any(|t| t.contains("drawn with them") || t.contains("drawn under them")), "{:?}", texts(&report));
+    }
 }
 
 /// A raster style file with `renderer` as its renderer and `pipe` after it in the pipe.
@@ -1205,6 +1668,60 @@ fn annotations_carry_over_as_graphics() {
     }
 }
 
+/// An annotation's line symbol of an arrow line is drawn as the arrow's body, in one colour.
+#[test]
+fn an_annotations_arrow_line_is_drawn_as_its_body() {
+    // The styled annotations' first line, its simple line swapped for an arrow line with no outline.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qgs");
+    let text = std::fs::read_to_string(root.join("annotations-styled.qgs")).unwrap();
+    let start = text.find(r#"<layer class="SimpleLine" enabled="1" id="{29d5d8ec"#).unwrap();
+    let end = start + text[start..].find("</layer>").unwrap() + "</layer>".len();
+    let arrow = format!(
+        r#"<layer class="ArrowLine" enabled="1" pass="0"><Option type="Map"><Option name="arrow_width" value="2"/><Option name="arrow_start_width" value="1"/></Option>{}</layer>"#,
+        arrow_fill("1", "200,100,0,255", "0,0,0,255", "0.3", "no")
+    );
+    let text = format!("{}{arrow}{}", &text[..start], &text[end..]);
+    let mut report = Report::default();
+    let project = read_project(&text, "/p/qgs", &mut report).unwrap();
+    let layer = project.layers.iter().find(|l| l.kind == "annotation").unwrap();
+    let line = layer.annotations.iter().find(|a| a.graphic.outline == Some(Rgba::rgb(200, 100, 0))).unwrap();
+    assert_eq!(line.graphic.kind, "line");
+    // Its widest body (2 mm), not its outline's width, which it hasn't.
+    assert!((line.graphic.width.unwrap() - 2.0 * 96.0 / 25.4).abs() < 1e-3, "{line:?}");
+    // The fixture's one other plain symbol is said; the arrow isn't counted with it.
+    assert!(report.notes.iter().any(|n| n.text.starts_with("an annotation's symbol of dashes, offsets, patterns")), "{:?}", report.notes);
+    // Said as an arrow alone (not also as a plain symbol): its heads left out, with its code.
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("symbol with an arrow line, drawn as one plain line in its top layer's colour and width")
+                && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)),
+        "{:?}",
+        report.notes
+    );
+    // A body wider than a graphic's line goes is cut to it when it becomes one, said.
+    let wide = text.replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="25"/>"#);
+    let mut report = Report::default();
+    let project = read_project(&wide, "/p/qgs", &mut report).unwrap();
+    let layer = project.layers.iter().find(|l| l.kind == "annotation").unwrap();
+    let line = layer.annotations.iter().find(|a| a.graphic.outline == Some(Rgba::rgb(200, 100, 0))).unwrap();
+    assert!(crate::graphics::cut(&line.graphic), "{line:?}");
+    assert!(report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains("line larger")), "{:?}", report.notes);
+    // An arrow with an offset, which the graphic's line hasn't, is said by the same one note (the
+    // plain note stays the fixture's one other symbol's: the arrow isn't counted in it).
+    let offset = text
+        .replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="2"/><Option name="offset" value="1"/>"#);
+    let mut report = Report::default();
+    read_project(&offset, "/p/qgs", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.starts_with("an annotation's symbol of dashes, offsets")), "{:?}", report.notes);
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("without heads, outline, offset, dashes, markers or the layers under it")),
+        "{:?}",
+        report.notes
+    );
+}
+
 /// A point text without an alignment (a file from before QGIS wrote one) is left aligned, as
 /// QGIS reads it; a picture naming no file and a huge font are noted.
 #[test]
@@ -1326,7 +1843,7 @@ fn every_corpus_file_reads() {
     };
     // Pin the corpus sizes so a regeneration cannot silently drop fixtures.
     let styles = files("generated/qml", &["qml"]);
-    assert_eq!(styles.len(), 135, "style corpus changed: {styles:?}");
+    assert_eq!(styles.len(), 137, "style corpus changed: {styles:?}");
     // Raster image markers' files are found from the style's folder and the project's.
     let mut read = |source: &str, _: Option<&SvgColours>| {
         use base64::Engine;
@@ -1464,6 +1981,271 @@ fn marker_and_hashed_lines_carry_over_as_strokes_of_marks() {
     assert_eq!(s.line_strokes.unwrap()[1].markers.unwrap().at, Placements::VERTICES);
     let said = |kind: NoteKind, part: &str| report.notes.iter().any(|n| n.kind == kind && n.text.contains(part));
     assert!(said(NoteKind::Approximated, "curve points") && said(NoteKind::Skipped, "\"somethingnew\""), "{:?}", report.notes);
+}
+
+/// A line style of one arrow line, its settings `arrow` (QGIS's `Option`s) and its fill symbol's
+/// layers `fill`, as QGIS 4.4.0 saves them.
+fn arrow_qml(line_alpha: &str, arrow: &str, fill: &str) -> String {
+    format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols>
+      <symbol type="line" name="0" alpha="{line_alpha}">
+        <layer class="ArrowLine" enabled="1" pass="0"><Option type="Map">{arrow}</Option>{fill}</layer>
+      </symbol></symbols></renderer-v2></qgis>"#
+    )
+}
+
+/// A simple fill of colour `color`, outlined in `outline` `width` mm wide (`style`), in a fill
+/// symbol of opacity `alpha`.
+fn arrow_fill(alpha: &str, color: &str, outline: &str, width: &str, style: &str) -> String {
+    format!(
+        r#"<symbol type="fill" name="@0@0" alpha="{alpha}"><layer class="SimpleFill" enabled="1" pass="0"><Option type="Map">
+          <Option name="color" type="QString" value="{color}"/><Option name="style" type="QString" value="solid"/>
+          <Option name="outline_color" type="QString" value="{outline}"/><Option name="outline_style" type="QString" value="{style}"/>
+          <Option name="outline_width" type="QString" value="{width}"/><Option name="outline_width_unit" type="QString" value="MM"/>
+        </Option></layer></symbol>"#
+    )
+}
+
+#[test]
+fn arrow_lines_carry_over_as_arrows() {
+    use crate::symbology::{ArrowHalf, ArrowHeads, LineArrow};
+    let mm = 96.0 / 25.4;
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let read = |qml: &str| {
+        let mut report = Report::default();
+        let strokes = read_style(qml, "Flows", &mut report).unwrap().line_strokes.unwrap_or_default();
+        (strokes, report)
+    };
+    let said = |report: &Report, kind: NoteKind, part: &str| report.notes.iter().any(|n| n.kind == kind && n.text.contains(part));
+    // As QGIS 4.4.0 saves its case B with an offset: heads at both ends, the left half, straight,
+    // one arrow per part, every size in its own unit.
+    let settings = r#"<Option name="arrow_start_width" type="QString" value="1"/><Option name="arrow_start_width_unit" type="QString" value="MM"/>
+        <Option name="arrow_type" type="QString" value="1"/><Option name="arrow_width" type="QString" value="2"/>
+        <Option name="arrow_width_unit" type="QString" value="MM"/><Option name="head_length" type="QString" value="3"/>
+        <Option name="head_length_unit" type="QString" value="MM"/><Option name="head_thickness" type="QString" value="12"/>
+        <Option name="head_thickness_unit" type="QString" value="Point"/><Option name="head_type" type="QString" value="2"/>
+        <Option name="is_curved" type="QString" value="0"/><Option name="is_repeated" type="QString" value="0"/>
+        <Option name="offset" type="QString" value="-1.5"/><Option name="offset_unit" type="QString" value="MM"/>
+        <Option name="ring_filter" type="QString" value="0"/>"#;
+    let (strokes, report) =
+        read(&arrow_qml("1", settings, &arrow_fill("1", "21,101,192,255,rgb:0.08,0.4,0.75,1", "0,0,0,255", "0.2", "solid")));
+    assert_eq!(strokes.len(), 1, "{strokes:?}");
+    let (s, a) = (strokes[0], strokes[0].arrow.unwrap());
+    assert_eq!((a.heads, a.half, a.curved, a.per_segment), (ArrowHeads::Both, ArrowHalf::Left, false, false));
+    assert!(near(a.start_width, mm) && near(a.end_width, 2.0 * mm) && near(a.head_length, 3.0 * mm), "{a:?}");
+    // 12 points: QGIS's points are 1/72 inch.
+    assert!(near(a.head_thickness, 12.0 * 96.0 / 72.0), "{a:?}");
+    assert_eq!((s.color, a.outline), (Some(Rgba::rgb(21, 101, 192)), Some(Rgba::rgb(0, 0, 0))));
+    assert!(near(s.width.unwrap(), 0.2 * mm) && near(s.offset, -1.5 * mm), "{s:?}");
+    assert!(s.markers.is_none() && s.dash.is_none());
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    // Settings QGIS leaves out take a new QGIS arrow's; the line's and its fill's opacity fade
+    // both colours; an outline that isn't drawn is none.
+    let (strokes, report) = read(&arrow_qml("0.5", "", &arrow_fill("0.5", "255,0,0,255", "0,0,255,255", "0.3", "no")));
+    let (s, a) = (strokes[0], strokes[0].arrow.unwrap());
+    assert_eq!(a, LineArrow::default());
+    assert_eq!((s.color, s.offset), (Some(Rgba::new(255, 0, 0, 64)), 0.0));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let (strokes, _) = read(&arrow_qml("0.5", "", &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert_eq!(strokes[0].arrow.unwrap().outline, Some(Rgba::new(0, 0, 255, 128)));
+
+    // A hairline outline (no width) is a point wide; sizes past RustGIS's are its largest: said.
+    let big =
+        r#"<Option name="head_length" value="50"/><Option name="head_length_unit" value="MM"/><Option name="arrow_width" value="-1"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", big, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0", "solid")));
+    let (s, a) = (strokes[0], strokes[0].arrow.unwrap());
+    assert_eq!((s.width, a.outline), (Some(1.0), Some(Rgba::rgb(0, 0, 255))));
+    assert_eq!((a.head_length, a.end_width), (crate::symbology::MAX_ARROW_SIZE, 0.0));
+    assert!(said(&report, NoteKind::Approximated, "hairline outlines of arrow lines"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "arrow line widths and heads outside 0 to 100 points"), "{:?}", report.notes);
+    // Each with its loss code, so `--strict`, Python and MCP see it.
+    assert!(report.notes.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)), "{:?}", report.notes);
+    // A negative length alone is said too, as is one too large to turn into points.
+    let odd = r#"<Option name="arrow_width" value="-1"/><Option name="head_length" value="1e308"/><Option name="head_type" value="7"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", odd, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    let a = strokes[0].arrow.unwrap();
+    assert_eq!((a.end_width, a.head_length, a.heads), (0.0, crate::symbology::MAX_ARROW_SIZE, ArrowHeads::End));
+    assert!(said(&report, NoteKind::Approximated, "arrow line widths and heads outside 0 to 100 points"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "heads of a kind RustGIS doesn't read (7)"), "{:?}", report.notes);
+    // A long unread value is quoted in part.
+    let long = format!(r#"<Option name="arrow_type" value="{}"/>"#, "x".repeat(500));
+    let (_, report) = read(&arrow_qml("1", &long, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert!(said(&report, NoteKind::Approximated, &format!("({}…), drawn whole", "x".repeat(16))), "{:?}", report.notes);
+    // As are curve and repeat settings that don't read: taken as on, QGIS's default.
+    let (strokes, report) = read(&arrow_qml(
+        "1",
+        r#"<Option name="is_curved" value="abc"/><Option name="is_repeated" value="true"/>"#,
+        &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid"),
+    ));
+    let a = strokes[0].arrow.unwrap();
+    assert!(a.curved && a.per_segment, "{a:?}");
+    assert!(said(&report, NoteKind::Approximated, "curve or repeat settings RustGIS doesn't read (abc)"), "{:?}", report.notes);
+    assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+    // An outline wider, or an offset further, than any stroke goes is drawn at that limit, as it
+    // would read back from a saved project: said.
+    let far = r#"<Option name="offset" value="-80"/><Option name="offset_unit" value="MM"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", far, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "60", "solid")));
+    assert_eq!((strokes[0].width, strokes[0].offset), (Some(crate::symbology::MAX_STROKE_WIDTH), -crate::symbology::MAX_STROKE_OFFSET));
+    assert!(said(&report, NoteKind::Approximated, "outlines wider than 50 points, drawn 50 wide"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "offsets past 100 points, drawn 100 points to their side"), "{:?}", report.notes);
+    // An offset too large to turn into points is past the limit, not none; an outline width too
+    // large to turn isn't used (here, a hairline), said.
+    let huge = r#"<Option name="offset" value="-1e308"/><Option name="offset_unit" value="MM"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", huge, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "1e308", "solid")));
+    assert_eq!((strokes[0].width, strokes[0].offset), (Some(1.0), -crate::symbology::MAX_STROKE_OFFSET));
+    assert!(
+        said(&report, NoteKind::Approximated, "outline widths too large or not a number")
+            && said(&report, NoteKind::Approximated, "offsets past"),
+        "{:?}",
+        report.notes
+    );
+    // So is one too large for a float either way, one not a number (`NaN`, `abc`), a simple line's in the fill
+    // symbol, or a transparent layer's below a shown hairline (which stays a hairline).
+    let infinite = arrow_fill("1", "255,0,0,255", "0,0,255,255", "1e400", "solid");
+    let below = arrow_fill("1", "255,0,0,255", "0,0,255,255", "-1e400", "solid");
+    let nan = arrow_fill("1", "255,0,0,255", "0,0,255,255", "NaN", "solid");
+    let text = arrow_fill("1", "255,0,0,255", "0,0,255,255", "abc", "solid");
+    let line = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid").replace(
+        "<layer class=\"SimpleFill\"",
+        "<layer class=\"SimpleLine\" enabled=\"1\"><Option type=\"Map\"><Option name=\"line_width\" value=\"1e308\"/></Option></layer><layer class=\"SimpleFill\"",
+    );
+    let hidden = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0", "solid").replace(
+        "<layer class=\"SimpleFill\"",
+        "<layer class=\"SimpleFill\" enabled=\"1\"><Option type=\"Map\"><Option name=\"outline_color\" value=\"0,0,0,0\"/><Option name=\"outline_width\" value=\"1e308\"/></Option></layer><layer class=\"SimpleFill\"",
+    );
+    for fill in [&infinite, &below, &nan, &text, &line, &hidden] {
+        let (strokes, report) = read(&arrow_qml("1", "", fill));
+        assert!(strokes[0].width.is_some_and(|w| w < 1.2), "{strokes:?}");
+        assert!(said(&report, NoteKind::Approximated, "outline widths too large or not a number"), "{:?}", report.notes);
+    }
+    assert_eq!(read(&arrow_qml("1", "", &hidden)).0[0].width, Some(1.0));
+    // An offset that isn't a number is none, said.
+    let (strokes, report) =
+        read(&arrow_qml("1", r#"<Option name="offset" value="abc"/>"#, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert_eq!(strokes[0].offset, 0.0);
+    assert!(said(&report, NoteKind::Approximated, "offsets that don't read as a number"), "{:?}", report.notes);
+    // As is one too large for a float, which reads as infinite.
+    let past = r#"<Option name="offset" value="-1e400"/><Option name="head_length" value="1e400"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", past, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert_eq!(
+        (strokes[0].offset, strokes[0].arrow.unwrap().head_length),
+        (-crate::symbology::MAX_STROKE_OFFSET, crate::symbology::MAX_ARROW_SIZE)
+    );
+    assert!(
+        said(&report, NoteKind::Approximated, "offsets past") && !said(&report, NoteKind::Approximated, "don't read"),
+        "{:?}",
+        report.notes
+    );
+    // A shown outline of no width is a hairline, whatever width a layer whose outline is off has.
+    let two = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0", "solid").replace(
+        "<layer class=\"SimpleFill\"",
+        "<layer class=\"SimpleFill\" enabled=\"1\"><Option type=\"Map\"><Option name=\"outline_style\" value=\"no\"/><Option name=\"outline_width\" value=\"0.26\"/></Option></layer><layer class=\"SimpleFill\"",
+    );
+    let (strokes, report) = read(&arrow_qml("1", "", &two));
+    assert_eq!(strokes[0].width, Some(1.0));
+    assert!(said(&report, NoteKind::Approximated, "filled with a pattern or several layers"), "{:?}", report.notes);
+    assert!(
+        said(&report, NoteKind::Approximated, "hairline") && !said(&report, NoteKind::Approximated, "outlines wider"),
+        "{:?}",
+        report.notes
+    );
+    // Only the limit passed is said: the offset alone, the outline alone.
+    let (_, report) = read(&arrow_qml("1", far, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert!(!said(&report, NoteKind::Approximated, "outlines wider than"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "offsets past"), "{:?}", report.notes);
+    let (_, report) = read(&arrow_qml("1", "", &arrow_fill("1", "255,0,0,255", "0,0,255,255", "60", "solid")));
+    assert!(
+        said(&report, NoteKind::Approximated, "outlines wider than") && !said(&report, NoteKind::Approximated, "offsets past"),
+        "{:?}",
+        report.notes
+    );
+    // A length that isn't a number takes a new QGIS arrow's, said.
+    let (strokes, report) = read(&arrow_qml(
+        "1",
+        r#"<Option name="head_length" value="abc"/>"#,
+        &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid"),
+    ));
+    assert_eq!(strokes[0].arrow.unwrap().head_length, LineArrow::default().head_length);
+    assert!(said(&report, NoteKind::Approximated, "don't read as a number"), "{:?}", report.notes);
+    assert!(!said(&report, NoteKind::Approximated, "widths and heads outside"), "{:?}", report.notes);
+
+    // An arrow line as a line pattern fill's line: a hatch as wide as its body, said.
+    let fill = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">
+        <layer class="LinePatternFill" enabled="1"><Option type="Map"><Option name="distance" value="5"/></Option>
+          <symbol type="line" name="@0@0" alpha="1"><layer class="ArrowLine" enabled="1"><Option type="Map"><Option name="arrow_width" value="2"/></Option>{}</layer></symbol>
+        </layer></symbol></symbols></renderer-v2></qgis>"#,
+        arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "no")
+    );
+    let mut report = Report::default();
+    let fills = read_style(&fill, "Areas", &mut report).unwrap().fill_layers.unwrap_or_default();
+    let hatch = fills.iter().find_map(|f| match f.pattern {
+        crate::fills::FillPattern::Hatch { width, .. } => Some((f.color, width)),
+        _ => None,
+    });
+    let (color, width) = hatch.unwrap_or_else(|| panic!("{fills:?}"));
+    assert_eq!(color, Some(Rgba::rgb(255, 0, 0)));
+    assert!(near(width, 2.0 * mm), "{width}");
+    assert!(said(&report, NoteKind::Approximated, "arrow lines in line pattern fills"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "without heads or outline"), "{:?}", report.notes);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("without heads") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)),
+        "{:?}",
+        report.notes
+    );
+    // A body wider than a hatch goes: the widest hatch, as the note says.
+    let wide = fill.replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="25"/>"#);
+    let fills = read_style(&wide, "Areas", &mut Report::default()).unwrap().fill_layers.unwrap_or_default();
+    assert!(
+        fills.iter().any(|f| matches!(f.pattern, crate::fills::FillPattern::Hatch { width, .. } if width == crate::fills::MAX_HATCH_WIDTH)),
+        "{fills:?}"
+    );
+
+    // A pattern fill is filled in its colour; an arrow line without its fill symbol is left out.
+    let hatched = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")
+        .replace(r#"<Option name="style" type="QString" value="solid"/>"#, r#"<Option name="style" type="QString" value="b_diagonal"/>"#);
+    let (strokes, report) = read(&arrow_qml("1", "", &hatched));
+    assert!(strokes[0].arrow.is_some());
+    assert!(said(&report, NoteKind::Approximated, "arrow lines filled with a pattern"), "{:?}", report.notes);
+    let (strokes, report) = read(&arrow_qml("1", "", ""));
+    assert!(strokes.is_empty(), "{strokes:?}");
+    assert!(said(&report, NoteKind::Skipped, "arrow lines without their fill symbol"), "{:?}", report.notes);
+    assert!(report.notes.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)), "{:?}", report.notes);
+}
+
+/// Symbols inside symbols, nested past any real file (arrow lines in line pattern fills, or fill
+/// symbols in line pattern fills), are read to a depth and left out past it, said, so the reading
+/// stays well within a thread's stack.
+#[test]
+fn symbols_nested_past_a_depth_are_left_out_not_overflowing() {
+    for (open, close) in [
+        (
+            r#"<layer class="LinePatternFill" enabled="1"><symbol type="line" name="l" alpha="1"><layer class="ArrowLine" enabled="1"><symbol type="fill" name="f" alpha="1">"#,
+            "</symbol></layer></symbol></layer>",
+        ),
+        (r#"<layer class="LinePatternFill" enabled="1"><symbol type="fill" name="f" alpha="1">"#, "</symbol></layer>"),
+    ] {
+        // Under the 256 elements a document may nest at all.
+        let deep = 200 / open.matches('<').count();
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+            open.repeat(deep),
+            close.repeat(deep)
+        );
+        let mut report = Report::default();
+        let read = read_style(&qml, "Deep", &mut report);
+        assert!(read.is_ok(), "{:?}", read.err());
+        assert!(
+            report.notes.iter().any(|n| n.text.contains("symbols nested deeper than 64 elements")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
+            "{:?}",
+            report.notes
+        );
+    }
 }
 
 #[test]
@@ -2461,6 +3243,62 @@ fn data_defined_symbol_settings_carry_over_as_expressions() {
     let s = read_style(&doubled, "roads", &mut report).unwrap();
     assert!(s.symbol_by.is_none_or(|b| b.stroke.is_none() && b.stroke_width.is_none()));
     assert!(report.notes.iter().any(|n| n.text.contains("line of several strokes")), "{:?}", report.notes);
+    // So is a lone arrow line's (its colour and outline are its fill symbol's), with its own code.
+    let arrow = line.replace(r#"<layer class="SimpleLine" enabled="1">"#, r#"<layer class="ArrowLine" enabled="1">"#).replace(
+        "</layer>\n        </symbol>",
+        &format!("{}</layer>\n        </symbol>", arrow_fill("1", "255,0,0,255", "0,0,0,255", "0.3", "solid")),
+    );
+    let mut report = Report::default();
+    let s = read_style(&arrow, "roads", &mut report).unwrap();
+    // Beside another stroke too: the colour may be the arrow's.
+    let beside = arrow.replace(
+        r#"<layer class="ArrowLine" enabled="1">"#,
+        r#"<layer class="SimpleLine" enabled="1"><Option type="Map"><Option name="line_color" value="0,0,255,255"/></Option></layer><layer class="ArrowLine" enabled="1">"#,
+    );
+    let mut two = Report::default();
+    let mixed = read_style(&beside, "roads", &mut two).unwrap();
+    assert!(mixed.line_strokes.is_some_and(|l| l.len() == 2 && l[1].arrow.is_some()));
+    assert!(
+        two.notes.iter().any(|n| n.text == "data-defined colours and widths of lines with arrow lines"
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+        "{:?}",
+        two.notes
+    );
+    // QGIS 2's `dd_properties`, on an arrow line or on its fill symbol's layer: coded as an arrow's.
+    let legacy = r#"<dd_properties><Option type="Map"><Option name="active" value="true"/></Option></dd_properties>"#;
+    for qml in [
+        arrow_qml("1", "", &arrow_fill("1", "255,0,0,255", "0,0,0,255", "0.3", "solid"))
+            .replace("</Option><symbol", &format!("</Option>{legacy}<symbol")),
+        arrow_qml("1", "", &arrow_fill("1", "255,0,0,255", "0,0,0,255", "0.3", "solid"))
+            .replace("</Option></layer></symbol>", &format!("</Option>{legacy}</layer></symbol>")),
+    ] {
+        let mut old = Report::default();
+        read_style(&qml, "roads", &mut old).unwrap();
+        assert!(
+            old.notes.iter().any(|n| n.text.starts_with("data-defined settings of arrow lines")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+            "{qml}: {:?}",
+            old.notes
+        );
+        assert!(!old.notes.iter().any(|n| n.text.starts_with("data-defined symbol settings")), "{:?}", old.notes);
+    }
+    // (And its own settings by expression, such as its width: left out, coded as an arrow's.)
+    let widths = arrow.replace("outlineWidth", "arrowWidth");
+    let mut wide = Report::default();
+    read_style(&widths, "roads", &mut wide).unwrap();
+    assert!(
+        wide.notes.iter().any(|n| n.text.starts_with("data-defined settings of arrow lines")
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+        "{:?}",
+        wide.notes
+    );
+    assert!(s.line_strokes.is_some_and(|l| l.len() == 1 && l[0].arrow.is_some()));
+    assert!(
+        report.notes.iter().any(|n| n.text == "data-defined colours and widths of lines with arrow lines"
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+        "{:?}",
+        report.notes
+    );
     // Classes: one sized by expression, one not; left out (applied to every feature, they would
     // change the other's), said. A see-through symbol's expression colour is drawn opaque, said.
     let marker = |name: &str, props: &str| {
@@ -3850,6 +4688,18 @@ fn a_virtual_layer_on_another_layer_takes_its_filter_too() {
     let v3 = p3.layers.iter().find(|l| l.id == "v").unwrap();
     assert!(matches!(&v3.source, Source::File { subset: None, .. }) && v3.definition_query.is_none(), "{:?}", v3.source);
     assert!(report.notes.iter().any(|n| n.layer == "v" && n.text.contains("too long to read")), "{:?}", report.notes);
+    // The bound counts characters: a filter of fewer characters than that, though more bytes, still
+    // has its table name taken off.
+    let wide = "中".repeat(rustgis_data::query::MAX_LEN / 2);
+    let qgs = format!(
+        "<qgis><projectlayers>{}{}</projectlayers></qgis>",
+        layer("v", "virtual", &format!("?layer_ref=base:b&amp;query=SELECT%20*%20FROM%20b%20WHERE%20b.kind%20=%20'{wide}'")),
+        layer("base", "ogr", "./a.gpkg|layername=a"),
+    );
+    let mut report = Report::default();
+    let p5 = read_project(&qgs, "/d", &mut report).unwrap();
+    let Source::File { subset, .. } = &p5.layers.iter().find(|l| l.id == "v").unwrap().source else { panic!() };
+    assert_eq!(subset.as_deref(), Some(format!("kind = '{wide}'").as_str()));
     // A base layer's filter past any RustGIS reads is left behind, not copied: the virtual
     // layer's own filter is kept, and each layer that selects from it says so.
     let base_long = format!("./a.gpkg|layername=a|subset=value &gt; {}", "9".repeat(rustgis_data::query::MAX_LEN));
@@ -5171,66 +6021,152 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     assert!(s.line_strokes.unwrap_or_default().is_empty());
     let s = read_style(&qml_levels("marker", &marker(2, "0,0,255,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
     assert!(s.line_strokes.unwrap_or_default().is_empty());
-    // A polygon's stacked fills in levels: noted where they are at different passes; one fill
-    // alone, or fills at one pass, draw alike, unnoted.
+    // A polygon's stacked fills in levels: each at its pass, unnoted; without levels, at none.
     let hatch = r#"<layer class="SimpleFill" enabled="1" pass="1"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#;
-    let mut report = Report::default();
-    read_style(&qml("fill", hatch), "Fields", &mut report).unwrap();
-    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
-    let same = format!("{hatch}{}", hatch.replace("horizontal", "vertical"));
-    let mut report = Report::default();
-    read_style(&qml("fill", &same), "Fields", &mut report).unwrap();
-    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
     let hatch = format!("{hatch}{}", hatch.replace("horizontal", "vertical").replace("pass=\"1\"", "pass=\"2\""));
+    let fill_levels = |s: &crate::qgis::Style| s.fill_layers.clone().unwrap_or_default().iter().map(|f| f.level).collect::<Vec<_>>();
     let mut report = Report::default();
-    read_style(&qml("fill", &hatch), "Fields", &mut report).unwrap();
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.text.contains("symbol levels of polygon fills") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)),
-        "{:?}",
-        report.notes
-    );
-    // A class switched off draws nothing: its fill at another pass is not noted.
+    let s = read_style(&qml("fill", &hatch), "Fields", &mut report).unwrap();
+    assert_eq!(fill_levels(&s), vec![Some(1), Some(2)]);
+    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(None));
+    let s = read_style(&qml_levels("fill", &hatch, 0), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(fill_levels(&s), vec![None, None]);
+    // A fill and an outline at a pass of its own over it: the outline's level, the fill alone the
+    // symbol's; an outline at its fill's pass draws with it.
     let fill_at = |pass: u8| {
         format!(
             r#"<layer class="SimpleFill" enabled="1" pass="{pass}"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="outline_style" value="no"/></Option></layer>"#
         )
     };
+    let line_at = |pass: u8| {
+        format!(
+            r#"<layer class="SimpleLine" enabled="1" pass="{pass}"><Option type="Map"><Option name="line_color" value="0,0,0,255"/><Option name="line_width" value="0.5"/></Option></layer>"#
+        )
+    };
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(0), line_at(1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(Some(1)), vec![]));
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(0), line_at(0))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_outline_level, Some(None));
+    // Two fills each with the same outline: the upper one's pass is the outline's, over both.
+    let outlined_at = |pass: u8| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1" pass="{pass}"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="outline_color" value="0,0,0,255"/><Option name="outline_width" value="0.26"/></Option></layer>"#
+        )
+    };
+    let s = read_style(&qml("fill", &format!("{}{}", outlined_at(0), outlined_at(1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(None), vec![Some(0), Some(1)]));
+    // A lone fill at a pass of its own stays a fill at it, under an outline at a lower one.
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), line_at(1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(Some(1)), vec![Some(2)]));
+    // Classes whose outlines are at different levels: all at the highest, said; a class switched
+    // off draws none, and isn't counted.
     let categorized = |second_on: &str| {
         format!(
-            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="{second_on}" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}</symbol><symbol type="fill" name="1" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
+            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="{second_on}" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}{}</symbol><symbol type="fill" name="1" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
             fill_at(0),
-            fill_at(1)
+            line_at(1),
+            fill_at(0),
+            line_at(0)
         )
     };
-    let noted = |r: &Report| r.notes.iter().any(|n| n.text.contains("symbol levels of polygon fills"));
+    let noted = |r: &Report| {
+        r.notes.iter().any(|n| {
+            n.text.contains("polygon outlines at different symbol levels")
+                && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)
+        })
+    };
     let mut report = Report::default();
-    read_style(&categorized("false"), "Fields", &mut report).unwrap();
-    assert!(!noted(&report), "{:?}", report.notes);
-    let mut report = Report::default();
-    read_style(&categorized("true"), "Fields", &mut report).unwrap();
+    let s = read_style(&categorized("true"), "Fields", &mut report).unwrap();
     assert!(noted(&report), "{:?}", report.notes);
-    // Nor does a symbol no class refers to.
-    let unused = categorized("true").replace(r#"<category value="b" symbol="1" render="true" label="b"/>"#, "");
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
     let mut report = Report::default();
-    read_style(&unused, "Fields", &mut report).unwrap();
+    let s = read_style(&categorized("false"), "Fields", &mut report).unwrap();
     assert!(!noted(&report), "{:?}", report.notes);
-    // So does a rule inactive, or under an inactive rule.
-    let ruled = |active: &str| {
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
+    // A class with its outline at its own top fill's pass (5) beside one at a level of its own
+    // (3, over a fill at 0): all at the highest, 5, not the other class's 3.
+    let two = |a: String, b: String| {
         format!(
-            r#"<qgis version="4.2.3"><renderer-v2 type="RuleRenderer" symbollevels="1"><rules key="r"><rule key="a" symbol="0"/><rule key="p" active="{active}"><rule key="b" symbol="1"/></rule></rules><symbols><symbol type="fill" name="0" alpha="1">{}</symbol><symbol type="fill" name="1" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
-            fill_at(0),
-            fill_at(1)
+            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="true" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{a}</symbol><symbol type="fill" name="1" alpha="1">{b}</symbol></symbols></renderer-v2></qgis>"#
         )
     };
     let mut report = Report::default();
-    read_style(&ruled("0"), "Fields", &mut report).unwrap();
-    assert!(!noted(&report), "{:?}", report.notes);
-    let mut report = Report::default();
-    read_style(&ruled("1"), "Fields", &mut report).unwrap();
+    let s =
+        read_style(&two(format!("{}{}", fill_at(5), line_at(5)), format!("{}{}", fill_at(0), line_at(3))), "Fields", &mut report).unwrap();
     assert!(noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(5)));
+    // Categories past the classes kept aren't read: one there with its outline at a level of its
+    // own sets none.
+    let kept: String = (0..super::renderer::MAX_CLASSES).map(|i| format!(r#"<category value="v{i}" symbol="0" render="true"/>"#)).collect();
+    let capped = format!(
+        r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories>{kept}<category value="past" symbol="1" render="true"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}{}</symbol><symbol type="fill" name="1" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+        fill_at(0),
+        line_at(0),
+        fill_at(0),
+        line_at(7)
+    );
+    let mut report = Report::default();
+    let s = read_style(&capped, "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(None));
+    // Outlines at two levels in one symbol (5, then 1): drawn once, at the last one's, said.
+    let mut report = Report::default();
+    let s = read_style(&qml("fill", &format!("{}{}{}", fill_at(2), line_at(5), line_at(1))), "Fields", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("in one symbol") && n.loss.is_some()), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
+    // A hidden outline after a shown one draws nothing over it: the shown one stays, unsaid.
+    let mut report = Report::default();
+    let hidden_at = |pass: u8| line_at(pass).replace("0,0,0,255", "0,0,0,0");
+    let s = read_style(&qml("fill", &format!("{}{}{}", fill_at(2), line_at(5), hidden_at(1))), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("in one symbol")), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(5)));
+    // A casing and a core at one pass, or without levels: the core alone drawn, said; the same
+    // outline twice says nothing.
+    let core = |pass: u8| line_at(pass).replace("0,0,0,255", "255,0,0,255");
+    for qml in
+        [qml("fill", &format!("{}{}{}", fill_at(0), line_at(0), core(0))), qml_levels("fill", &format!("{}{}", line_at(0), core(0)), 0)]
+    {
+        let mut report = Report::default();
+        read_style(&qml, "Fields", &mut report).unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.text.contains("drawn as the last one") && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
+            "{:?}",
+            report.notes
+        );
+    }
+    let mut report = Report::default();
+    read_style(&qml("fill", &format!("{}{}{}", fill_at(0), line_at(0), line_at(0))), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("drawn as the last one")), "{:?}", report.notes);
+    // Outlines that don't show, at two levels: nothing said.
+    let clear = |pass: u8| outlined_at(pass).replace(r#""outline_color" value="0,0,0,255""#, r#""outline_color" value="0,0,0,0""#);
+    let mut report = Report::default();
+    read_style(&qml("fill", &format!("{}{}", clear(0), clear(1))), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("in one symbol")), "{:?}", report.notes);
+    // Set by an expression: a lone fill kept at its level takes the symbol's colour; a hidden
+    // outline an expression colours keeps its level, under the fill.
+    let by = |name: &str, layer: String| {
+        layer.replace(
+            "</Option></layer>",
+            &format!(
+                r#"</Option><data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties"><Option type="Map" name="{name}"><Option value="true" type="bool" name="active"/><Option value="'red'" type="QString" name="expression"/><Option value="3" type="int" name="type"/></Option></Option><Option value="collection" type="QString" name="type"/></Option></data_defined_properties></layer>"#
+            ),
+        )
+    };
+    let s = read_style(&qml("fill", &by("fillColor", fill_at(2))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_layers.clone().unwrap_or_default().iter().map(|f| (f.level, f.color)).collect::<Vec<_>>(), [(Some(2), None)]);
+    let hidden = line_at(1).replace("0,0,0,255", "0,0,0,0");
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), hidden)), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_outline_level, Some(None));
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), by("outlineColor", hidden))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
+    // Fills with no pass are at 0, as QGIS reads them: drawn together, not one over the other.
+    let s =
+        read_style(&qml("fill", &hatch.replace(" pass=\"1\"", "").replace(" pass=\"2\"", "")), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(fill_levels(&s), vec![Some(0), Some(0)]);
     // Symbol levels switched off, said so: a style applied to a layer in levels turns them off.
     let s = read_style(&qml_levels("marker", &marker(0, "0,0,0,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
     assert_eq!(s.stroke_levels, Some(false));
@@ -5321,4 +6257,214 @@ fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
     let mut report = Report::default();
     read_style(&qml("fill", &fills(crate::fills::MAX_FILLS)), "Fields", &mut report).unwrap();
     assert_eq!(coded(&report), 0, "{:?}", report.notes);
+}
+
+/// The redactor reads `<name>` as the start of a body, so a refusal names the root without brackets (#4220).
+#[test]
+fn a_file_that_is_not_qgis_says_its_root_whole() {
+    let mut report = Report::default();
+    let project = read_project("<Metadata/>", "", &mut report).err().unwrap_or_default();
+    assert_eq!(project, "not a QGIS project (.qgs): its root element isn't qgis");
+    let style = read_style("<Metadata/>", "L", &mut report).err().unwrap_or_default();
+    assert_eq!(style, "not a QGIS layer style (.qml): its root element isn't qgis");
+    for said in [&project, &style] {
+        assert_eq!(&rustgis_data::diagnostics::redact(said), said);
+    }
+}
+
+#[test]
+fn rule_values_past_the_classes_kept_are_noted() {
+    // 3,000 rules of two values each: 6,000 values, past the 4,096 classes kept.
+    let rules: String = (0..3000).map(|i| format!(r#"<rule filter="&quot;kind&quot; IN ('a{i}', 'b{i}')" symbol="0"/>"#)).collect();
+    let qml = format!(
+        r#"<qgis><renderer-v2 type="RuleRenderer"><rules key="r">{rules}</rules><symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "points", &mut report).unwrap();
+    assert!(matches!(&s.renderer, Some(Renderer::Unique { field, .. }) if field == "kind"), "{:?}", s.renderer);
+    let past = 6000 - renderer::MAX_CLASSES;
+    let note = report.notes.iter().find(|n| n.text.contains("rule values past the first"));
+    assert!(note.is_some_and(|n| n.text.contains(&format!("{past} rule values"))), "{:?}", report.notes);
+    assert_eq!(note.and_then(|n| n.loss), Some(rustgis_data::loss::LossCode::DroppedOverLimit), "{:?}", report.notes);
+    // Within the classes kept, nothing is said.
+    let qml = r#"<qgis><renderer-v2 type="RuleRenderer"><rules key="r"><rule filter="&quot;kind&quot; IN ('a', 'b')" symbol="0"/></rules>
+        <symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2></qgis>"#;
+    let mut report = Report::default();
+    read_style(qml, "points", &mut report).unwrap();
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// A rule-based renderer with the rules `rules` and one marker symbol, `0`, as QGIS writes it.
+fn rule_renderer(rules: &str) -> String {
+    format!(
+        r#"<renderer-v2 type="RuleRenderer" symbollevels="0" enableorderby="0" forceraster="0"><rules key="{{root}}">{rules}</rules>
+        <symbols><symbol type="marker" name="0" alpha="1"><layer class="SimpleMarker" enabled="1" pass="0"><Option type="Map">
+        <Option type="QString" name="color" value="0,0,255,255"/><Option type="QString" name="name" value="circle"/>
+        <Option type="QString" name="size" value="4"/></Option></layer></symbol></symbols></renderer-v2>"#
+    )
+}
+
+#[test]
+fn rules_none_of_which_draws_draw_nothing() {
+    let hidden = Renderer::Single(symbol::hidden());
+    // Every rule switched off (#4608), a switched-off rule with a rule under it, a rule with no
+    // symbol, and no rule: QGIS draws no feature, and neither does RustGIS, with nothing to say.
+    for rules in [
+        r#"<rule key="{r1}" symbol="0" active="0" label="off"/>"#,
+        r#"<rule key="{r1}" active="0"><rule key="{r2}" filter="TRUE" symbol="0"/></rule>"#,
+        r#"<rule key="{r1}" filter="TRUE" label="no symbol"/>"#,
+        "",
+    ] {
+        let qml = format!(r#"<qgis version="3.34.0">{}</qgis>"#, rule_renderer(rules));
+        let mut report = Report::default();
+        let s = read_style(&qml, "pts", &mut report).unwrap();
+        assert_eq!(s.renderer.as_ref(), Some(&hidden), "{rules}");
+        assert!(report.notes.is_empty(), "{rules}: {:?}", report.notes);
+        // The layer's own symbol goes, as with QGIS's null renderer.
+        let mut l = rule_points(&[("a", 1, "p")]);
+        assert_ne!(l.renderer, hidden);
+        s.apply(&mut l);
+        assert_eq!(l.renderer, hidden, "{rules}");
+        // A polygon layer raised before lies flat: nothing of it is drawn.
+        let mut l = crate::Layer::new(1, rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Polygon, Vec::new()));
+        l.extrusion = Some(crate::effects::Extrusion::default());
+        s.apply(&mut l);
+        assert!(l.extrusion.is_none() && l.renderer == hidden, "{rules}");
+    }
+    // One rule that draws beside one switched off: its symbol.
+    let qml = format!(
+        r#"<qgis version="3.34.0">{}</qgis>"#,
+        rule_renderer(r#"<rule key="{r1}" symbol="0" active="0"/><rule key="{r2}" symbol="0"/>"#)
+    );
+    let s = read_style(&qml, "pts", &mut Report::default()).unwrap();
+    assert!(matches!(s.renderer, Some(Renderer::Single(sym)) if sym.fill == Rgba::rgb(0, 0, 255)), "{:?}", s.renderer);
+    // Rules nested deeper than RustGIS reads, left out and said: one of them may draw, so nothing
+    // is hidden on their account.
+    let deep = format!("{}{}", r#"<rule filter="TRUE">"#.repeat(40) + r#"<rule filter="TRUE" symbol="0"/>"#, "</rule>".repeat(40));
+    let mut report = Report::default();
+    let s = read_style(&format!(r#"<qgis version="3.34.0">{}</qgis>"#, rule_renderer(&deep)), "pts", &mut report).unwrap();
+    assert_ne!(s.renderer.as_ref(), Some(&hidden));
+    assert!(report.notes.iter().any(|n| n.text.contains("nested more than 32 deep")), "{:?}", report.notes);
+}
+
+#[test]
+fn a_cluster_or_displacement_round_a_renderer_that_draws_nothing_groups_nothing() {
+    let hidden = Renderer::Single(symbol::hidden());
+    let centre = r#"<symbol type="marker" name="centerSymbol" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map">
+        <Option type="QString" name="color" value="255,0,0,255"/></Option></layer></symbol>"#;
+    let off = rule_renderer(r#"<rule key="{r1}" symbol="0" active="0" label="off"/>"#);
+    // Categories by an expression that doesn't read, none switched on: every feature drawn as
+    // nothing, said.
+    let categories = r#"<renderer-v2 type="categorizedSymbol" attr=""><categories><category value="a" symbol="0" render="false"/></categories>
+        <symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2>"#;
+    for wrapper in ["pointCluster", "pointDisplacement"] {
+        for inner in [off.as_str(), r#"<renderer-v2 type="nullSymbol"/>"#, categories] {
+            let qml = format!(
+                r#"<qgis version="3.34.0"><renderer-v2 type="{wrapper}" tolerance="10" toleranceUnit="MM">{inner}{centre}</renderer-v2></qgis>"#
+            );
+            let mut report = Report::default();
+            let s = read_style(&qml, "pts", &mut report).unwrap();
+            assert!(s.cluster.is_none() && s.displacement.is_none() && s.grouping_notes.is_empty(), "{wrapper}: {:?}", s.grouping_notes);
+            assert_eq!(s.renderer.as_ref(), Some(&hidden), "{wrapper}");
+            let said = if inner == categories {
+                vec![
+                    "its classes by the expression ``, empty or too long to read: every feature drawn as nothing: no category is drawn"
+                        .to_string(),
+                ]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(report.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>(), said, "{wrapper}");
+            // A layer grouped before is grouped no more: it draws nothing.
+            let mut l = rule_points(&[("a", 1, "p"), ("a", 2, "q")]);
+            l.aggregation = Some(crate::effects::Aggregation {
+                cluster: Some(crate::effects::Cluster::default()),
+                ..crate::effects::Aggregation::bins(true, 24.0)
+            });
+            s.apply(&mut l);
+            assert!(l.clusters().is_none() && l.renderer == hidden, "{wrapper}: {:?}", l.aggregation);
+        }
+        // Round a rule that draws, it groups as before.
+        let on = rule_renderer(r#"<rule key="{r1}" symbol="0"/>"#);
+        let qml = format!(
+            r#"<qgis version="3.34.0"><renderer-v2 type="{wrapper}" tolerance="10" toleranceUnit="MM">{on}{centre}</renderer-v2></qgis>"#
+        );
+        let s = read_style(&qml, "pts", &mut Report::default()).unwrap();
+        let cluster = wrapper == "pointCluster";
+        assert_eq!((s.cluster.is_some(), s.displacement.is_some()), (cluster, !cluster), "{wrapper}");
+    }
+}
+
+#[test]
+fn a_shadow_left_out_is_said_only_to_be_left_out() {
+    use rustgis_data::loss::LossCode;
+    let on = r#"<Option type="Map"><Option name="enabled" value="1"/></Option>"#;
+    // A stack with a drop shadow (and `more` effects before it) over its symbols.
+    let stack = |shadow: &str, more: &str| {
+        format!(
+            r#"<effect enabled="1" type="effectStack">{more}<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/>{shadow}</Option></effect><effect type="drawSource">{on}</effect></effect>"#
+        )
+    };
+    // Blended normally, as RustGIS draws a shadow; with no mode, QGIS's multiply, which it doesn't.
+    let normal = stack(r#"<Option name="blend_mode" value="0"/>"#, "");
+    let multiply = stack("", "");
+    let marker = r#"<symbols><symbol type="marker" name="0" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"/></layer></symbol></symbols>"#;
+    let qml = |outer: &str, inner: &str| {
+        format!(
+            r#"<qgis version="3.34.0"><renderer-v2 type="pointCluster" tolerance="3" toleranceUnit="MM">{outer}<renderer-v2 type="singleSymbol">{inner}{marker}</renderer-v2></renderer-v2></qgis>"#
+        )
+    };
+    let read = |outer: &str, inner: &str| {
+        let mut report = Report::default();
+        let s = read_style(&qml(outer, inner), "pts", &mut report).unwrap();
+        let coded: Vec<(LossCode, String)> = report.notes.iter().filter_map(|n| Some((n.loss?, n.text.clone()))).collect();
+        (s, coded)
+    };
+    let left_out = (LossCode::DroppedStyleEffect, "a shadow or glow of the renderer inside another renderer that has its own".to_string());
+    let blending = (LossCode::ApproximatedStyleEffect, "drop shadows' blending modes, drawn as RustGIS blends them".to_string());
+    // The outer shadow drawn as it is, the inner one left out (#4608): only that it is left out.
+    let (s, coded) = read(&normal, &multiply);
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    assert!(s.shadow.flatten().is_some());
+    // The outer one alone: nothing said.
+    assert_eq!(read(&normal, "").1, []);
+    // The inner one alone is drawn: how, said.
+    assert_eq!(read("", &multiply).1, [blending]);
+    // What the inner stack holds that RustGIS draws none of is left out too, and said.
+    let (_, coded) =
+        read(&normal, &stack("", r#"<effect type="innerShadow"><Option type="Map"><Option name="enabled" value="1"/></Option></effect>"#));
+    assert_eq!(coded, [(LossCode::DroppedStyleEffect, "draw effects RustGIS hasn't: inner shadows".to_string()), left_out.clone()]);
+    // Of an inner shadow and glow, the glow is taken and the shadow left out: how the glow is
+    // drawn (as QGIS draws it here, nothing to say), not how the shadow would be.
+    let glow = r#"<effect type="outerGlow"><Option type="Map"><Option name="enabled" value="1"/></Option></effect>"#;
+    let (s, coded) = read(&normal, &stack("", glow));
+    assert!(s.glow.flatten().is_some());
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    // The one left out drawn over the symbols, the one taken under them: nothing said of drawing
+    // over them, nor the other way round (the wrapper's glow, the inner shadow taken).
+    let shadow_fx = r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="0"/></Option></effect>"#;
+    let source = format!(r#"<effect type="drawSource">{on}</effect>"#);
+    let inner = format!(r#"<effect enabled="1" type="effectStack">{glow}{source}{shadow_fx}</effect>"#);
+    let (s, coded) = read(&normal, &inner);
+    assert!(s.glow.flatten().is_some());
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    // The one taken drawn over the symbols: said.
+    let inner = format!(r#"<effect enabled="1" type="effectStack">{source}{glow}{shadow_fx}</effect>"#);
+    let over = (LossCode::ApproximatedStyleEffect, "drop shadows and outer glows drawn over its symbols, drawn under them".to_string());
+    assert_eq!(read(&normal, &inner).1, [over, left_out.clone()]);
+    let outer_glow = format!(r#"<effect enabled="1" type="effectStack">{glow}{source}</effect>"#);
+    let inner = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{source}{glow}</effect>"#);
+    let (s, coded) = read(&outer_glow, &inner);
+    assert!(s.shadow.flatten().is_some());
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    // An inner stack with no Source effect, both of its kinds the wrapper's: only left out. Taken,
+    // it is said to be drawn with its symbols.
+    let both = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{glow}{source}</effect>"#);
+    let no_source = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{glow}</effect>"#);
+    assert_eq!(read(&both, &no_source).1, std::slice::from_ref(&left_out));
+    let without = (
+        LossCode::ApproximatedStyleEffect,
+        "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them".to_string(),
+    );
+    assert_eq!(read("", &no_source).1, [without]);
 }

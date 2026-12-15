@@ -820,11 +820,11 @@ fn an_obstacle_only_point_layer_still_reads_its_view_only() {
     let mut m = Map::new("Map");
     let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
     let layer = m.layer(id).unwrap();
-    assert!(draws_in_view_only(layer, true, false));
+    assert!(draws_in_view_only(layer, true, false, false));
     // With its labels on, labels reach in from beyond the view: all of it.
     let mut labelled = layer.clone();
     labelled.labels.enabled = true;
-    assert!(!draws_in_view_only(&labelled, true, false));
+    assert!(!draws_in_view_only(&labelled, true, false, false));
 }
 
 /// Bands that each fit the limit but not together leave points out at the sink they share, and
@@ -1110,7 +1110,8 @@ fn a_layer_of_many_long_lines_says_what_the_limit_left_out() {
     let (mut m, _) = town();
     let v = view();
     let mut d = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
-    for i in 0..20_000 {
+    // 2,000 lines against a limit of 5,000 (set below): the proportion 20,000 lines had to 50,000.
+    for i in 0..2_000 {
         let (x0, y0) = ((i % 200) as f32 * 4.0 - 50.0, (i / 200) as f32 * 6.0 - 50.0);
         let part: Vec<Coord> = (0..50).map(|k| at(&v, (x0 + k as f32 * 20.0, y0 + (k % 3) as f32 * 5.0))).collect();
         d.push(Some(Geometry::Line(vec![part])), vec![Value::Null]);
@@ -1119,7 +1120,7 @@ fn a_layer_of_many_long_lines_says_what_the_limit_left_out() {
     let l = m.layer_mut(id).unwrap();
     l.labels.enabled = false;
     l.labels.obstacle_weight = 5;
-    OBSTACLE_LIMIT.with(|l| l.set(Some(50_000)));
+    OBSTACLE_LIMIT.with(|l| l.set(Some(5_000)));
     approximations::take();
     render(&mut m, &v).unwrap();
     let said = approximations::take();
@@ -1242,7 +1243,7 @@ fn a_lines_reach_covers_its_markers_and_its_hairline() {
     let id = road(&mut m, Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), 5);
     let sym = rustgis_map::Symbol { stroke_width: 0.0, ..m.layer(id).unwrap().symbol(0) };
     // Half a pixel, whatever the points in it.
-    assert_eq!(line_obstacle_lanes(&sym, &[], 2.0), [(0.0, 0.125)]);
+    assert_eq!(line_obstacle_lanes(&sym, &[], 2.0, false), [(0.0, 0.125)]);
     let marked: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"markers": {"size": 20.0}})).unwrap();
     assert!(mark_obstacle_reach(&sym, &marked).unwrap() >= 12.0, "a 20 point circle reaches past half its size");
 }
@@ -1390,7 +1391,22 @@ fn a_stacked_stroke_of_no_width_is_no_obstacle() {
     let id = road(&mut m, Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), 5);
     let sym = rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 255), ..m.layer(id).unwrap().symbol(0) };
     let flat: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"width": 0.0})).unwrap();
-    assert!(line_obstacle_lanes(&sym, &[flat], 1.0).is_empty());
+    assert!(line_obstacle_lanes(&sym, &[flat], 1.0, false).is_empty());
+}
+
+/// An arrow per part on a line whose every part is closed draws none, so keeps nothing off; one
+/// per segment draws, and so does one per part on an open line.
+#[test]
+fn a_closed_lines_arrow_per_part_is_no_obstacle() {
+    let (mut m, _) = town();
+    let id = road(&mut m, Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), 5);
+    let sym = m.layer(id).unwrap().symbol(0);
+    let arrow = |per_segment: bool| -> rustgis_map::LineStroke {
+        serde_json::from_value(serde_json::json!({"color": [0, 0, 0, 255], "width": 1.0, "arrow": {"perSegment": per_segment}})).unwrap()
+    };
+    assert!(line_obstacle_lanes(&sym, &[arrow(false)], 1.0, true).is_empty());
+    assert_eq!(line_obstacle_lanes(&sym, &[arrow(true)], 1.0, true).len(), 1);
+    assert_eq!(line_obstacle_lanes(&sym, &[arrow(false)], 1.0, false).len(), 1);
 }
 
 /// Marks that are a blank character draw nothing along a line, so keep nothing off.
@@ -2135,7 +2151,7 @@ fn a_fill_keeps_off_as_far_as_it_is_painted() {
     let stacked = |colour: Option<Rgba>, pattern: FillPattern| {
         move |m: &mut Map, id: u32| {
             fill_of(m, id, clear);
-            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: colour, pattern }];
+            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: colour, pattern }];
         }
     };
     assert!(!stays_in_a_lake(about, stacked(red, FillPattern::Solid)), "a stacked fill");

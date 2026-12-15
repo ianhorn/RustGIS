@@ -6,6 +6,7 @@
 //! ribbon's label groups edit and choose the same one (#858). The map-wide settings (Lock, Pause,
 //! View Unplaced) are on the ribbon only, and Convert on the ribbon and the layer's menu.
 
+use crate::points::Unit;
 use egui::{CornerRadius, RichText, Ui, vec2};
 use rustgis_engine::map::symbology::{
     DEFAULT_LABEL_CLASS, HALO_WIDTH, LABEL_SIZE, LabelClass, Labeling, MAX_LABEL_CLASSES, label_class_name,
@@ -33,7 +34,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.label(RichText::new(tl!("Select a layer in the Layers pane.")).color(t.text_dim));
         return;
     };
-    ui.label(RichText::new(&l.name).font(semibold(14.0)));
+    ui.label(RichText::new(crate::i18n::shaped(&l.name)).font(semibold(14.0)));
     if l.is_raster() {
         ui.add_space(6.0);
         ui.label(RichText::new(tl!("Labels are drawn for feature layers, not rasters.")).color(t.text_dim));
@@ -134,10 +135,10 @@ fn extras(l: &Layer) -> impl Iterator<Item = &LabelClass> {
 }
 
 /// A class's name as the pane shows it: Default's own once renamed, else "Default" translated.
-fn shown(c: &Class) -> String {
+pub(crate) fn shown(c: &Class) -> String {
     match c.name {
         None if c.it.name == DEFAULT_LABEL_CLASS => tl!("Default").to_string(),
-        _ => c.it.name.clone(),
+        _ => crate::i18n::shaped(&c.it.name),
     }
 }
 
@@ -174,7 +175,7 @@ pub(crate) fn class_combo(app: &RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, w
         .width(width)
         .show_ui(ui, |ui| {
             for k in extras(l) {
-                if ui.selectable_label(c.name == Some(k.name.as_str()), &k.name).clicked() {
+                if ui.selectable_label(c.name == Some(k.name.as_str()), crate::i18n::shaped(&k.name)).clicked() {
                     choose(ui, app, l, Some(&k.name));
                 }
             }
@@ -511,7 +512,7 @@ fn text_symbol(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         // go runs the command once, so a drag is one undo step.
         let mut size = f64::from(c.it.size);
         let r = ui
-            .add(egui::DragValue::new(&mut size).update_while_editing(false).range(LABEL_SIZE).speed(0.1).suffix(" pt"))
+            .add(egui::DragValue::new(&mut size).update_while_editing(false).range(LABEL_SIZE).speed(0.1).suffix(Unit::TextPt.suffix()))
             .labelled_by(input_label.id);
         let id = l.id;
         crate::ribbon::live_drag(
@@ -602,7 +603,7 @@ fn background(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         let input_label = ui.label(tl!(label));
         let mut v = f64::from(cur);
         let r = ui
-            .add(egui::DragValue::new(&mut v).update_while_editing(false).range(range.clone()).speed(0.05).suffix(" pt"))
+            .add(egui::DragValue::new(&mut v).update_while_editing(false).range(range.clone()).speed(0.05).suffix(Unit::TextPt.suffix()))
             .labelled_by(input_label.id);
         crate::ribbon::live_drag(
             app,
@@ -714,7 +715,7 @@ fn letter_spacing(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     let (lo, hi) = (rustgis_engine::map::layout::MIN_LETTER_SPACING, rustgis_engine::map::layout::MAX_LETTER_SPACING);
     let mut spacing = f64::from(c.it.spacing);
     let r = ui
-        .add(egui::DragValue::new(&mut spacing).update_while_editing(false).range(lo..=hi).speed(0.05).suffix(" pt"))
+        .add(egui::DragValue::new(&mut spacing).update_while_editing(false).range(lo..=hi).speed(0.05).suffix(Unit::TextPt.suffix()))
         .labelled_by(input_label.id);
     let id = l.id;
     crate::ribbon::live_drag(
@@ -762,7 +763,7 @@ fn halo_style(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         let Some(width) = c.it.halo_width else { return };
         let mut w = f64::from(width);
         let r = ui
-            .add(egui::DragValue::new(&mut w).update_while_editing(false).range(HALO_WIDTH).speed(0.05).suffix(" pt"))
+            .add(egui::DragValue::new(&mut w).update_while_editing(false).range(HALO_WIDTH).speed(0.05).suffix(Unit::TextPt.suffix()))
             .labelled_by(input_label.id);
         let id = l.id;
         crate::ribbon::live_drag(
@@ -896,7 +897,7 @@ fn shrink_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, help: &st
                             .speed(0.1)
                             .max_decimals(1)
                             .prefix(format!("{} ", tl!("down to")))
-                            .suffix(" pt"),
+                            .suffix(Unit::TextPt.suffix()),
                     )
                     .labelled_by(boxed.id)
                     .on_hover_text(tl!("The smallest size the label shrinks to."));
@@ -985,6 +986,7 @@ fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         if cur.along_line() {
             repeat(app, ui, l, c);
             line_offset(app, ui, l, c);
+            overrun_row(app, ui, l, c);
             // One label a line: other places along it, tried when its own won't do (#1187). Each
             // repeat is already a place of its own.
             if c.it.repeat.is_none() {
@@ -1045,11 +1047,11 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     grid(ui, "square_to", |ui| {
         let input_label = ui.label(tl!("Line layer"));
         egui::ComboBox::from_id_salt("label_pane_square_to")
-            .selected_text(cur.clone())
+            .selected_text(crate::i18n::shaped(&cur))
             .width(180.0)
             .show_ui(ui, |ui| {
                 for name in &lines {
-                    if ui.selectable_label(*name == cur, name).clicked() && *name != cur {
+                    if ui.selectable_label(*name == cur, crate::i18n::shaped(name)).clicked() && *name != cur {
                         let within = to.map(|t| t.within);
                         run(app, "labels.placement", c.params(json!({"to": {"layer": name, "within": within}})));
                     }
@@ -1061,6 +1063,34 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     });
 }
 
+/// A weight's box (0 to 10), the pane's and the Label Weights window's (#4562): the new weight once
+/// let go or typed. `key` names the number it edits, so another shown mid-drag drops the drag and
+/// nothing is written until it is let go (#2803). `names` are the widgets that label it.
+pub(crate) fn weight_box(ui: &mut Ui, key: egui::Id, names: &[egui::Id], saved: u8, help: &str) -> Option<u8> {
+    use rustgis_engine::map::symbology::{LABEL_WEIGHT, label_weight};
+    ui.push_id(key, |ui| {
+        let mut v = f64::from(saved);
+        let drag = crate::widgets::Dragged::lend(ui, key.with("drag"), &mut v);
+        let mut r = ui.add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0));
+        for name in names {
+            r = r.labelled_by(*name);
+        }
+        let r = r.on_hover_text(help);
+        (drag.settled(ui, &r, &mut v) && label_weight(v) != saved).then(|| label_weight(v))
+    })
+    .inner
+}
+
+pub(crate) fn weight_help() -> &'static str {
+    tl!("Where labels compete for a place, the heavier class's label wins, whatever its layer's place.")
+}
+
+pub(crate) fn obstacle_help() -> &'static str {
+    tl!(
+        "A label whose class's weight isn't above this isn't placed over one of this layer's points, lines or polygons, their outlines and drawn fills (an extruded roof counts until it is raised further than its edge reaches), except its own feature's. 0: they are no obstacle."
+    )
+}
+
 /// Where labels crowd: every one shown, over the others, rather than some left out; the class's
 /// weight, the heavier winning where labels compete; its clearance, the room its labels keep free
 /// of others; whether it removes duplicates, one label of a text where its features lie closer than
@@ -1069,8 +1099,7 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
 /// obstacles for labels: the layer's, whichever class is shown (#3526).
 fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     use rustgis_engine::map::symbology::{
-        CALLOUT_REACH, DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, LABEL_WEIGHT, callout_reach, label_clearance,
-        label_duplicates, label_weight,
+        CALLOUT_REACH, DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, callout_reach, label_clearance, label_duplicates,
     };
     let id = l.id;
     grid(ui, "crowding", |ui| {
@@ -1086,40 +1115,26 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         }
         ui.end_row();
         let input_label = ui.label(tl!("Weight"));
-        // Scoped to its layer and class: another chosen mid-drag drops the drag, and nothing is
-        // written until it is let go (#2803).
-        ui.push_id(("label_weight", l.instance_id(), c.name), |ui| {
-            let mut v = f64::from(c.it.weight);
-            let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_weight_drag", l.instance_id(), c.name)), &mut v);
-            let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0))
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!("Where labels compete for a place, the heavier class's label wins, whatever its layer's place."));
-            if drag.settled(ui, &r, &mut v) && label_weight(v) != c.it.weight {
-                run(app, "labels.placement", c.params(json!({"weight": label_weight(v)})));
-            }
-        });
+        let key = egui::Id::unique(("label_weight", l.instance_id(), c.name));
+        if let Some(w) = weight_box(ui, key, &[input_label.id], c.it.weight, weight_help()) {
+            run(app, "labels.placement", c.params(json!({"weight": w})));
+        }
         ui.end_row();
         // The layer's features as obstacles (#3526, #3613, #3675), for the layers the engine takes it for, whatever
         // the class shown; 0 is none.
         if l.takes_obstacle_weight() {
             let input_label = ui.label(tl!("Labels keep off this layer: weight"));
-            // As the weight: scoped to its layer, written when let go.
-            ui.push_id(("label_obstacle_weight", l.instance_id()), |ui| {
-                let mut v = f64::from(l.labels.obstacle_weight);
-                let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_obstacle_weight_drag", l.instance_id())), &mut v);
-                let r = ui
-                    .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0))
-                    .labelled_by(input_label.id)
-                    .on_hover_text(tl!(
-                        "A label whose class's weight isn't above this isn't placed over one of this layer's points, lines or polygons, their outlines and drawn fills (an extruded roof counts until it is raised further than its edge reaches), except its own feature's. 0: they are no obstacle."
-                    ));
-                if drag.settled(ui, &r, &mut v) && label_weight(v) != l.labels.obstacle_weight {
-                    run(app, "labels.placement", c.params(json!({"obstacleWeight": label_weight(v)})));
-                }
-            });
+            let key = egui::Id::unique(("label_obstacle_weight", l.instance_id()));
+            if let Some(w) = weight_box(ui, key, &[input_label.id], l.labels.obstacle_weight, obstacle_help()) {
+                run(app, "labels.placement", c.params(json!({"obstacleWeight": w})));
+            }
             ui.end_row();
         }
+        ui.label("");
+        if ui.button(tl!("All weights…")).on_hover_text(tl!("Every label and obstacle weight of the map, in one window.")).clicked() {
+            run(app, "ui.labelWeights", json!({}));
+        }
+        ui.end_row();
         let input_label = ui.label(tl!("Clearance"));
         // As the weight: scoped to its layer and class, written when let go (#2828).
         ui.push_id(("label_clearance", l.instance_id(), c.name), |ui| {
@@ -1132,10 +1147,10 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                         .range(LABEL_CLEARANCE)
                         .speed(0.1)
                         .max_decimals(1)
-                        .suffix(" pt"),
+                        .suffix(Unit::SymbolPt.suffix()),
                 )
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!("The room this class's labels keep free of other labels."));
+                .labelled_by(input_label.id);
+            let r = Unit::SymbolPt.hint_with(r, tl!("The room this class's labels keep free of other labels."));
             if drag.settled(ui, &r, &mut v) && label_clearance(v) != c.it.clearance {
                 run(app, "labels.placement", c.params(json!({"clearance": label_clearance(v)})));
             }
@@ -1166,10 +1181,11 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                             .speed(1.0)
                             .max_decimals(0)
                             .prefix(format!("{} ", tl!("within")))
-                            .suffix(" pt"),
+                            .suffix(Unit::SymbolPt.suffix()),
                     )
-                    .labelled_by(input_label.id)
-                    .on_hover_text(tl!("How close two labels of one text may be before the one placed later is left out."));
+                    .labelled_by(input_label.id);
+                let r =
+                    Unit::SymbolPt.hint_with(r, tl!("How close two labels of one text may be before the one placed later is left out."));
                 // An edit that ends in the frame the box changes yields to the box (#2847).
                 if drag.settled(ui, &r, &mut v) && !toggled && label_duplicates(v) != within {
                     run(app, "labels.placement", c.params(json!({"removeDuplicates": label_duplicates(v)})));
@@ -1200,10 +1216,10 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                         .speed(1.0)
                         .max_decimals(0)
                         .prefix(format!("{} ", tl!("at most")))
-                        .suffix(" pt"),
+                        .suffix(Unit::SymbolPt.suffix()),
                 )
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!("The longest a callout's line may be."));
+                .labelled_by(input_label.id);
+            let r = Unit::SymbolPt.hint_with(r, tl!("The longest a callout's line may be."));
             crate::ribbon::live_drag(
                 app,
                 ui,
@@ -1249,7 +1265,7 @@ fn repeat(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                         .max_decimals(1)
                         // The space stays out of the key: the whitespace hook strips it from catalog lines.
                         .prefix(format!("{} ", tl!("every")))
-                        .suffix(" pt"),
+                        .suffix(Unit::TextPt.suffix()),
                 )
                 .labelled_by(input_label.id);
             crate::ribbon::live_drag(
@@ -1291,7 +1307,13 @@ fn line_offset(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         ui.horizontal(|ui| {
             let mut v = f64::from(cur.abs());
             let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(0.0..=*LABEL_OFFSET.end()).speed(0.1).suffix(" pt"))
+                .add(
+                    egui::DragValue::new(&mut v)
+                        .update_while_editing(false)
+                        .range(0.0..=*LABEL_OFFSET.end())
+                        .speed(0.1)
+                        .suffix(Unit::TextPt.suffix()),
+                )
                 .labelled_by(input_label.id)
                 .on_hover_text(tl!("How far the label sits from the line, to the text's nearest edge; 0 is on the line."));
             crate::ribbon::live_drag(
@@ -1323,6 +1345,46 @@ fn line_offset(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     });
 }
 
+/// Along a line, how far the text may run past its ends (points); off, three quarters of its text size,
+/// which is what ticking the box starts from.
+fn overrun_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
+    use rustgis_engine::map::symbology::{LABEL_OVERRUN, label_overrun};
+    ui.vertical(|ui| {
+        let mut on = c.it.overrun.is_some();
+        let help = tl!("How far the text may run past each end of its line. Off: about three quarters of the text size.");
+        let boxed = ui.checkbox(&mut on, tl!("Set how far past the line's ends")).on_hover_text(help);
+        let toggled = boxed.changed();
+        if toggled {
+            let value = if on { json!(label_overrun(f64::from(c.it.size) / 1.33)) } else { Value::Null };
+            run(app, "labels.placement", c.params(json!({"overrun": value})));
+        }
+        // As the minimum size's row: not in the frame the box changes, written when let go.
+        let Some(cur) = c.it.overrun.filter(|_| !toggled) else { return };
+        ui.horizontal(|ui| {
+            ui.add_space(ui.spacing().icon_width + ui.spacing().item_spacing.x);
+            ui.push_id(("label_overrun", l.instance_id(), c.name), |ui| {
+                let mut v = f64::from(cur);
+                let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_overrun_drag", l.instance_id(), c.name)), &mut v);
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut v)
+                            .update_while_editing(false)
+                            .range(LABEL_OVERRUN)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .suffix(Unit::TextPt.suffix()),
+                    )
+                    .labelled_by(boxed.id);
+                if drag.settled(ui, &r, &mut v)
+                    && let Some(o) = label_overrun(v).filter(|&o| o != cur)
+                {
+                    run(app, "labels.placement", c.params(json!({"overrun": o})));
+                }
+            });
+        });
+    });
+}
+
 /// How far the label moves from where its placement puts it, right and down, in points.
 fn offset(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     use rustgis_engine::map::symbology::LABEL_OFFSET;
@@ -1333,7 +1395,7 @@ fn offset(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
             let input_label = ui.label(tl!(label));
             let mut v = f64::from(cur.get(i).copied().unwrap_or(0.0));
             let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_OFFSET).speed(0.1).suffix(" pt"))
+                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_OFFSET).speed(0.1).suffix(Unit::TextPt.suffix()))
                 .labelled_by(input_label.id)
                 .on_hover_text(tl!("A label along a line isn't moved."));
             crate::ribbon::live_drag(
@@ -1409,14 +1471,18 @@ fn visibility(app: &mut RustGisApp, ui: &mut Ui, c: &Class) {
     }
 }
 
-/// Where a label colour being dragged in the pane or ribbon's picker waits.
-const COLOR_DRAG: &str = "label_pane_color_drag";
-
 /// A label colour being dragged: it previews in the project, and when the pointer is let go
 /// `finish_color_drag` puts `before` back and runs labels.style once, so a pick is one undo step
-/// holding the pre-drag colour (as the Symbology pane's class colours do, #314).
+/// holding the pre-drag colour (as the Symbology pane's class colours do, #314). It is kept in
+/// `RustGisApp::label_color_drag`, so other commands, autosave and a map switch treat it as they do
+/// a class colour drag (#4241).
 #[derive(Clone)]
-struct ColorDrag {
+pub(crate) struct ColorDrag {
+    /// Project open counter (`Session::opened`), so opening another project retires the drag.
+    opened: u64,
+    /// Originating map (`Map::instance_id`), the one the preview is in and the one it is applied
+    /// to when let go.
+    map: u64,
     layer: u32,
     /// The class picked on: `None` for Default.
     class: Option<String>,
@@ -1427,6 +1493,59 @@ struct ColorDrag {
     color: Rgba,
     /// The window the pick is in, whose input says when it is let go (#4084).
     viewport: egui::ViewportId,
+}
+
+impl ColorDrag {
+    /// Sets `to` on the class picked in the originating map of `project`.
+    fn set_in(&self, project: &mut rustgis_engine::Project, to: Option<Rgba>) -> bool {
+        let Some(k) = project
+            .maps
+            .iter_mut()
+            .find(|m| m.instance_id() == self.map)
+            .and_then(|m| m.layer_mut(self.layer))
+            .and_then(|l| class_mut(&mut l.labels, self.class.as_deref()))
+        else {
+            return false;
+        };
+        set_picked(k, self.part, to);
+        true
+    }
+
+    fn is_for(&self, app: &RustGisApp, layer: u32, class: Option<&str>, part: Part) -> bool {
+        self.opened == app.session.opened
+            && self.map == app.session.map().instance_id()
+            && self.layer == layer
+            && self.class.as_deref() == class
+            && self.part == part
+    }
+}
+
+impl crate::panes::LabelDrag for ColorDrag {
+    fn opened(&self) -> u64 {
+        self.opened
+    }
+
+    fn map(&self) -> u64 {
+        self.map
+    }
+
+    fn restore(&self, project: &mut rustgis_engine::Project) -> bool {
+        self.set_in(project, self.before)
+    }
+
+    fn preview(&self, project: &mut rustgis_engine::Project) -> bool {
+        self.set_in(project, Some(self.color))
+    }
+
+    fn baseline_kept(&self, session: &rustgis_engine::Session) -> bool {
+        let class = self.class.as_deref();
+        session
+            .map()
+            .layer(self.layer)
+            .and_then(|l| class.map_or(Some(&l.labels.default), |n| l.labels.class(n)))
+            .map(|k| picked(k, self.part))
+            == Some(self.before)
+    }
 }
 
 /// Which of a label class's colours a pick changes.
@@ -1475,22 +1594,32 @@ pub(crate) fn color_drag(app: &mut RustGisApp, ui: &Ui, l: &Layer, class: Option
 }
 
 fn pick_drag(app: &mut RustGisApp, ui: &Ui, l: &Layer, class: Option<&str>, part: Part, color: Rgba) {
-    let key = egui::Id::unique(COLOR_DRAG);
-    let mut pending = ui.data(|d| d.get_temp::<ColorDrag>(key));
-    // One left pending on another layer, class or colour (the selection changed mid-pick, from
+    let mut pending = app.label_color_drag.take();
+    // One left pending on another map, layer, class or colour (the selection changed mid-pick, from
     // the Assistant or a shortcut) is finished first rather than dropped with its preview in place.
-    if let Some(other) = pending.take_if(|d| d.layer != l.id || d.class.as_deref() != class || d.part != part) {
-        ui.data_mut(|d| d.remove::<ColorDrag>(key));
+    if let Some(other) = pending.take_if(|d| !d.is_for(app, l.id, class, part)) {
         apply_color_drag(app, other);
     }
-    let Some(now) = class.map_or(Some(&l.labels.default), |n| l.labels.class(n)).map(|k| picked(k, part)) else { return };
+    let Some(now) = class.map_or(Some(&l.labels.default), |n| l.labels.class(n)).map(|k| picked(k, part)) else {
+        app.label_color_drag = pending;
+        return;
+    };
     // The colour before the first frame of this pick, kept while it goes on.
     let before = pending.map_or(now, |d| d.before);
-    let viewport = ui.ctx().viewport_id();
-    ui.data_mut(|d| d.insert_temp(key, ColorDrag { layer: l.id, class: class.map(String::from), part, before, color, viewport }));
+    let drag = ColorDrag {
+        opened: app.session.opened,
+        map: app.session.map().instance_id(),
+        layer: l.id,
+        class: class.map(String::from),
+        part,
+        before,
+        color,
+        viewport: ui.ctx().viewport_id(),
+    };
     if let Some(k) = app.session.map_mut().layer_mut(l.id).and_then(|l| class_mut(&mut l.labels, class)) {
         set_picked(k, part, Some(color));
     }
+    app.label_color_drag = Some(drag);
     app.session.revision = app.session.revision.wrapping_add(1);
 }
 
@@ -1500,29 +1629,31 @@ fn pick_drag(app: &mut RustGisApp, ui: &Ui, l: &Layer, class: Option<&str>, part
 /// picker's hex field, or with the keyboard) ends on the frame it is made: each is its own undo
 /// step, and none is lost, as in the Symbology pane's class colours.
 pub(crate) fn finish_color_drag(app: &mut RustGisApp, ui: &Ui) {
-    let key = egui::Id::unique(COLOR_DRAG);
-    let Some(viewport) = ui.data(|d| d.get_temp::<ColorDrag>(key)).map(|d| d.viewport) else { return };
+    let Some(viewport) = app.label_color_drag.as_ref().map(|d| d.viewport) else { return };
     if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
-    let Some(drag) = ui.data_mut(|d| {
-        let drag = d.get_temp::<ColorDrag>(key);
-        d.remove::<ColorDrag>(key);
-        drag
-    }) else {
+    let Some(drag) = app.label_color_drag.take() else {
         return;
     };
     apply_color_drag(app, drag);
 }
 
-/// Puts the pre-pick colour back and runs the pick's labels.style: one undo step.
+/// Puts the pre-pick colour back in the map the pick began in and, if that project and map are
+/// still the active ones, runs the pick's labels.style: one undo step. Otherwise the preview is
+/// only retired there, and the map now active is left alone.
 fn apply_color_drag(app: &mut RustGisApp, drag: ColorDrag) {
+    let still_active = app.session.opened == drag.opened && app.session.map().instance_id() == drag.map;
+    let found = crate::panes::restore_label_drag(&mut app.session, &drag);
+    if !still_active {
+        app.session.revision = app.session.revision.wrapping_add(1);
+        return;
+    }
     // A layer or class removed mid-pick took its preview with it: there is nothing to restore or
     // style.
-    let Some(k) = app.session.map_mut().layer_mut(drag.layer).and_then(|l| class_mut(&mut l.labels, drag.class.as_deref())) else {
+    if !found {
         return;
-    };
-    set_picked(k, drag.part, drag.before);
+    }
     if drag.before != Some(drag.color) {
         // On the layer the pick was made on, as the active one: the command reaches it by id
         // (a name two layers share would reach the first), and a recorded step names it, as
@@ -1788,7 +1919,7 @@ mod tests {
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
         h.run();
         assert!(on(&h));
-        assert!(h.state().session.notices.iter().any(|n| n.text.contains("stack kept, but it does nothing")));
+        assert!(h.state().session.notices.iter().any(|n| n.text.contains("stacking is set, but it does nothing")));
         // The class chosen, not the Default.
         pick_class(&mut h, "Default", "Named");
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
@@ -2055,6 +2186,31 @@ mod tests {
         assert_eq!(offset(&h), -2.0, "the side waits for a distance");
     }
 
+    /// The overrun's box sets the class's text size, and takes it away again.
+    #[test]
+    fn a_line_label_overrun_is_set_in_position() {
+        use egui::accesskit::Role;
+        let mut h = harness(with_cities());
+        h.run();
+        let rivers = layer_id(h.state(), "Rivers");
+        h.state_mut().session.run("layer.select", &json!({"layer": rivers})).unwrap();
+        h.state_mut().session.run("labels.placement", &json!({"layer": rivers, "position": "parallel"})).unwrap();
+        h.run();
+        open_tab(&mut h, "Position");
+        let class = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let c = &h.state().session.map().layer_by_name("Rivers").unwrap().labels.default;
+            (c.overrun, c.size)
+        };
+        h.get_by_role_and_label(Role::CheckBox, "Set how far past the line's ends").click();
+        h.run();
+        let (overrun, size) = class(&h);
+        // Drawn as unset is: the text's size in pixels, without the points' 1.33.
+        assert_eq!(overrun, Some((f64::from(size) / 1.33) as f32));
+        h.get_by_role_and_label(Role::CheckBox, "Set how far past the line's ends").click();
+        h.run();
+        assert_eq!(class(&h).0, None);
+    }
+
     /// A label class's weight (#2803) is shown and set in Position, beside Show all labels.
     #[test]
     fn a_label_weight_is_set_in_the_pane() {
@@ -2126,6 +2282,17 @@ mod tests {
         h.run();
         assert_eq!(weights(&h), (3, 5), "nothing moved on either layer");
         assert_eq!(h.state().session.undo_depth(), steps, "nothing to undo");
+    }
+
+    #[test]
+    fn all_weights_opens_the_label_weights_window() {
+        let mut h = harness(with_cities());
+        h.run();
+        open_tab(&mut h, "Position");
+        assert!(!h.state().ui.label_weights);
+        h.get_by_label("All weights…").click();
+        h.run();
+        assert!(h.state().ui.label_weights);
     }
 
     /// A layer's obstacle weight (#3526, #3613, #3675) is shown and set in Position, under
@@ -2419,6 +2586,8 @@ mod tests {
         let app = h.state_mut();
         let layer = app.session.map().layer_by_name("Cities").unwrap().id;
         let pick = super::ColorDrag {
+            opened: app.session.opened,
+            map: app.session.map().instance_id(),
             layer,
             class: None,
             part: super::Part::Fill,
@@ -2615,6 +2784,118 @@ mod tests {
         assert_eq!(app.session.undo_depth(), steps + 1, "letting go runs labels.style once");
         app.run("edit.undo", json!(null)).unwrap();
         assert_eq!(app.session.map().layer(id).unwrap().labels.default.color, before, "one undo takes the whole pick back");
+    }
+
+    fn press(pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: egui::pos2(4.0, 4.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// A harness with the pointer held down on a label colour pick: set the `Option` to the colour
+    /// the picker reports for a frame.
+    fn held_pick(app: RustGisApp) -> egui_kittest::Harness<'static, (RustGisApp, Option<Rgba>)> {
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, (app, pick): &mut (RustGisApp, Option<Rgba>)| {
+                if let Some(c) = pick.take() {
+                    let l = app.session.map().layer(app.session.active_layer.unwrap()).unwrap().clone();
+                    super::color_drag(app, ui, &l, None, c);
+                }
+                super::finish_color_drag(app, ui);
+            },
+            (app, None),
+        );
+        h.event(press(true));
+        h.step();
+        h
+    }
+
+    /// Letting go of a colour pick after another map became the active one retires the preview in the
+    /// map it began in and leaves the other map's layer of the same id alone, whether the map changed
+    /// by a command (which retires the pick at once) or behind the pane's back (#4241).
+    #[test]
+    fn a_colour_pick_ends_in_the_map_it_began_in() {
+        let red = Rgba::new(200, 10, 10, 255);
+        for by_command in [true, false] {
+            let mut app = with_cities();
+            let id = app.session.active_layer.unwrap();
+            let first = app.session.map().name.clone();
+            app.run("map.duplicate", json!({})).unwrap();
+            let copy = app.session.map().name.clone();
+            app.run("map.activate", json!({"name": first})).unwrap();
+            let color = |app: &RustGisApp, map: usize| app.session.project.maps[map].layer(id).unwrap().labels.default.color;
+            let (before, other_before) = (color(&app, 0), color(&app, 1));
+            assert_ne!(before, red);
+            let undo = app.session.undo_depth();
+            let mut h = held_pick(app);
+            h.state_mut().1 = Some(red);
+            h.step();
+            assert_eq!(color(&h.state().0, 0), red, "the pick previews in its map");
+            if by_command {
+                h.state_mut().0.run("map.activate", json!({"name": copy})).unwrap();
+                assert!(h.state().0.label_color_drag.is_none(), "another map in view retires the pick");
+            } else {
+                h.state_mut().0.session.project.active_map = 1;
+                assert!(h.state().0.label_color_drag.is_some());
+            }
+            h.event(press(false));
+            h.step();
+            let app = &h.state().0;
+            assert!(app.label_color_drag.is_none());
+            assert_eq!(color(app, 0), before, "the preview is retired in the map it began in");
+            assert_eq!(color(app, 1), other_before, "the other map's layer of the same id is untouched");
+            assert_eq!(app.session.undo_depth(), undo, "nothing was committed");
+        }
+    }
+
+    /// A command run while the pointer is held (a layer renamed from the Assistant, say) doesn't
+    /// take the uncommitted colour into its undo step (#4241).
+    #[test]
+    fn a_rename_while_a_colour_pick_is_held_keeps_it_out_of_undo() {
+        let red = Rgba::new(200, 10, 10, 255);
+        let app = with_cities();
+        let id = app.session.active_layer.unwrap();
+        let color = |app: &RustGisApp| app.session.map().layer(id).unwrap().labels.default.color;
+        let before = color(&app);
+        let undo = app.session.undo_depth();
+        let mut h = held_pick(app);
+        h.state_mut().1 = Some(red);
+        h.step();
+        h.state_mut().0.run("layer.rename", json!({"layer": "Countries", "name": "Nations"})).unwrap();
+        assert!(h.state().0.label_color_drag.is_some(), "the pick goes on");
+        assert_eq!(color(&h.state().0), red, "and still previews");
+        h.event(press(false));
+        h.step();
+        let app = &mut h.state_mut().0;
+        assert_eq!(color(app), red);
+        assert_eq!(app.session.undo_depth(), undo + 2);
+        app.run("edit.undo", json!(null)).unwrap();
+        assert_eq!(color(app), before, "the pick undoes on its own");
+        assert!(app.session.map().layer_by_name("Nations").is_some());
+        app.run("edit.undo", json!(null)).unwrap();
+        assert!(app.session.map().layer_by_name("Countries").is_some(), "the rename undoes");
+        assert_eq!(color(app), before, "and its step never held the uncommitted colour");
+    }
+
+    /// Autosave and crash recovery copies hold the committed colour, while the map shows the preview
+    /// (#4241). `autosave` writes its copies with `committed_project_snapshot`.
+    #[test]
+    fn a_colour_pick_is_not_in_the_autosave_copy() {
+        let red = Rgba::new(200, 10, 10, 255);
+        let app = with_cities();
+        let id = app.session.active_layer.unwrap();
+        let before = app.session.map().layer(id).unwrap().labels.default.color;
+        let mut h = held_pick(app);
+        h.state_mut().1 = Some(red);
+        h.step();
+        let app = &h.state().0;
+        let copy = crate::panes::committed_project_snapshot(app);
+        assert_eq!(copy.maps[copy.active_map].layer(id).unwrap().labels.default.color, before, "the copy has the committed colour");
+        assert_eq!(app.session.map().layer(id).unwrap().labels.default.color, red, "the map keeps the preview");
+        assert!(app.label_color_drag.is_some());
     }
 
     /// The Content tab's By Expression boxes set the class's text and size per feature in one

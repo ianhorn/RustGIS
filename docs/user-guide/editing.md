@@ -254,18 +254,18 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
   supplies the reference coverage; its map filters do not narrow that reference set.
   A layer held in a projected system is checked in its own coordinates, as the analysis tools
   work in it. The dangle tolerance (`toleranceM`, 1 m by default) is measured flat there in its
-  unit, an overlap or gap counts from a square metre of it, and a covering layer is converted
-  into it, with a notice when its long edges, taken straight there, run more than a metre from
-  where a check in longitude/latitude takes them. A rule whose covering layer that system can't
-  hold is checked in longitude/latitude instead, and says so. A layer in Web Mercator, another
-  world projection or a geographic system is checked in longitude/latitude, its dangle tolerance
-  on the ground; there, a feature with a place that can't be given in longitude/latitude (one
-  far past where its layer's own system reaches) is left out of the check, and a notice names
-  the rules and counts them. An error at a place that can't be given in longitude/latitude is
-  listed with its features but has no place for the Error Inspector to zoom to (in
-  `topology.validate`'s answer, `located` is false and `lon` and `lat` are null), and a notice
-  counts them. A rule that left a feature out is said to be checked incompletely, since its
-  neighbours' issues there (a gap where it lay, a dangle where it joined) may not be real.
+  unit, an overlap or gap counts from a square metre and a millimetre across, and a covering
+  layer is converted into it, with a notice when its long edges, taken straight there, run more
+  than a metre from where a check in longitude/latitude takes them. A rule whose covering layer
+  that system can't hold is checked in longitude/latitude instead, and says so. A layer in Web
+  Mercator, another world projection or a geographic system is checked in longitude/latitude, its
+  dangle tolerance on the ground; there, a feature with a place that can't be given in
+  longitude/latitude (one far past where its layer's own system reaches) is left out of the check,
+  and a notice names the rules and counts them. An error at a place that can't be given in
+  longitude/latitude is listed with its features but has no place for the Error Inspector to
+  zoom to (in `topology.validate`'s answer, `located` is false and `lon` and `lat` are null),
+  and a notice counts them. A rule that left a feature out is said to be checked incompletely,
+  since its neighbours' issues there (a gap where it lay, a dangle where it joined) may not be real.
   On the desktop the check runs in the background, so the map stays in use: the status bar
   shows **Error Inspector** with its progress and **Cancel**, and a check that can be cancelled
   takes any amount of work (a gaps rule first joins all its polygons in one step, which
@@ -345,6 +345,8 @@ Save Edits reports fields with no matching column and keeps their local values. 
 or export GeoJSON to preserve them, or create the database column before annotating.
 A point captures its class on click, a polygon at its first vertex, and a circle or rotated box when the drag starts;
 changing the default afterwards affects subsequent shapes. Other template defaults are kept.
+The default stays with the target layer after Annotate closes, so the Edit tab's Circle and Rotated Box
+tools on that layer use it too; choose **No class default** to stop it.
 **No class default** leaves the class to the normal template/default rules.
 
 Opening Annotate from Explore starts in **Select / Edit** instead of opening feature-information popups.

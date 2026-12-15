@@ -27,7 +27,9 @@ export says so.
 
 Every export (a PNG, a GeoTIFF, a map PDF or a layout) warns about a layer it couldn't draw in full,
 such as a raster tile layer whose server has none of the tiles in view. Vector tiles and elevation
-(hillshade, color relief and 3D terrain) don't say yet that their server has none. A PNG, a
+(hillshade and color relief) don't say yet that their server has none; 3D terrain says how many
+elevation tiles it couldn't read and had no coarser tile for (ground with no known height is drawn at 0 m; a lake
+with a level keeps it). A PNG, a
 GeoTIFF, and a map PDF too large to be kept as vectors aren't written at all with a raster read in
 place that couldn't be drawn in full.
 
@@ -190,7 +192,12 @@ are never replaced, nor is a table in a related-tables relation. A replaced tabl
 triggers and column descriptions go with it, and the export names any views or triggers elsewhere
 that use it. The GeoPackage's own triggers don't run while the export writes. A layer read in
 place from the GeoPackage it is exported into is read whole first, rather than a chunk at a
-time, as SQLite can't read and write one file in the same export.
+time, as SQLite can't read and write one file in the same export. Writing into a GeoPackage, as an
+export or as saving a table's edits, is refused while its `-journal` names a super-journal (the
+journal of a transaction over several databases, which RustGIS never writes): SQLite would roll it
+back, reading the file it names and possibly deleting it. If no program that writes several
+databases at once left the journal there, move it away and write again; if one did, let that
+program recover the GeoPackage first.
 From the command line, `share.exportLayer` and `share.exportTable` take `"mode": "addTable"` or
 `"replaceTable"` and an optional `"tableName"` (default: the layer's or table's name). The name is
 written as a GeoPackage allows: control characters are removed, surrounding spaces trimmed, an

@@ -70,6 +70,7 @@ fn bare(layer: &Layer) -> Layer {
         no_fill,
         hidden_fills,
         stroke_levels,
+        fill_outline_level,
         marker_rotation,
         diagram,
         symbol_by,
@@ -107,11 +108,14 @@ fn bare(layer: &Layer) -> Layer {
         unplaced: _,
         flat_unplaced: _,
         extent_cache: _,
+        areas_cache: _,
         row_boxes: _,
         drawn: _,
         view_memory: _,
         geometry_kinds: _,
         geometry_rev,
+        levels_unread: _,
+        stroke_reads: _,
     } = layer;
     let crate::design::Design { domains, subtypes, rules, contingent, archive, templates } = design;
     let mut kept = Layer {
@@ -149,6 +153,7 @@ fn bare(layer: &Layer) -> Layer {
         no_fill: *no_fill,
         hidden_fills: hidden_fills.clone(),
         stroke_levels: *stroke_levels,
+        fill_outline_level: *fill_outline_level,
         marker_rotation: marker_rotation.clone(),
         diagram: diagram.clone(),
         symbol_by: symbol_by.clone(),
@@ -191,11 +196,14 @@ fn bare(layer: &Layer) -> Layer {
         unplaced: Default::default(),
         flat_unplaced: Default::default(),
         extent_cache: Default::default(),
+        areas_cache: Default::default(),
         row_boxes: Default::default(),
         drawn: Default::default(),
         view_memory: Default::default(),
         geometry_kinds: Default::default(),
         geometry_rev: *geometry_rev,
+        levels_unread: crate::LevelsUnread::default(),
+        stroke_reads: Default::default(),
     };
     kept.dataset.features = Default::default();
     kept.clear_cache();
@@ -259,6 +267,7 @@ impl LayerLook {
             no_fill,
             hidden_fills,
             stroke_levels,
+            fill_outline_level,
             marker_rotation,
             diagram,
             symbol_by,
@@ -298,11 +307,14 @@ impl LayerLook {
             unplaced: _,
             flat_unplaced: _,
             extent_cache: _,
+            areas_cache: _,
             row_boxes: _,
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
             geometry_rev,
+            levels_unread: _,
+            stroke_reads: _,
         } = &self.layer;
         let drawn = *id == layer.id
             && *name == layer.name
@@ -330,6 +342,7 @@ impl LayerLook {
             && *no_fill == layer.no_fill
             && *hidden_fills == layer.hidden_fills
             && *stroke_levels == layer.stroke_levels
+            && *fill_outline_level == layer.fill_outline_level
             && *marker_rotation == layer.marker_rotation
             && *diagram == layer.diagram
             && *symbol_by == layer.symbol_by
@@ -680,6 +693,28 @@ mod tests {
         let mut l = layer();
         l.source = Some(Default::default());
         assert!(LayerLook::of(&l).is_none());
+    }
+
+    /// A tile layer another run put in the place of one alike reads under that run's open guard:
+    /// the map drawn for the one isn't kept for the other, either way. A copy of it is the same
+    /// (#4005).
+    #[test]
+    fn a_tile_layer_another_run_put_in_place_of_one_alike_draws_anew() {
+        use rustgis_data::open_guard::{Guard, Kept, with_guard};
+        let run =
+            || with_guard(Some(Guard::new(Vec::new(), &[std::path::PathBuf::from("/archive.mbtiles")], "run it yourself")), Kept::now);
+        let mut map = Map::new("m");
+        map.tiles.push(crate::TileLayer::new("Archive", crate::TileKind::MbTiles, "/archive.mbtiles"));
+        let users = MapLook::of(&map);
+        map.tiles[0].open_guard = run();
+        assert!(!users.same(&MapLook::of(&map)), "the user's layer replaced by an agent's");
+        let agents = MapLook::of(&map);
+        map.tiles[0] = map.tiles[0].clone();
+        assert!(agents.same(&MapLook::of(&map)), "a copy of the layer draws the same");
+        map.tiles[0].open_guard = run();
+        assert!(!agents.same(&MapLook::of(&map)), "another run's, alike in the files it bound");
+        map.tiles[0].open_guard = Kept::default();
+        assert!(!agents.same(&MapLook::of(&map)), "the agent's layer replaced by the user's");
     }
 
     #[test]

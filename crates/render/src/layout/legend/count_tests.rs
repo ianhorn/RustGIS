@@ -149,6 +149,7 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     }
 }
 
@@ -198,6 +199,16 @@ fn classes_listed_as_one_count_all_their_features() {
         assert_eq!(counted(&mut map, false, false), ["pts", "ab (5)", "<all other values> (1)"], "streamed {streamed}");
         assert_eq!(counted(&mut map, true, false), ["pts", "ab (5)", "c (0)", "<all other values> (1)"], "streamed {streamed}");
     }
+}
+
+/// A layer read in place that holds none of its rows yet is measured with the classes its whole
+/// source counts, as before: only a page's read of its frame leaves out what it doesn't draw (#4495).
+#[test]
+fn a_streamed_layer_holding_no_rows_is_measured_with_its_count() {
+    let mut map = classed(&VALUES);
+    in_place(&mut map.layers[0], FILE);
+    map.layers[0].dataset.features = Vec::new().into();
+    assert_eq!(counted(&mut map, false, false), ["pts", "a (3)", "b (2)", "<all other values> (1)"]);
 }
 
 #[test]
@@ -343,6 +354,23 @@ fn a_live_service_is_not_read_for_counts() {
     assert_eq!(passes.load(Ordering::Relaxed), 0);
 }
 
+/// So is a database table, which a tool or an export may walk whole too.
+#[test]
+fn a_database_table_is_not_read_for_counts() {
+    let mut map = classed(&VALUES);
+    let passes = in_place(&mut map.layers[0], FILE);
+    if let Some(source) = map.layers[0].source.as_mut() {
+        source.postgis = Some(rustgis_map::source::PostgisOrigin {
+            database: "postgres:host=db dbname=gis".into(),
+            table: "pts".into(),
+            family: None,
+            crs: None,
+        });
+    }
+    assert_eq!(counted(&mut map, false, false), ["pts", "a"]);
+    assert_eq!(passes.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn a_streamed_layer_of_no_features_counts_none_in_every_class() {
     let mut map = classed(&[]);
@@ -380,12 +408,15 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             pitch: 0.0,
             shape: Default::default(),
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         },
@@ -507,8 +538,8 @@ fn streamed_legends_keep_row_number_across_chunks() {
             "{name}: counted classes",
         );
 
-        let expected_shown = shown_legends(&loaded, 1e6, false, &Env::default());
-        let got_shown = complete_shown_legends(&mut streamed_map, 1e6, false, &[], &mut failed, &Env::default()).unwrap();
+        let expected_shown = shown_legends(&loaded, 1e6, false, &Env::default(), None);
+        let got_shown = complete_shown_legends(&mut streamed_map, 1e6, false, &[], &mut failed, (&Env::default(), None)).unwrap();
         assert_eq!(failed, None, "{name}");
         assert_eq!(
             got_shown.iter().map(|(id, es)| (*id, es.iter().map(|e| &e.label).collect::<Vec<_>>())).collect::<Vec<_>>(),

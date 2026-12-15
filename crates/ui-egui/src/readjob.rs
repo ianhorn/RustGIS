@@ -27,6 +27,12 @@ pub struct Reads {
     /// Scoped cancellations deliver their callbacks on the next landing pass, after the UI
     /// has replaced the old request, rather than dropping waiting completions silently.
     cancelled: VecDeque<Asked>,
+    /// Add Data asked for while a project is read to open, by its parameters: asked for once the
+    /// project opens, in it ([`follow_open`]), or said not added if it doesn't.
+    after_open: Vec<(String, Value)>,
+    /// The start-up view (a shell's projection and extent) for the start-up project being read:
+    /// set once it opens, as the start sets it, and dropped without a word if it doesn't.
+    start_view: Vec<(String, Value)>,
     #[cfg(test)]
     fail_spawn: bool,
 }
@@ -116,6 +122,8 @@ struct Asked {
     opened: u64,
     map: u64,
     layer: Option<u64>,
+    /// The map (its identity) a Zoom Frame's layer is in, where its recorded step names it.
+    frame_map: Option<u64>,
     /// The exact archive and its presentation when asked, not a reusable list index.
     archive: Option<(usize, rustgis_engine::map::TileLayer)>,
     reload: Option<crate::reloaddata::Form>,
@@ -128,6 +136,12 @@ struct Asked {
     /// Bounds automatic background retries when an image overview lands during shape fitting.
     #[cfg(not(target_arch = "wasm32"))]
     retried_overview: bool,
+    /// The open project's state, the state last saved, and its changes outside Undo
+    /// ([`rustgis_engine::Session::recovery_unsaved_marks`]) when a project was asked to replace it
+    /// (`project.open`): one changed since in any way isn't replaced by it ([`Gone::Edited`]). The
+    /// desktop refuses changes while an open is under way; this catches those made around it (the
+    /// Assistant, a script, a read that landed before the open started).
+    replaces: Option<(u64, Option<u64>, u64)>,
 }
 
 /// What a caller does once the command lands (Model Designer shows its run).
@@ -246,6 +260,11 @@ fn run_presented(
         let r = app.run(command, p);
         return answered(app, then, r);
     }
+    // Data asked for while a project opens is for that project: asked for there once it opens, as
+    // what is asked for in one project may not land in another ([`follow_open`]).
+    if command == "layer.addData" && then.is_none() && presentation.is_none() && opening(app) {
+        return hold_for_open(app, command, p);
+    }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
     if matches!(command, "edit.convertField" | "edit.addField")
@@ -258,6 +277,14 @@ fn run_presented(
         if let Some(params) = p.as_object_mut() {
             params.insert("layer".into(), json!(id));
         }
+    }
+    // A Zoom Frame to a layer: bound to it by its id in the frame's map, so it lands on that layer
+    // and its recorded step names it, though layers are renamed before it lands.
+    let frame_layer = (command == "layout.frameZoom").then(|| rustgis_engine::cmd::shown::frame_zoom_layer(&app.session, &p)).flatten();
+    if let Some((_, id)) = frame_layer
+        && let Some(params) = p.as_object_mut()
+    {
+        params.insert("layer".into(), json!(id));
     }
     let surface_target = rustgis_engine::cmd::surface::reads_in_place(&app.session, command, &p)
         && rustgis_engine::cmd::surface::target_id(&app.session, command, &p)?.is_some();
@@ -356,6 +383,7 @@ fn run_presented(
         opened: app.session.opened,
         map: app.session.map().instance_id(),
         layer: layer.map(|(instance, _)| instance),
+        frame_map: frame_layer.map(|(map, _)| map),
         archive,
         reload,
         origin,
@@ -363,7 +391,15 @@ fn run_presented(
         relay: None,
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
+        replaces: (command == "project.open").then(|| revision(app)),
     };
+    if command == "project.open" {
+        // Text still being typed in the Format pane (a map text's, a layout element's) is saved
+        // now, after the open noted the project as it was: the open then sees it as a change and is
+        // left as it lands, rather than replacing it, and the pane can't be changed meanwhile.
+        crate::graphicformat::commit_drafts(app);
+        supersede_opens(app);
+    }
     if busy(app) {
         app.reads.waiting.push_back(asked);
         return Ok(json!({"waiting": app.reads.waiting.len()}));
@@ -376,6 +412,27 @@ fn run_presented(
             Err(why)
         }
     }
+}
+
+/// A project asked for while another is read (or waits to be) opens instead of it: the one under
+/// way is cancelled and those waiting are left, each said, so the last asked for opens.
+fn supersede_opens(app: &mut RustGisApp) {
+    if let Some(job) = app.reads.job.as_mut().filter(|job| job.asked.command == "project.open" && job.gone.is_none()) {
+        job.control.cancel();
+        job.gone = Some(Gone::Superseded);
+    }
+    let (opens, others): (VecDeque<Asked>, VecDeque<Asked>) =
+        std::mem::take(&mut app.reads.waiting).into_iter().partition(|asked| asked.command == "project.open");
+    app.reads.waiting = others;
+    let mut left = Vec::new();
+    for asked in &opens {
+        leave(app, &mut left, asked, Gone::Superseded);
+    }
+    for (what, why) in left {
+        app.session.notify(crate::i18n::fmt("{what} was left: {why}", &[("what", &what), ("why", &why.to_string())]), false);
+    }
+    // What was asked for during the opens left was for them, not the one asked for now.
+    drop_after_open(app);
 }
 
 /// Queues an archive or statistics read already admitted by the relay, without dispatching another command.
@@ -399,6 +456,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         opened: app.session.opened,
         map: app.session.map().instance_id(),
         layer: layer.map(|(instance, _)| instance),
+        frame_map: None,
         archive,
         reload: None,
         origin: None,
@@ -406,6 +464,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         relay: Some(relay),
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
+        replaces: None,
     };
     if busy(app) {
         app.reads.waiting.push_back(asked);
@@ -487,6 +546,9 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "info.chart") => tl_raw!("Chart a Layer"),
         (true, "data.similar") => tl_raw!("Find Similar"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
+        (true, "map.zoomFull") => tl_raw!("Full Extent"),
+        (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
         (true, "select.byRadius") => tl_raw!("Select by Radius"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
@@ -516,6 +578,10 @@ pub(crate) fn busy(app: &RustGisApp) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum Gone {
     Project,
+    /// Another project was asked for while this one was read: the later one opens.
+    Superseded,
+    /// The project it would replace was changed, unsaved, while it was read.
+    Edited,
     Map,
     Layer,
     Archive,
@@ -528,6 +594,8 @@ impl std::fmt::Display for Gone {
         f.write_str(match self {
             // Filled into a notice's template: in logical order (`tl_raw!`).
             Gone::Project => tl_raw!("another project was opened"),
+            Gone::Superseded => tl_raw!("another project was asked for"),
+            Gone::Edited => tl_raw!("the open project changed after the open was asked for; open it again to save those changes first"),
             Gone::Map => tl_raw!("the map it was asked for isn't open"),
             Gone::Layer => tl_raw!("its layer was removed"),
             Gone::Archive => tl_raw!("its tile archive changed or was removed"),
@@ -543,8 +611,13 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if app.session.opened != asked.opened {
         return Err(Gone::Project);
     }
-    // A project's import makes a map of its own: it needs none of the maps open to stay active.
-    if asked.command != "project.importQgis" && app.session.map().instance_id() != asked.map {
+    // Changed since in any way, saved or not: what was read may be older than what was saved.
+    if asked.replaces.is_some_and(|then| then != revision(app)) {
+        return Err(Gone::Edited);
+    }
+    // A project's import makes a map of its own, and an open replaces them all: neither needs the
+    // map open when it was asked to stay active.
+    if !matches!(asked.command, "project.importQgis" | "project.open") && app.session.map().instance_id() != asked.map {
         return Err(Gone::Map);
     }
     if let Some((i, original)) = &asked.archive
@@ -775,7 +848,13 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
         relay.begin_archive_landing(&mut app.session);
     }
     let before = app.session.sources.changes();
-    let r = app.run_read(asked.command, p, read);
+    let was = app.session.opened;
+    let r = app.run_read(asked.command, p, read, asked.frame_map);
+    // What was asked for after the open (data dropped with it, data named after it on the command
+    // line, a file chosen from meanwhile) goes into the project it opened.
+    if asked.command == "project.open" && r.is_ok() {
+        follow_open(app, was);
+    }
     service_result(app, &asked, r.as_ref().map(|_| ()).map_err(Clone::clone));
     if r.is_ok() {
         crate::connectiontree::name_recent(app, before, asked.origin.as_deref());
@@ -819,6 +898,7 @@ pub fn land(app: &mut RustGisApp) -> bool {
         app.session.notify(why, false);
     }
     if !busy(app) {
+        left_after_open(app);
         return false;
     }
     // Those left, for the notices below; each one's `then` is told as it is left, so callers
@@ -838,6 +918,11 @@ pub fn land(app: &mut RustGisApp) -> bool {
         let done = job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let Some(done) = done else { return true };
         let Some(job) = app.reads.job.take() else { return false };
+        // Text still being typed in the Format pane is a change to the project an open would
+        // replace: kept as Enter would keep it, so the check below sees it (#4062).
+        if job.asked.command == "project.open" && job.gone.is_none() {
+            crate::graphicformat::commit_drafts(app);
+        }
         match (job.gone, placed(app, &job.asked)) {
             (Some(why), _) | (None, Err(why)) => leave(app, &mut left, &job.asked, why),
             (None, Ok(p)) => {
@@ -892,7 +977,7 @@ pub fn land(app: &mut RustGisApp) -> bool {
         }
     }
     // Those left, one notice for each reason, with a count, naming the first.
-    for why in [Gone::Project, Gone::Map, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data] {
+    for why in [Gone::Project, Gone::Superseded, Gone::Edited, Gone::Map, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data] {
         let of: Vec<&String> = left.iter().filter(|(_, w)| *w == why).map(|(what, _)| what).collect();
         let reason = why.to_string();
         match of.as_slice() {
@@ -907,6 +992,7 @@ pub fn land(app: &mut RustGisApp) -> bool {
             ),
         }
     }
+    left_after_open(app);
     busy(app)
 }
 
@@ -967,6 +1053,86 @@ pub(crate) fn under_way(app: &RustGisApp) -> Option<&'static str> {
         Some(job) => Some(job.name),
         None => (!app.reads.waiting.is_empty()).then(|| crate::tl_raw!("A read")),
     }
+}
+
+/// The open project's revision an open compares as it lands: its state, the state last saved, and
+/// its changes outside Undo.
+fn revision(app: &RustGisApp) -> (u64, Option<u64>, u64) {
+    (app.session.state(), app.session.saved_state(), app.session.recovery_unsaved_marks())
+}
+
+/// What was asked for while an open was read, for the project it replaced (`was`), goes into the
+/// project it opened: Add Data is asked for now, in it, and a file still being chosen from is for it.
+fn follow_open(app: &mut RustGisApp, was: u64) {
+    crate::layerchooser::follow_open(app, was);
+    // The start's view first, and not an edit to undo, as the start's own isn't.
+    let view = std::mem::take(&mut app.reads.start_view);
+    if !view.is_empty() {
+        for (command, p) in view {
+            // The extent is fitted by the map view as it next draws, to its real size, as the start
+            // fits its own ([`crate::mapview`]): the window may not have drawn the map yet.
+            let extent = (command == "map.zoomToExtent")
+                .then(|| serde_json::from_value::<[f64; 4]>(p.get("extent").cloned().unwrap_or_default()).ok())
+                .flatten();
+            match extent {
+                Some(e) => app.ui.start_view = Some(e),
+                None => {
+                    let _ = app.run(&command, p);
+                }
+            }
+        }
+        app.session.clear_history();
+    }
+    for (command, p) in std::mem::take(&mut app.reads.after_open) {
+        // Asked for as it was, now in the opened project: Add Data read on its thread, as the
+        // interface asks for it, the others by the route `run` gives them. A refusal says why itself.
+        let _ = if command == "layer.addData" { run(app, "layer.addData", p) } else { app.run(&command, p) };
+    }
+}
+
+/// Data asked for while a project opens: held, and asked for in the project once it opens
+/// ([`follow_open`]), as what is asked for in one project may not land in another.
+pub(crate) fn hold_for_open(app: &mut RustGisApp, command: &str, p: Value) -> Result<Value, String> {
+    app.reads.after_open.push((command.to_string(), p));
+    Ok(json!({"waiting": app.reads.after_open.len(), "afterOpen": true}))
+}
+
+/// The start-up view for the start-up project being read: set once it opens ([`follow_open`]).
+pub(crate) fn start_view_after_open(app: &mut RustGisApp, command: &str, p: Value) {
+    app.reads.start_view.push((command.to_string(), p));
+}
+
+/// Data asked for while an open was read, held or waiting to be chosen from, once no open is under
+/// way or waiting and it didn't land: dropped, and said not added.
+fn left_after_open(app: &mut RustGisApp) {
+    if !opening(app) {
+        drop_after_open(app);
+    }
+}
+
+/// Drops the data asked for during an open that won't land, held or waiting to be chosen from, and
+/// says how much.
+fn drop_after_open(app: &mut RustGisApp) {
+    app.reads.start_view.clear();
+    let n = std::mem::take(&mut app.reads.after_open).len() + crate::layerchooser::open_not_landed(app);
+    if n == 0 {
+        return;
+    }
+    let text = if n == 1 {
+        tl!("Data asked for while a project was opening wasn't added, as the project didn't open: add it again.").to_string()
+    } else {
+        crate::i18n::fmt(
+            "{n} additions asked for while a project was opening weren't added, as the project didn't open: add them again.",
+            &[("n", &n.to_string())],
+        )
+    };
+    app.session.notify(text, false);
+}
+
+/// Whether a project is being read to open, or waits to be.
+pub(crate) fn opening(app: &RustGisApp) -> bool {
+    app.reads.job.as_ref().is_some_and(|job| job.asked.command == "project.open" && job.gone.is_none())
+        || app.reads.waiting.iter().any(|asked| asked.command == "project.open")
 }
 
 /// Whether the status bar shows a read.
@@ -1145,7 +1311,7 @@ mod tests {
                     .run(&rustgis_engine::analysis::control::Control::new())
                     .unwrap();
                 app.session.active_layer = Some(target);
-                app.run_read("edit.addPoint", params, read).unwrap();
+                app.run_read("edit.addPoint", params, read, None).unwrap();
                 let step = app.ws.recording.as_ref().unwrap().last().unwrap();
                 assert_eq!(step.params["newLayer"], true);
                 assert!(step.params.get("layer").is_none());
@@ -1156,7 +1322,7 @@ mod tests {
                     .unwrap()
                     .run(&rustgis_engine::analysis::control::Control::new())
                     .unwrap();
-                app.run_read("edit.addPoint", params, read).unwrap();
+                app.run_read("edit.addPoint", params, read, None).unwrap();
                 assert_ne!(app.session.active_layer, old);
                 assert_eq!(app.session.map().layer(target).unwrap().dataset.features.len(), 2);
             }
@@ -1209,6 +1375,32 @@ mod tests {
         // Other files' contents are added where the command runs, as before.
         app.run("layer.addDataBytes", json!({"fileName": "a.csv", "data": "bgoxCg=="})).unwrap();
         assert!(app.reads.job.is_none());
+    }
+
+    /// Adding a PostGIS database in the app connects and probes its tables on the read thread, not
+    /// on the frame; other databases are added where the command runs.
+    #[test]
+    fn a_postgis_database_is_added_off_the_frame() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        // Nothing listens on port 1: the read fails, after the command has returned.
+        app.run("layer.addDatabase", json!({"database": "postgresql://u@127.0.0.1:1/gis"})).unwrap();
+        assert!(app.reads.job.is_some(), "read on a thread of its own");
+        landed(&mut app, 60);
+        assert!(app.session.map().layers.is_empty());
+        assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
+        assert!(app.reads.job.is_none());
+        // A read whose thread can't start isn't made on the frame instead: refused, to retry,
+        // without connecting (nothing listens there, so connecting would say so).
+        // The password in its address isn't remembered either.
+        app.reads.fail_spawn = true;
+        let address = "postgresql://u:refused-secret@127.0.0.1:1/refused";
+        let e = app.run("layer.addDatabase", json!({"database": address})).unwrap_err();
+        assert!(e.contains("worker could not start") && app.reads.job.is_none(), "{e}");
+        assert!(app.session.map().layers.is_empty());
+        use rustgis_engine::data::source::duckdb::{Database, has_explicit_password};
+        let Database::Postgres(public) = Database::parse_secret(address).0 else { panic!("a PostgreSQL address") };
+        assert!(!has_explicit_password(&public));
     }
 
     #[test]
@@ -2253,6 +2445,205 @@ mod tests {
         assert_eq!(step.params["layer"], json!("towns"));
     }
 
+    /// A database read in place: it applies a definition query exactly as it reads, and measures
+    /// the extent of the rows it keeps.
+    struct Database(Box<dyn rustgis_engine::data::source::FeatureSource>);
+    impl rustgis_engine::data::source::FeatureSource for Database {
+        fn info(&self) -> &rustgis_engine::data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &rustgis_engine::data::source::Request) -> rustgis_engine::data::Result<rustgis_engine::data::source::Batch> {
+            self.0.read(req)
+        }
+        fn measured_extent(&self) -> Option<rustgis_engine::data::Result<rustgis_engine::geom::Extent>> {
+            Some(Ok(self.0.info().extent))
+        }
+        fn narrowed(
+            &self,
+            query: &rustgis_engine::data::query::Expr,
+            fields: &[rustgis_engine::data::Field],
+        ) -> Option<rustgis_engine::data::source::Narrowed> {
+            use rustgis_engine::data::{Dataset, source};
+            let mut all = Dataset::new("db", self.0.info().geometry_type, fields.to_vec());
+            all.features = self.0.read(&source::Request::all()).ok()?.features.into();
+            let mut kept = Dataset::new("db", self.0.info().geometry_type, fields.to_vec());
+            for r in (0..all.features.len()).filter(|&r| rustgis_engine::data::query::eval(query, &all, r)) {
+                let f = all.features.row(r)?;
+                kept.push(f.geometry().cloned(), (0..fields.len()).map(|i| f.value(i).clone()).collect());
+            }
+            let kept = source::open_bytes("kept.fgb", source::fgb::write(&kept).ok()?, None).ok()?;
+            Some(source::Narrowed { source: Box::new(Database(kept)), applied: source::Applied::Exactly })
+        }
+    }
+
+    /// Zoom To Layer on a database read in place with a definition query asks it for the extent
+    /// of the features the query shows on the read thread, not on the frame, and zooms to them once
+    /// it lands (#4301). With no thread to run on, it is refused rather than asked on the frame.
+    #[test]
+    fn zooming_to_a_filtered_layer_read_in_place_measures_it_off_the_frame() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        for i in 0..5 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 10.0, 5.0))), vec![V::Int(i64::from(i))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&ds).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let add = |app: &mut RustGisApp, id: u32| {
+            let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+            let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes.clone(), None, Box::new(Database(file)));
+            let mut layer = rustgis_engine::map::Layer::new_streamed(id, source);
+            layer.name = format!("sites {id}");
+            app.session.map_mut().layers.push(layer);
+            id
+        };
+        let id = add(&mut app, 1);
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3"})).unwrap();
+        app.reads_off_frame = true;
+        let shown = |app: &RustGisApp| app.session.map().layer(id).unwrap().shown_extent();
+        let whole = app.session.map().layer(id).unwrap().extent();
+        app.run("layer.zoomTo", json!({"layer": id})).unwrap();
+        assert_eq!(shown(&app), whole, "measured on the frame");
+        landed(&mut app, 60);
+        assert_eq!(shown(&app), rustgis_engine::geom::Extent::new(30.0, 5.0, 30.0, 5.0));
+        assert!((app.session.map().center_lonlat().x - 30.0).abs() < 1e-6, "{:?}", app.session.map().center_lonlat());
+        // As the ribbon asks, without params: Zoom To Layer lands on the layer selected when it was
+        // asked, though another is selected by then, and Full Extent measures too.
+        let other = add(&mut app, 2);
+        app.session.run("layer.definitionQuery", &json!({"layer": other, "where": "site = 1"})).unwrap();
+        app.session.run("layer.select", &json!({"layer": id})).unwrap();
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3 OR site = 9"})).unwrap();
+        app.run("layer.zoomTo", Value::Null).unwrap();
+        app.session.run("layer.select", &json!({"layer": other})).unwrap();
+        landed(&mut app, 60);
+        assert!((app.session.map().center_lonlat().x - 30.0).abs() < 1e-6, "{:?}", app.session.map().center_lonlat());
+        app.run("map.zoomFull", Value::Null).unwrap();
+        landed(&mut app, 60);
+        let shown = app.session.map().layer(other).unwrap().shown_extent();
+        assert_eq!(shown, rustgis_engine::geom::Extent::new(10.0, 5.0, 10.0, 5.0));
+        // No thread: refused, not asked on the frame.
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 2"})).unwrap();
+        app.reads.fail_spawn = true;
+        assert!(app.run("layer.zoomTo", json!({"layer": id})).is_err());
+        assert_eq!(app.session.map().layer(id).unwrap().shown_extent(), whole);
+        app.reads.fail_spawn = false;
+    }
+
+    /// Zoom Frame measured off the frame zooms the frame of the layout it was asked for, though
+    /// another layout is opened before it lands.
+    #[test]
+    fn a_zoom_frame_measured_off_the_frame_lands_on_the_layout_it_was_asked_for() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        for i in 0..5 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 10.0, 5.0))), vec![V::Int(i64::from(i))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&ds).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes.clone(), None, Box::new(Database(file)));
+        app.session.map_mut().layers.push(rustgis_engine::map::Layer::new_streamed(1, source));
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 3"})).unwrap();
+        for name in ["A", "B"] {
+            app.session.run("layout.new", &json!({"name": name, "page": "a4", "template": "map"})).unwrap();
+        }
+        app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
+        let center = |app: &RustGisApp, i: usize| {
+            let l = &app.session.project.layouts[i];
+            match l.first_frame().and_then(|f| l.element(f)).map(|e| &e.kind) {
+                Some(rustgis_engine::map::layout::ElementKind::MapFrame { center, .. }) => *center,
+                _ => panic!("no frame"),
+            }
+        };
+        let before = center(&app, 1);
+        app.reads_off_frame = true;
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": 1})).unwrap();
+        // Another opened, and the two renamed so that the other has its name.
+        app.session.run("layout.activate", &json!({"layout": "B"})).unwrap();
+        app.session.run("layout.rename", &json!({"layout": "A", "newName": "C"})).unwrap();
+        app.session.run("layout.rename", &json!({"layout": "B", "newName": "A"})).unwrap();
+        landed(&mut app, 60);
+        assert!((center(&app, 0).x - 30.0).abs() < 1e-6, "{:?}", center(&app, 0));
+        assert_eq!(center(&app, 1), before, "the other layout's frame is left");
+        // Its layout removed before it lands: refused, and the other layout's frame left.
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 1"})).unwrap();
+        app.session.run("layout.activate", &json!({"layout": "C"})).unwrap();
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": 1})).unwrap();
+        app.session.run("layout.remove", &json!({"layout": "C"})).unwrap();
+        let mark = app.session.notice_mark();
+        landed(&mut app, 60);
+        assert_eq!(center(&app, 0), before, "the layout left takes no zoom");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("was removed")), "{:?}", app.session.notices_since(mark));
+        // A layer given by name: two layers renamed before it lands so that the other has its
+        // name, and the frame still zooms to the layer it was asked for.
+        let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes.clone(), None, Box::new(Database(file)));
+        app.session.map_mut().layers.push(rustgis_engine::map::Layer::new_streamed(2, source));
+        app.session.run("layer.definitionQuery", &json!({"layer": 2, "where": "site = 0"})).unwrap();
+        app.session.run("layer.rename", &json!({"layer": 1, "name": "P"})).unwrap();
+        app.session.run("layer.rename", &json!({"layer": 2, "name": "Q"})).unwrap();
+        app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
+        app.ws.recording = Some(Vec::new());
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": "P"})).unwrap();
+        app.session.run("layer.rename", &json!({"layer": 1, "name": "R"})).unwrap();
+        app.session.run("layer.rename", &json!({"layer": 2, "name": "P"})).unwrap();
+        landed(&mut app, 60);
+        assert!((center(&app, 0).x - 10.0).abs() < 1e-6, "layer 1's matches, not layer 2's: {:?}", center(&app, 0));
+        // Its recorded step names the layer it zoomed to, by that layer's name now.
+        let steps = app.ws.recording.clone().unwrap();
+        let step = steps.iter().find(|s| s.command == "layout.frameZoom").expect("recorded");
+        assert_eq!(step.params["layer"], "R", "{:?}", step.params);
+        // Its frame's map kept, though a layout whose frame shows another map, with a layer of
+        // the same id named otherwise, is opened before it lands: the step names the layer zoomed.
+        let first = app.session.map().name.clone();
+        app.session.run("map.new", &json!({"name": "M2"})).unwrap();
+        // Elsewhere: its features far from the first map's.
+        let mut far = Dataset::new("far", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        far.push(Some(Geometry::Point(Coord::new(200.0, 50.0))), vec![V::Int(1)]);
+        let far = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&far).unwrap());
+        let file = rustgis_engine::data::source::open_shared("far.fgb", far.clone(), None).unwrap();
+        let source = rustgis_engine::map::source::SourceLayer::from_bytes("far.fgb", far, None, Box::new(Database(file)));
+        let mut other = rustgis_engine::map::Layer::new_streamed(1, source);
+        other.name = "Q".into();
+        app.session.map_mut().layers.push(other);
+        app.session.run("map.activate", &json!({"name": first})).unwrap();
+        app.session.run("layout.new", &json!({"name": "D", "page": "a4", "template": "map"})).unwrap();
+        let d = app.session.project.layouts.iter().position(|l| l.name == "D").unwrap();
+        let frame = app.session.project.layouts[d].first_frame().unwrap();
+        if let Some(rustgis_engine::map::layout::ElementKind::MapFrame { map, .. }) =
+            app.session.project.layouts[d].element_mut(frame).map(|e| &mut e.kind)
+        {
+            *map = "M2".into();
+        }
+        // Another query, so that it measures again.
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 1 OR site = 7"})).unwrap();
+        app.ws.recording = Some(Vec::new());
+        app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": "R"})).unwrap();
+        app.session.run("layout.activate", &json!({"layout": "D"})).unwrap();
+        landed(&mut app, 60);
+        let a = app.session.project.layouts.iter().position(|l| l.name == "A").unwrap();
+        assert!((center(&app, a).x - 10.0).abs() < 1e-6, "the first map's layer 1, not M2's: {:?}", center(&app, a));
+        let steps = app.ws.recording.clone().unwrap();
+        let step = steps.iter().find(|s| s.command == "layout.frameZoom").expect("recorded");
+        assert_eq!(step.params["layer"], "R", "{:?}", step.params);
+        // Its frame set to show another map, with a layer of the same id, before it lands: refused,
+        // and the frame left, not zoomed to that map's layer.
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 1 OR site = 6"})).unwrap();
+        app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": "R"})).unwrap();
+        let before = center(&app, a);
+        let frame = app.session.project.layouts[a].first_frame().unwrap();
+        if let Some(rustgis_engine::map::layout::ElementKind::MapFrame { map, .. }) =
+            app.session.project.layouts[a].element_mut(frame).map(|e| &mut e.kind)
+        {
+            *map = "M2".into();
+        }
+        let mark = app.session.notice_mark();
+        landed(&mut app, 60);
+        assert_eq!(center(&app, a), before, "not zoomed to M2's layer");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("another map")), "{:?}", app.session.notices_since(mark));
+    }
+
     /// Import QGIS Project runs on a copy of the session on a thread of its own (#2476): the map it
     /// made comes in when it lands, in one Undo step, with what the import says.
     #[test]
@@ -2286,6 +2677,254 @@ mod tests {
         assert_eq!(said(&app), 1, "said once, when it lands");
         app.run("edit.undo", Value::Null).unwrap();
         assert_eq!(app.session.project.maps.len(), maps);
+    }
+
+    /// A project file named `name`, with one layer of that name, saved in `dir`.
+    fn saved_project(dir: &std::path::Path, name: &str) -> Value {
+        let mut s = rustgis_engine::Session::new(rustgis_engine::Project::new(name));
+        s.map_mut().layers.clear();
+        let place = json!({"type": "FeatureCollection", "features": [
+            {"type": "Feature", "properties": {"name": "A"}, "geometry": {"type": "Point", "coordinates": [8.5, 47.4]}}]});
+        s.run("layer.addDataText", &json!({"fileName": format!("{name}.geojson"), "text": place.to_string()})).unwrap();
+        let path = dir.join(format!("{name}.rgis"));
+        s.project.save(&path).unwrap();
+        json!({"path": path.display().to_string()})
+    }
+
+    /// Opening a project reads and parses its file on a thread of its own: the project open until
+    /// then stays, and the one read is put in place as it lands, with its file and notices,
+    /// whichever map is shown by then.
+    #[test]
+    fn a_project_is_opened_on_a_thread_before_it_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let mut app = RustGisApp::with_sample();
+        let first = app.session.map().name.clone();
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        app.reads_off_frame = true;
+        let opened = app.session.opened;
+        assert_eq!(app.run("project.open", params).unwrap()["started"], "Open Project");
+        assert_eq!(app.session.opened, opened, "replaced only once it has been read");
+        // Another map shown while it reads changes nothing it replaces.
+        app.run("map.activate", json!({"name": first})).unwrap();
+        landed(&mut app, 60);
+        assert_eq!(app.session.project.name, "Towns");
+        assert!(app.session.map().layer_by_name("Towns").is_some());
+        assert_eq!(app.session.path.as_deref(), Some(dir.path().join("Towns.rgis").as_path()));
+        assert!(app.session.notices.iter().any(|n| n.text == "Opened Towns"), "{:?}", app.session.notices);
+        assert!(!app.session.dirty());
+    }
+
+    /// A project changed while another is read to replace it isn't replaced: what was changed
+    /// would be lost without the question to save it. The open is left, and says why.
+    #[test]
+    fn a_project_changed_while_another_is_read_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("project.open", params.clone()).unwrap();
+        // The interface doesn't change the project while another is read to open.
+        let refused = app.run("layer.rename", json!({"layer": "Cities", "name": "Towns of the world"})).unwrap_err();
+        assert!(refused.contains("A project is opening"), "{refused}");
+        // So are the changes that start on a thread of their own: a field added (a queued table
+        // edit) and a source published (an export).
+        for (command, p) in
+            [("edit.addField", json!({"layer": "Cities", "name": "added", "type": "int"})), ("source.publish", json!({"layer": "Cities"}))]
+        {
+            let refused = app.run(command, p).unwrap_err();
+            assert!(refused.contains("A project is opening"), "{command}: {refused}");
+        }
+        // So is a QGIS project's import, which makes a map of its own.
+        let refused = app.run("project.importQgis", json!({"path": "towns.qgs"})).unwrap_err();
+        assert!(refused.contains("A project is opening"), "{refused}");
+        // And says so, for controls that don't show what they're answered (the Format pane's).
+        assert!(app.session.notices.iter().any(|n| n.error && n.text.contains("A project is opening")), "{:?}", app.session.notices);
+        // The Assistant or a script changes it on the session: the open is left.
+        app.session.run("layer.rename", &json!({"layer": "Cities", "name": "Towns of the world"})).unwrap();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Towns of the world").is_some(), "the changed project stays");
+        let said =
+            |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("changed after the open was asked for")).count();
+        assert_eq!(said(&app), 1, "{:?}", app.session.notices);
+        // So does one changed outside Undo (a published layer's new sync record), its state the same.
+        app.run("project.open", params.clone()).unwrap();
+        app.session.mark_unsaved();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Towns of the world").is_some(), "the changed project stays");
+        assert_eq!(said(&app), 2, "{:?}", app.session.notices);
+        // And one changed and saved while its own file is read again, or saved and undone back to
+        // the state asked about: the read may be older than the file.
+        let path = std::path::PathBuf::from(params["path"].as_str().unwrap());
+        app.reads_off_frame = false;
+        app.run("project.open", params.clone()).unwrap();
+        app.reads_off_frame = true;
+        for undo in [false, true] {
+            let name = if undo { "Undone towns" } else { "Saved towns" };
+            app.run("project.open", params.clone()).unwrap();
+            app.session.run("layer.rename", &json!({"layer": "Towns", "name": name})).unwrap();
+            app.session.run("project.save", &Value::Null).unwrap();
+            if undo {
+                app.session.run("edit.undo", &Value::Null).unwrap();
+            }
+            landed(&mut app, 60);
+            assert!(std::fs::read_to_string(&path).unwrap().contains(name));
+            assert_eq!(app.session.map().layer_by_name(name).is_some(), !undo, "the project stays as it was changed");
+            assert_eq!(said(&app), if undo { 4 } else { 3 }, "{:?}", app.session.notices);
+            if !undo {
+                app.session.run("layer.rename", &json!({"layer": name, "name": "Towns"})).unwrap();
+            }
+        }
+    }
+
+    /// A file being chosen from for the open project before another was asked for isn't added to
+    /// the one that opens: it is dropped as it lands, and that is said.
+    #[test]
+    fn a_file_chosen_from_for_the_project_replaced_is_said_not_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let linked = dir.path().join("towns.geojson");
+        std::fs::write(&linked, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        crate::layerchooser::add_file(&mut app, &linked.display().to_string()).unwrap();
+        app.run("project.open", params).unwrap();
+        landed(&mut app, 60);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::layerchooser::show(&mut app, ui.ctx()));
+        output.textures_delta.clear();
+        assert!(app.ui.choosing.is_empty());
+        assert!(
+            app.session.notices.iter().any(|n| n.text.contains("chosen from for a project that was replaced")),
+            "{:?}",
+            app.session.notices
+        );
+    }
+
+    /// The Start With project is read on its thread and opens: the start-up project's history is
+    /// cleared before it is asked for, not after, and a shell's extent is set on the project it
+    /// opens, not an edit to undo. One that is gone leaves the sample and says so.
+    #[test]
+    fn the_start_up_project_opens_on_its_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let path = params["path"].as_str().unwrap().to_string();
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.ui.start_with = crate::StartWith::File(path.clone());
+        let start = crate::Start { extent: Some("5,45,11,48".into()), ..Default::default() };
+        app.start(&start).unwrap();
+        assert!(opening(&app), "read on its thread");
+        assert!(app.ui.start_view.is_none(), "the shell's extent waits for the project being read");
+        landed(&mut app, 60);
+        assert_eq!(app.session.path.as_deref(), Some(std::path::Path::new(&path)), "{:?}", app.session.notices);
+        assert!(!app.session.notices.iter().any(|n| n.text.contains("changed after")), "{:?}", app.session.notices);
+        assert_eq!(app.session.undo_depth(), 0, "the shell's view isn't an edit to undo");
+        assert_eq!(app.ui.start_view, Some([5.0, 45.0, 11.0, 48.0]), "fitted by the map view as it draws");
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.ui.start_with = crate::StartWith::File(dir.path().join("gone.rgis").display().to_string());
+        app.start(&crate::Start::default()).unwrap();
+        landed(&mut app, 60);
+        assert!(app.session.path.is_none());
+        assert!(app.session.notices.iter().any(|n| n.text.contains("didn't open")), "{:?}", app.session.notices);
+    }
+
+    /// Data asked for while a project is read to open goes into it once it opens; when the open
+    /// doesn't land, it is said not added, and the open project is left as it was.
+    #[test]
+    fn data_asked_for_during_an_open_follows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let data = dir.path().join("sites.csv");
+        std::fs::write(&data, "name,lon,lat\nA,8.5,47.4\n").unwrap();
+        let add = json!({"path": data.display().to_string()});
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("project.open", params.clone()).unwrap();
+        let held = app.run("layer.addData", add.clone()).unwrap();
+        assert_eq!(held, json!({"waiting": 1, "afterOpen": true}));
+        landed(&mut app, 60);
+        assert_eq!(app.session.path.as_deref().map(|p| p.display().to_string()).as_deref(), params["path"].as_str());
+        assert!(app.session.map().layer_by_name("sites").is_some(), "{:?}", app.session.notices);
+        // An open that fails as it lands (not a project) adds nothing, and says so.
+        let broken = dir.path().join("broken.rgis");
+        std::fs::write(&broken, "not a project").unwrap();
+        let layers = app.session.map().layers.len();
+        app.run("project.open", json!({"path": broken.display().to_string()})).unwrap();
+        app.run("layer.addData", add.clone()).unwrap();
+        // A file whose layers are to be chosen (Add Data asks whether to link a GeoJSON file) is
+        // dropped too: it was for the project that didn't open.
+        let linked = dir.path().join("towns.geojson");
+        std::fs::write(&linked, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        crate::layerchooser::add_file(&mut app, &linked.display().to_string()).unwrap();
+        assert_eq!(app.ui.choosing.len(), 1);
+        landed(&mut app, 60);
+        assert_eq!(app.session.map().layers.len(), layers);
+        assert!(app.ui.choosing.is_empty(), "the file asked for the project that didn't open isn't asked about");
+        assert!(app.session.notices.iter().any(|n| n.text.starts_with("2 additions asked for")), "{:?}", app.session.notices);
+        // Asked for during an open that another replaces: for that one, so not added to the other.
+        let other = saved_project(dir.path(), "Other");
+        app.run("project.open", params).unwrap();
+        app.run("layer.addData", add.clone()).unwrap();
+        let mark = app.session.notice_mark();
+        app.run("project.open", other).unwrap();
+        landed(&mut app, 60);
+        assert_eq!(app.session.project.name, "Other");
+        assert!(app.session.map().layer_by_name("sites").is_none(), "data asked for the open that was replaced");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("wasn't added")), "{:?}", app.session.notices);
+    }
+
+    /// An open whose thread the system refuses isn't read on the window: it says so, and the open
+    /// project stays.
+    #[test]
+    fn an_open_without_its_thread_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.reads.fail_spawn = true;
+        let opened = app.session.opened;
+        let error = app.run("project.open", params).unwrap_err();
+        assert!(error.contains("background worker could not start"), "{error}");
+        assert_eq!(app.session.opened, opened);
+        assert!(app.session.map().layer_by_name("Cities").is_some());
+    }
+
+    /// A second project asked for while the first is read opens instead of it, and the first says
+    /// it was left; Cancel leaves the open project as it was.
+    #[test]
+    fn the_last_project_asked_for_opens_and_cancel_keeps_the_open_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = saved_project(dir.path(), "First");
+        let second = saved_project(dir.path(), "Second");
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("project.open", first.clone()).unwrap();
+        // A file it can't open is refused as it is asked, and leaves the open under way.
+        let missing = dir.path().join("missing.rgis").display().to_string();
+        assert!(app.run("project.open", json!({"path": missing})).is_err());
+        // So is one it can't read (unless run as root, who reads any file).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked.rgis");
+            std::fs::write(&locked, "{}").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&locked).is_err() {
+                assert!(app.run("project.open", json!({"path": locked.display().to_string()})).is_err());
+            }
+        }
+        app.run("project.open", second).unwrap();
+        landed(&mut app, 60);
+        assert_eq!(app.session.project.name, "Second");
+        assert!(app.session.notices.iter().any(|n| n.text.contains("another project was asked for")), "{:?}", app.session.notices);
+        let opened = app.session.opened;
+        app.run("project.open", first).unwrap();
+        app.reads.cancel_for_tests();
+        landed(&mut app, 60);
+        assert_eq!((app.session.project.name.as_str(), app.session.opened), ("Second", opened));
+        assert!(app.session.notices.iter().any(|n| n.text.contains("was cancelled")), "{:?}", app.session.notices);
     }
 
     /// A project written for the import tests below, with one GeoJSON layer.

@@ -3,10 +3,12 @@
 //! ortho and reality mapping workspaces (mosaics of georeferenced images, DSM meshes).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustgis_analysis::georef::{self, Gcp, Kind};
 use rustgis_analysis::rasterops::{self, NODATA};
 use rustgis_analysis::warp;
+use rustgis_data::loss::LossCode;
 use rustgis_data::raster::{self, ColorHint, Crs, GeoTransform, Raster};
 use rustgis_data::{FieldType, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent};
@@ -68,7 +70,7 @@ pub fn commands() -> Vec<C> {
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .read_ahead("Read Spectral Points", true, |s, p, _| spectral_ahead(s, p).map(Into::into))
             .view()
-            .params(r#"{"layer": raster name|id, "lon"?, "lat"?, "points"?: [[lon, lat], …] (up to 1000: full-resolution pixels for in-place rasters; a profile each, in "profiles"; one off the raster has a null pixel and values, and is said), "zone"?: polygon layer name|id (the mean of the full-resolution pixels for in-place rasters, in every part of its selected or first polygon)}"#),
+            .params(r#"{"layer": raster name|id, "lon"?, "lat"?, "points"?: [[lon, lat], …] (up to 1000: full-resolution pixels for in-place rasters; a profile each, in "profiles"; one off the raster has a null pixel and values, and is said), "zone"?: polygon layer name|id (the mean of the full-resolution pixels for in-place rasters, in every part of its selected or first polygon); a synchronous browser script without a prepared read uses the held overview of an in-place raster for points and zone, and says so}"#),
         C::new("raster.classify", "Classification Wizard", "Imagery › Image Classification", |s, p| {
             super::workflows::made_or_ran(s, p, "raster.classify")
         }).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -80,11 +82,11 @@ pub fn commands() -> Vec<C> {
         C::new("raster.index", "Indices", "Imagery › Imagery Tools", index).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Indices", index_work)
             .params(
-            r#"{"layer": raster name|id, "index": "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi", "red"?, "green"?, "blue"?, "nir"?, "swir"?: band numbers, "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": raster name|id, "index": "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi"|"ci" (CIgreen: nir / green - 1; cells with green 0 or below have no value)|"gemi" (needs reflectance from 0 to 1; cells with red 1 or above, or near infrared plus red -0.5, have no value), "red"?, "green"?, "blue"?, "nir"?, "swir"?: band numbers, "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.process", "Process", "Analyze › Raster", process).inputs(process_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Process", process_work)
-            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: n (resample: n×n pixels become one), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
+            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: a whole number from 2 to 64 (resample: factor × factor pixels become one; one above the raster's smaller side in pixels is taken as that side; default 2; for another cell size use raster.project with cellSize), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .raster("Mosaic Rasters", mosaic_rasters_work)
             .params(
@@ -1354,13 +1356,16 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
     if !matches!(method.as_str(), "difference" | "ratio" | "percent") {
         return Err(format!("unknown method '{method}'"));
     }
-    let band = uint(p, "band").unwrap_or(1).saturating_sub(1) as usize;
+    // One that isn't a whole number from 1 to the bands is refused, not read as band 1 (#4221).
+    let band = super::raster::band(p, "band", a.held()).map_err(|e| format!("{}: {e}", a.held().name))?.unwrap_or(0);
     a.held().bands.get(band).ok_or("no such band")?;
     bfr.held().bands.get(band).ok_or_else(|| format!("{} has no band {}", bfr.held().name, band + 1))?;
     let out_name = name(p, format!("{}_change", a.held().name))?;
+    let (first, second) = (a.layer_name().to_string(), bfr.layer_name().to_string());
     Ok(Box::new(move || {
         let (a, bfr) = (a.read()?, bfr.read()?);
         let av = &a.bands.get(band).ok_or("no such band")?.data;
+        let same = rasterops::same_grid(&bfr, &a);
         let bv = rasterops::resample_to(&bfr, band, &a)?;
         // A cell either raster draws see-through has no colour to compare (#1810): the first's by
         // its alpha band, the second's by its alpha band resampled onto the first's grid as its
@@ -1371,31 +1376,77 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
             _ => None,
         };
         let b_opaque = raster::alpha_max(&bfr.data_type);
-        let hidden = |i: usize| {
-            a_hidden.as_ref().is_some_and(|h| h(i))
-                || b_alpha.as_ref().is_some_and(|al| al.get(i).is_none_or(|&v| raster::see_through(v, bfr.is_valid(v), b_opaque)))
-        };
-        let n = a.width as usize * a.height as usize;
+        let b_hidden =
+            |i: usize| b_alpha.as_ref().is_some_and(|al| al.get(i).is_none_or(|&v| raster::see_through(v, bfr.is_valid(v), b_opaque)));
+        // Cells of the first with a value that the result leaves empty, by why (#4580).
+        let (outside, zero, past) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let width = a.width as usize;
+        let n = width * a.height as usize;
         let out = rasterops::per_index(
             n,
-            a.width as usize,
+            width,
             1,
             || (),
             |_, i| {
                 let (Some(x), Some(y)) = (av.get(i).copied(), bv.get(i).copied()) else { return NODATA };
-                if !a.is_valid(x) || y == NODATA || hidden(i) {
+                if !a.is_valid(x) || a_hidden.as_ref().is_some_and(|h| h(i)) {
                     return NODATA;
                 }
+                if y == NODATA || b_hidden(i) {
+                    // On one grid every cell of the first is a cell of the second.
+                    let (col, row) = ((i % width) as i64, (i / width) as i64);
+                    if !same && rasterops::source_cell(&bfr, &a, col, row).is_none() {
+                        outside.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return NODATA;
+                }
+                let (x, y) = (f64::from(x), f64::from(y));
                 let v = match method.as_str() {
-                    "ratio" if x != 0.0 => y / x,
-                    "percent" if x != 0.0 => (y - x) / x * 100.0,
-                    "difference" => y - x,
-                    _ => f32::NAN,
+                    "ratio" | "percent" if x == 0.0 => {
+                        zero.fetch_add(1, Ordering::Relaxed);
+                        return NODATA;
+                    }
+                    "ratio" => y / x,
+                    "percent" => (y - x) / x * 100.0,
+                    _ => y - x,
                 };
-                if v.is_finite() { v } else { NODATA }
+                rasterops::stored_counting(v, &past)
             },
         )?;
-        super::workflows::made(rasterops::derive(&a, &out_name, vec![out])?, None)
+        let mut notes = Vec::new();
+        if !same {
+            let note = super::workflows::resampled_note(&second, &first, warp::Resampling::Nearest.id());
+            notes.push((LossCode::ApproximatedResampled, note));
+        }
+        let cells = |n: usize| if n == 1 { "1 cell".to_string() } else { format!("{n} cells") };
+        let (outside, zero) = (outside.into_inner(), zero.into_inner());
+        if outside > 0 {
+            notes.push((LossCode::DroppedOutsideInput, format!("{first}: {} outside {second} left without a value", cells(outside))));
+        }
+        // Both kinds of dropped values in one notice (one per kind).
+        let what = if method == "ratio" { "a ratio" } else { "a percent change" };
+        let dropped: Vec<String> = (zero > 0)
+            .then(|| format!("{} left without a value where {first} is 0, as {what} has no answer there", cells(zero)))
+            .into_iter()
+            .chain(rasterops::past_f32_note(past.into_inner()))
+            .collect();
+        if !dropped.is_empty() {
+            notes.push((LossCode::DroppedValue, format!("{first} {method} {second}: {}", dropped.join("; "))));
+        }
+        // A result with no cell is no use: say why instead of adding it.
+        if !rasterops::has_values(&out, width)? {
+            let why: Vec<&str> = notes.iter().map(|(_, note)| note.as_str()).collect();
+            let why = if why.is_empty() { String::new() } else { format!(" ({})", why.join("; ")) };
+            return Err(format!("{first} {method} {second} leaves no cell with a value{why}"));
+        }
+        let then: Option<super::workflows::Then> = (!notes.is_empty()).then(|| {
+            Box::new(move |s: &mut Session, _: &mut Value| {
+                for (code, note) in notes {
+                    s.notify_loss(code, note.into());
+                }
+            }) as super::workflows::Then
+        });
+        super::workflows::made_then(rasterops::derive(&a, &out_name, vec![out])?, None, then)
     }))
 }
 
@@ -1811,41 +1862,150 @@ pub(crate) fn index_expression(idx: &str, blue: u64, green: u64, red: u64, nir: 
         "nbr" => format!("(b{nir} - b{swir}) / (b{nir} + b{swir})"),
         "ndbi" => format!("(b{swir} - b{nir}) / (b{swir} + b{nir})"),
         "evi" => format!("2.5 * (b{nir} - b{red}) / (b{nir} + 6 * b{red} - 7.5 * b{blue} + 1)"),
+        // CIgreen: Gitelson et al., "Remote estimation of chlorophyll content in higher plant leaves", Int. J. Remote Sens. 1997 (and
+        // Gitelson, Gritz and Merzlyak 2003): near infrared over green, less one. Not bounded to -1..1.
+        "ci" => format!("b{nir} / b{green} - 1"),
+        // GEMI: Pinty and Verstraete, "GEMI: a non-linear index to monitor global vegetation from satellites", Vegetatio 1992:
+        // eta (1 - 0.25 eta) - (red - 0.125) / (1 - red), with eta = (2 (nir^2 - red^2) + 1.5 nir + 0.5 red) / (nir + red + 0.5).
+        // It reads reflectance from 0 to 1 (scale and offset applied first).
+        "gemi" => {
+            let eta = format!("((2 * (b{nir} * b{nir} - b{red} * b{red}) + 1.5 * b{nir} + 0.5 * b{red}) / (b{nir} + b{red} + 0.5))");
+            format!("{eta} * (1 - 0.25 * {eta}) - (b{red} - 0.125) / (1 - b{red})")
+        }
         o => return Err(format!("unknown index '{o}'")),
     })
+}
+
+/// Where an index can't be worked out, which `raster.index` and `stac.addIndex` leave without a
+/// value and say so: CIgreen divides by green (so green at or below 0), GEMI by one less red
+/// (so red at or above 1) and by near infrared plus red plus 0.5 (so the two adding up to -0.5).
+/// `green`, `red` and `nir` are the bands' numbers in the expression; none: the index is defined
+/// everywhere its bands have values.
+pub(crate) fn index_undefined(idx: &str, green: u64, red: u64, nir: u64) -> Vec<rasterops::Undefined> {
+    use rasterops::Undefined;
+    let band = |b: u64| usize::try_from(b).ok();
+    match idx {
+        "ci" => band(green).map(|g| Undefined::AtMost(g, 0.0)).into_iter().collect(),
+        "gemi" => match (band(red), band(nir)) {
+            (Some(r), Some(n)) => vec![Undefined::AtLeast(r, 1.0), Undefined::SumIs(n, r, -0.5)],
+            (Some(r), None) => vec![Undefined::AtLeast(r, 1.0)],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// What to say of the `n` cells of index `idx` left without a value where it is undefined
+/// ([`index_undefined`]); none when there are none.
+pub(crate) fn index_undefined_note(idx: &str, n: usize) -> Option<rustgis_data::loss::Note> {
+    let (name, cells, why) = match idx {
+        "ci" => ("CIgreen", "where green is 0 or below", "it divides by green"),
+        "gemi" => (
+            "GEMI",
+            "where red is 1 or above, or near infrared plus red is -0.5,",
+            "it divides by 1 minus red and by near infrared plus red plus 0.5, and needs reflectance from 0 to 1",
+        ),
+        _ => return None,
+    };
+    let text = match n {
+        0 => return None,
+        1 => format!("1 cell {cells} has no {name} value ({why})"),
+        n => format!("{n} cells {cells} have no {name} value ({why})"),
+    };
+    Some(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text))
+}
+
+/// The cells of index `idx` left without a value, as one `dropped.value` loss (one notice per
+/// kind): those `past` the range of 32-bit floats, then the `undefined` ones where the index can't
+/// be worked out ([`index_undefined_note`]). `None` when there are neither.
+pub(crate) fn index_value_loss(idx: &str, past: usize, undefined: usize) -> Option<rustgis_data::loss::Note> {
+    let texts: Vec<String> =
+        rasterops::past_f32_note(past).into_iter().chain(index_undefined_note(idx, undefined).map(|n| n.text)).collect();
+    (!texts.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, texts.join("; ")))
+}
+
+/// What to say once an index is made: a band left aside (`aside`), and the cells left without a
+/// value ([`index_value_loss`]: a loss, as `stac.addIndex` says it), by the output's name.
+fn index_notes(idx: &str, out: &str, aside: Option<String>, past: usize, undefined: usize) -> super::workflows::Then {
+    let loss = index_value_loss(idx, past, undefined).map(|n| n.prefixed(out));
+    Box::new(move |s: &mut Session, _: &mut Value| {
+        if let Some(a) = aside {
+            s.notify(a, false);
+        }
+        if let Some(note) = loss {
+            s.say(note);
+        }
+    })
+}
+
+/// The refusal of an index with no value in any cell, by what the run counted: the `undefined`
+/// cells where the index can't be worked out ([`index_undefined`]) and those `past` the range of
+/// 32-bit floats. When neither explains it, the bands have no value here.
+fn no_value(idx: &str, undefined: usize, past: usize) -> String {
+    let why: Vec<String> = index_undefined_note(idx, undefined).map(|n| n.text).into_iter().chain(rasterops::past_f32_note(past)).collect();
+    let why = if why.is_empty() { "its bands are zero or empty here".to_string() } else { why.join("; ") };
+    format!("the {idx} index has no value in any cell: {why}, so it can't be worked out")
 }
 
 /// What a spectral index reads of the session, and the work that makes it.
 pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
     let r = input(s, p)?;
-    let bn = |k: &str, d: u64| uint(p, k).unwrap_or(d);
-    let (blue, green, red, nir, swir) = (bn("blue", 1), bn("green", 2), bn("red", 3), bn("nir", 4), bn("swir", 5));
-    let idx = ps(p, "index").ok_or("index is required")?;
-    let expr = index_expression(idx, blue, green, red, nir, swir)?;
+    let idx = ps(p, "index").ok_or("index is required")?.to_string();
+    // A band the index reads that isn't a whole number from 1 is refused, not read as the default
+    // (#4221); one it doesn't read is left aside, with a notice unless it is its own default (the
+    // desktop sends all five). With each key at its own default (1 to 5), the expression names the
+    // bands it reads.
+    let reads = index_expression(&idx, 1, 2, 3, 4, 5)?;
+    let read = |d: u64| reads.contains(&format!("b{d}"));
+    let bn = |k: &str, d: u64| if read(d) { super::raster::band_number(p, k, d) } else { Ok(d) };
+    let (blue, green, red, nir, swir) = (bn("blue", 1)?, bn("green", 2)?, bn("red", 3)?, bn("nir", 4)?, bn("swir", 5)?);
+    let unread: Vec<&str> = [("blue", 1), ("green", 2), ("red", 3), ("nir", 4), ("swir", 5)]
+        .into_iter()
+        .filter(|(k, d)| !read(*d) && p.get(*k).is_some_and(|v| !v.is_null()) && f(p, k) != Some(*d as f64))
+        .map(|(k, _)| k)
+        .collect();
+    let aside = (!unread.is_empty()).then(|| {
+        let it = if unread.len() == 1 { "it" } else { "them" };
+        format!("{} left aside: the {} index doesn't read {it}", unread.join(", "), idx.to_uppercase())
+    });
+    let expr = index_expression(&idx, blue, green, red, nir, swir)?;
     let out = name(p, format!("{}_{idx}", r.held().name))?;
+    // An index that is undefined in places ([`index_undefined`]) and has no value anywhere is no result.
+    let undefined_where = index_undefined(&idx, green, red, nir);
+    let guarded = !undefined_where.is_empty();
     // A file too large to read whole at its full size: a block at a time (#2865).
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(blocks) = super::in_blocks::plan(s, &r, &out)? {
         return Ok(Box::new(move || {
-            // Cells past the range of 32-bit floats, added up over the blocks and said once.
-            let past = std::cell::Cell::new(0usize);
+            // Cells past the range of 32-bit floats, and cells where the index is undefined, added up over the blocks and said once.
+            let (past, undefined) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
+            // Whether any block has a cell with a value: the result is judged whole, not block by block.
+            let any = std::cell::Cell::new(false);
             let made = blocks.run(
                 |block, _| {
-                    let (cells, n) = rasterops::band_math_reported(block, &expr)?;
+                    let (cells, n, u) = rasterops::band_math_guarded(block, &expr, &undefined_where)?;
                     past.set(past.get().saturating_add(n));
+                    undefined.set(undefined.get().saturating_add(u));
+                    if guarded && !any.get() && rasterops::has_values(&cells, block.width as usize)? {
+                        any.set(true);
+                    }
                     Ok(cells)
                 },
                 super::in_blocks::Shape::default(),
             )?;
-            let notes: Vec<String> = rasterops::past_f32_note(past.get()).map(|n| format!("{out}: {n}")).into_iter().collect();
-            Ok(super::workflows::also(made, super::workflows::notices(notes)))
+            if guarded && !any.get() {
+                return Err(no_value(&idx, undefined.get(), past.get()));
+            }
+            Ok(super::workflows::also(made, index_notes(&idx, &out, aside, past.get(), undefined.get())))
         }));
     }
     Ok(Box::new(move || {
         let r = r.read()?;
-        let (cells, past) = rasterops::band_math_reported(&r, &expr)?;
-        let notes: Vec<String> = rasterops::past_f32_note(past).map(|n| format!("{out}: {n}")).into_iter().collect();
-        super::workflows::made_then(rasterops::derive(&r, &out, vec![cells])?, None, Some(super::workflows::notices(notes)))
+        let (cells, past, undefined) = rasterops::band_math_guarded(&r, &expr, &undefined_where)?;
+        if guarded && !rasterops::has_values(&cells, r.width as usize)? {
+            return Err(no_value(&idx, undefined, past));
+        }
+        super::workflows::made_then(rasterops::derive(&r, &out, vec![cells])?, None, Some(index_notes(&idx, &out, aside, past, undefined)))
     }))
 }
 
@@ -2040,7 +2200,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
             // Never coarser than the raster itself; trailing columns and rows short of a full
             // block are left out.
             r.held().require_coordinates()?;
-            let factor = resample_factor(p);
+            let factor = resample_factor(p)?;
             let out = name(p, format!("{}_resampled", r.held().name))?;
             // A file too large to read whole at its full size: made from the file a block at a
             // time (#2865), held when it can be, else written to the results folder. One this
@@ -2085,9 +2245,16 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
     }
 }
 
-/// The factor a resample is by: `factor`, 2 to 64, 2 when not given.
-pub(crate) fn resample_factor(p: &Value) -> u32 {
-    uint(p, "factor").unwrap_or(2).clamp(2, 64) as u32
+/// The factor a resample is by: `factor`, a whole number from 2 to 64 (as [`uint`] reads it: a
+/// float with no fraction or a numeric string too), 2 when not given or null. Any other value is
+/// refused, not taken as 2 or held to 2 or 64 (#4238).
+pub(crate) fn resample_factor(p: &Value) -> Result<u32, String> {
+    match p.get("factor").filter(|v| !v.is_null()) {
+        None => Ok(2),
+        Some(v) => uint(p, "factor").filter(|k| (2..=64).contains(k)).map(|k| k as u32).ok_or_else(|| {
+            format!("factor {v}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize")
+        }),
+    }
 }
 
 /// What a resample `w` × `h` of `bands` bands made a block at a time holds, planned before it is
@@ -2181,10 +2348,10 @@ fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Resu
     });
     // The blocks average values rounded when the file was read, some or all of them.
     out.keep_rounded_mark(&r);
-    let notes: Vec<String> = resample_palette_note(&r, &r.name).into_iter().collect();
+    let notes: Vec<rustgis_data::loss::Note> = resample_palette_note(&r, &r.name).into_iter().collect();
     let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
         for note in notes {
-            s.notify(note, false);
+            s.say(note);
         }
     });
     super::workflows::made_then(out, None, Some(then))
@@ -2205,10 +2372,14 @@ fn alpha_nodata_note(source: &Raster, out: &str) -> Option<String> {
 }
 
 /// What a resample of `r` (layer `layer`) says it leaves out: a palette's colour table, whose
-/// indexes it averages as grey values (a mean of indexes is no colour of the table).
-fn resample_palette_note(r: &Raster, layer: &str) -> Option<String> {
-    matches!(r.color, ColorHint::Palette(_))
-        .then(|| format!("{layer}: its colour table isn't kept: its colour indexes are resampled as grey values"))
+/// indexes it averages as grey values (a mean of indexes is no colour of the table), as a loss.
+fn resample_palette_note(r: &Raster, layer: &str) -> Option<rustgis_data::loss::Note> {
+    matches!(r.color, ColorHint::Palette(_)).then(|| {
+        rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedColorTable,
+            format!("{layer}: its colour table isn't kept: its colour indexes are resampled as grey values"),
+        )
+    })
 }
 
 /// A resample by `k` of a large file read in place, made a block at a time from the file at its
@@ -2277,7 +2448,7 @@ fn resample_in_blocks(
         let notes = note(rounded);
         let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
             for note in notes {
-                s.notify(note, false);
+                s.say(note);
             }
         });
         return super::workflows::made_then(res, None, Some(then));
@@ -2335,7 +2506,7 @@ fn resample_in_blocks(
     let made = format!("resampled by {k} from {} at its full {fw} × {fh}", reading.layer());
     let mut notes = note(rounded);
     let source = reading.held();
-    notes.extend(alpha_nodata_note(source, &out));
+    notes.extend(alpha_nodata_note(source, &out).map(rustgis_data::loss::Note::plain));
     let mut made = super::in_blocks::file_layer(out, &dest, staged, overview, &made, notes)?;
     // A byte colour image's resample is drawn on its 0 to 255, as one held is, not stretched as
     // the floats its file holds would be.

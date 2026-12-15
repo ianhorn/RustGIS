@@ -236,7 +236,8 @@ fn build_package(
             unread.push(format!("{} ({})", t.name, rustgis_map::paths::unknown_folder(&file)));
             continue;
         }
-        match crate::project::read_file(Path::new(&file), budget) {
+        // Under the open guard the layer kept, as a raster's file is (#4005).
+        match t.open_guard.with(|| crate::project::read_file(Path::new(&file), budget)) {
             Ok(bytes) => {
                 budget = budget.saturating_sub(bytes.len() as u64);
                 // A name every system's folders can hold as one file, the same in the entry and
@@ -2340,6 +2341,7 @@ mod tests {
 
     /// The phone receives the style document; its web sources still need a connection.
     #[test]
+    #[cfg_attr(not(unix), expect(clippy::single_element_loop, reason = "the second name is made on Unix only"))]
     fn field_package_carries_a_local_style_file() {
         for (file_name, packed_name) in [
             ("style.json", "style.json"),

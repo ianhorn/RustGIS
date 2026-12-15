@@ -216,10 +216,12 @@ cargo build --release --target wasm32-unknown-unknown
   entry, panel button, Command Search entry, shortcut) opens a window with these fields instead of
   running it, and **Run** runs the command with their values as its parameters, by their `name`s.
   Fields are declared like tool parameters (below), with `rasterLayer` and `table` added and
-  `file` left out (a command that reads a file asks for it with host calls, behind the `files`
-  permission). A `table` offers the standalone tables (a CSV or a spreadsheet without
-  coordinates comes in as one, not as a layer) after the layers a `vectorLayer` offers, and sends
-  the name picked; a table named like a layer, which the name would find instead, isn't offered.
+  `file` left out, except in `"mode": "save"` (a command that reads a file asks for it with host
+  calls, behind the `files` permission; a process plugin's `folder` and file to write are
+  [below](#folders-and-files-to-write)). A `table` offers the standalone tables (a CSV or a
+  spreadsheet without coordinates comes in as one, not as a layer) after the layers a
+  `vectorLayer` offers, and sends the name picked; a table named like a layer, which the name
+  would find instead, isn't offered.
   `host.features` reads layers only. RustGIS versions before `table` refuse a plugin with one, so
   set `minRustgisVersion` to the first version with it. A `field` or `numericField` lists the
   fields of the nearest layer or table field above it, which must be a `vectorLayer`,
@@ -334,9 +336,10 @@ The plugin needs the `files` permission:
 
 #### Folders and files to write
 
-A process plugin's tool can also ask for a folder, or for a file it will write. Both need the
-`files` permission, hand the tool only the full path, and add no `files` entry. A WebAssembly
-plugin can't declare them.
+A process plugin's tool, or the dialog of one of its commands (`commands[].form`), can also ask
+for a folder, or for a file it will write. Both need the `files` permission and hand the program
+only the full path (a tool's request gets no `files` entry). A WebAssembly plugin can't declare
+them. A command's dialog takes no other `file`: `mode` `path` and `contents` are for tools.
 
 ```json
 { "name": "models", "label": "Model folder", "kind": "folder", "required": true },
@@ -347,7 +350,12 @@ plugin can't declare them.
   exist, whether the tool reads from it or writes into it.
 - `"mode": "save"` shows a **Save As** button. The file needn't exist, but its folder must.
   A run is refused when the file is the open project, one a layer or table is read from or one
-  another parameter hands the tool, and when two `save` parameters name one file.
+  another parameter hands the tool, and when two `save` parameters name one file. Two names
+  that differ only in letter case are refused on every platform, as macOS and Windows take them
+  as one file by default.
+  A hard link is the file it links to on Linux and macOS; on Windows, RustGIS can't tell a hard
+  link from another file, so one to a file RustGIS reads or another file to write isn't refused
+  there.
   `extensions` filters the picker; RustGIS doesn't check a typed path against it. Here
   `default` is only the file name the picker starts with: a run that leaves the parameter empty
   gets no path.
@@ -360,6 +368,18 @@ plugin can't declare them.
 - On the command line each is a plain path, as in
   `rustgis-cli run --plugin ./my-plugin --cmd 'gp.run={"tool":"plugin:my-plugin/convert","params":{"models":"models","output":"result.gpkg"}}'`.
   A relative path is made full from the working folder.
+- A command's dialog shows the same **Browse** and **Save As** buttons. The command's `params`
+  are the dialog's fields by `name`, so a script, the command line and the AI assistant give the
+  path as text, and RustGIS makes it full from the working folder and refuses it as above, for the
+  fields the dialog declares, before the program starts. A field left empty sends no parameter.
+  Describe them in `commands[].params` too. Panel widgets have no such field.
+
+  ```json
+  { "id": "convert", "label": "Convert", "form": [
+    { "name": "models", "label": "Model folder", "kind": "folder", "required": true },
+    { "name": "output", "label": "Output GeoPackage", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg" }
+  ] }
+  ```
 - RustGIS versions before these refuse a plugin that declares one, so set `minRustgisVersion`
   to the first version with them.
 
@@ -756,18 +776,37 @@ error that says how many landed before it. Those stay, each its own undo step.
 It also fetches the catalog on each run, which waits with the window held.
 
 `cube.reduce` and `cube.trend` over a STAC collection (`"collection"`, or a catalogue's `"cube"`
-entry of one) do the same on the desktop: the call checks its parameters and searches the
+entry of one) do the same. On the desktop the call checks its parameters and searches the
 collection, with the window held as before, then answers `{"pending": true}` and leaves the slices
-to read on a thread of their own. The status bar names the command, with the read's progress and a
-Cancel. Once the read has landed the command runs again, and the same call, with the same
+to read on a thread of their own. In the web app, which has no thread to wait on, the call checks
+its parameters and answers `{"pending": true}` at once: the collection's search and its slices are
+read once the call is kept, each as its request answers, so the page keeps working meanwhile. The
+status bar names the command, with the read's progress and a Cancel; in the web app the progress
+starts once the search has found the cube's files. Once the read has landed the command runs again, and the same call, with the same
 parameters, adds the layers at once and answers them as it would have (`{"layers", "dates"}`):
 they are part of the command's own undo step. Cancelled, or failed, the read is that call's error.
-Several in one call are read one after another, and the command runs again once all have landed;
-up to 4 wait at a time, read or landed, and asking for more fails. Their layers are made on the
-read's thread and held in memory until the command has run again, which adds those same layers; a
-read that would hold more than the memory there is room for is refused, saying to take a smaller
-area or a coarser cell size. A project opened meanwhile stops the reads of the one before. A cube of layers, bands or a Zarr store is read in the call, as before, and
-`rustgis-cli`, a script or a task waits for the read.
+Several in one call are read one after another (in the web app too), and the command runs again once all have landed;
+up to 4 wait at a time, read or landed, and asking for more fails. Their layers are made as the
+read ends and held in memory until the command has run again, which adds those same layers. On
+the desktop a read that would hold more than the memory there is room for is refused, saying to
+take a smaller area or a coarser cell size. The web app can't tell how much memory there is. There
+each read is held to its command's own limits: a summary's outputs to 8 million values and a
+trend's pairs of dates to 50 million, refused once its cube is found, before its slices are read;
+and a categorical summary's classes, met as each slice is placed, to 8 million cells × classes for
+frequency and 16 million for the others. Past one, the read fails, saying to take a smaller area,
+a coarser cell size or fewer dates. In the web app each of the read's requests (a search page, a
+file's header or window) is also given up when nothing comes in for 30 seconds (for the answer of
+NASA's Harmony, which makes its file first, 3 minutes), and held to 5 minutes in all from when it is sent, however steadily its answer comes in: the reads take one turn
+there, and a server that answers slowly would otherwise hold every other summary back. Past
+either, the read fails, naming the file and the limit, keeps nothing of what came in, and the next
+summary starts. The summaries read or landed are also held together to 512 MB,
+each counted at the most its command can make (a trend's four outputs at its cap count for about
+254 MB, a summary's for 61 MB): a call that would take them past it is refused, saying to run the
+plugin commands waiting for their summaries first, which adds their layers and lets them go. A project opened meanwhile stops the reads of the one before. A cube of layers, bands or a Zarr store is read in the call, as before, and
+`rustgis-cli`, a script or a task waits for the read. In the web app a call made directly (Command
+Search, a script, the assistant) answers `{"pending": true, "summary": n}` instead and its layers
+are added once read ([In the web app](user-guide/analysis.md#trend-analysis)); those reads take
+their turns with the plugins' and count toward the same limits of 4 and 512 MB.
 
 While a command waits the window answers, so the user can work and the project can change. The
 status bar says the command is running, and asking for it again with the same parameters does

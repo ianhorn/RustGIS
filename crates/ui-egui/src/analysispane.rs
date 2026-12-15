@@ -296,6 +296,9 @@ pub struct TrendForm {
     pub dates: String,
     #[cfg(not(target_arch = "wasm32"))]
     pub running: Option<Trending>,
+    /// A trend of a STAC collection the web app is reading (#3883): the number its call answered,
+    /// its progress and Cancel in the status bar, its result shown here once it lands.
+    pub web_summary: Option<u64>,
 }
 
 /// A trend running on a thread of its own: Cancel, the work done, and the result.
@@ -322,11 +325,11 @@ fn heading(ui: &mut Ui, text: &str) {
 
 fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(value.as_str())
+        .selected_text(crate::i18n::shaped(value))
         .width(180.0)
         .show_ui(ui, |ui| {
             for o in options {
-                ui.selectable_value(value, o.clone(), o.as_str());
+                ui.selectable_value(value, o.clone(), crate::i18n::shaped(o));
             }
         })
         .response
@@ -421,6 +424,30 @@ fn show(app: &mut RustGisApp, r: Result<Value, String>) {
         }
     }
     app.map.invalidate();
+}
+
+/// What `cube.trend` answered when Trend Analysis ran it: a STAC collection's in the web app is
+/// pending (#3883), shown as running until it lands ([`trend_landed`]); anything else at once.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), expect(dead_code, reason = "the desktop runs a trend on a thread"))]
+pub(crate) fn trend_started(app: &mut RustGisApp, r: Result<Value, String>) {
+    match &r {
+        Ok(v) if v["pending"] == true && v["summary"].is_u64() => {
+            app.workflow.trend.web_summary = v["summary"].as_u64();
+            app.workflow.error = None;
+            app.workflow.result = None;
+        }
+        _ => show(app, r),
+    }
+}
+
+/// A trend Trend Analysis started in the web app has landed: what adding it answered, or `None`
+/// when it was cancelled. A failure or a Cancel is said already, so it is only shown in the
+/// section, while it is open.
+pub(crate) fn trend_landed(app: &mut RustGisApp, r: Option<Result<Value, String>>) {
+    match r {
+        Some(r) if app.workflow.section == "trend" => show(app, r),
+        _ => app.map.invalidate(),
+    }
 }
 
 /// A background workflow changes only its own section's output. Its applied data redraws the
@@ -650,21 +677,45 @@ fn num(s: &str, d: f64) -> f64 {
     s.trim().parse().unwrap_or(d)
 }
 
+/// What a number field of the pane sends, as typed: a number as it is (not rounded), other text
+/// as it is, for the command to refuse, naming it (`inf`, `NaN` and `1e400` parse, but aren't
+/// numbers JSON holds: they'd be null). Empty: nothing, so the command takes its own default.
+fn typed(text: &str) -> Option<Value> {
+    match text.trim() {
+        "" => None,
+        t => Some(t.parse::<f64>().ok().filter(|v| v.is_finite()).map_or_else(|| json!(t), |v| json!(v))),
+    }
+}
+
 /// The viewshed's parameters from the pane, seen from `at`: an empty radius field leaves the
 /// radius out, so the command takes the whole DEM.
 fn viewshed_params(w: &Workflow, at: rustgis_engine::geom::Coord) -> Value {
     let mut params = json!({"layer": w.layer, "lon": at.x, "lat": at.y});
-    // A number is the height or radius; other text goes as it is, for the command to refuse,
-    // naming it (`inf`, `NaN` and `1e400` parse, but aren't numbers JSON holds: they'd be null).
     // Empty: the command's own (1.7 m up; the whole raster).
     for (key, text) in [("height", &w.number), ("radius", &w.number2)] {
-        match text.trim() {
-            "" => {}
-            t => params[key] = t.parse::<f64>().ok().filter(|v| v.is_finite()).map_or_else(|| json!(t), |v| json!(v)),
+        if let Some(v) = typed(text) {
+            params[key] = v;
         }
     }
     if w.bilinear {
         params["heights"] = json!("bilinear");
+    }
+    params
+}
+
+/// The resample's parameters from the pane: the factor as typed, not rounded, a whole number as an
+/// integer, so the app and the command line take the same value (one that isn't a whole number
+/// from 2 to 64 is refused); an empty field leaves it out, for the command's 2.
+fn resample_params(w: &Workflow) -> Value {
+    // The largest whole number a float holds exactly (2^53).
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    let mut params = json!({"layer": w.layer, "operation": "resample"});
+    if let Some(v) = typed(&w.number) {
+        // A whole number goes as one, so a refusal names it as typed ("factor 1", not "1.0").
+        params["factor"] = match v.as_f64() {
+            Some(x) if x.fract() == 0.0 && x.abs() <= EXACT => json!(x as i64),
+            _ => v,
+        };
     }
     params
 }
@@ -1396,8 +1447,8 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             ui.add(egui::TextEdit::singleline(&mut app.workflow.text).hint_text("1 2 3 4 5").desired_width(120.0))
                 .labelled_by(input_label.id);
             ui.horizontal_wrapped(|ui| {
-                for idx in ["ndvi", "ndwi", "savi", "nbr", "ndbi", "evi"] {
-                    if ui.button(idx.to_uppercase()).clicked() {
+                for idx in ["ndvi", "ndwi", "savi", "nbr", "ndbi", "evi", "ci", "gemi"] {
+                    if ui.button(if idx == "ci" { "CIgreen".to_string() } else { idx.to_uppercase() }).clicked() {
                         let b: Vec<u64> = app.workflow.text.split_whitespace().filter_map(|x| x.parse().ok()).collect();
                         let g = |i: usize, d: u64| b.get(i).copied().unwrap_or(d);
                         run(app, "raster.index", json!({"layer": app.workflow.layer, "index": idx, "blue": g(0, 1), "green": g(1, 2), "red": g(2, 3), "nir": g(3, 4), "swir": g(4, 5)}));
@@ -1470,11 +1521,8 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 ui.add(egui::TextEdit::singleline(&mut app.workflow.number).hint_text(tl!("factor")).desired_width(50.0))
                     .labelled_by(factor_label.id);
                 if ui.add_enabled(!app.workflow.layer.is_empty(), egui::Button::new(tl!("Resample"))).clicked() {
-                    run(
-                        app,
-                        "raster.process",
-                        json!({"layer": app.workflow.layer, "operation": "resample", "factor": num(&app.workflow.number, 2.0).round() as u64}),
-                    );
+                    let params = resample_params(&app.workflow);
+                    run(app, "raster.process", params);
                 }
             });
         }
@@ -1706,7 +1754,7 @@ fn mosaic_section(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
     for (i, (name, file)) in m.inputs.iter().enumerate() {
         ui.horizontal(|ui| {
             let shown = if *file { std::path::Path::new(name).file_name().and_then(|f| f.to_str()).unwrap_or(name) } else { name };
-            ui.label(format!("{}. {shown}", i + 1)).on_hover_text(name.as_str());
+            ui.label(crate::i18n::shaped(&format!("{}. {shown}", i + 1))).on_hover_text(crate::i18n::shaped(name));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text(tl!("Remove")).clicked() {
                     change = Some((i, None));
@@ -1781,7 +1829,7 @@ fn mosaic_section(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
     });
     ui.horizontal(|ui| {
         let label = ui.label(tl!("Name"));
-        ui.add(egui::TextEdit::singleline(&mut m.name).hint_text(named.as_str()).desired_width(160.0)).labelled_by(label.id);
+        ui.add(egui::TextEdit::singleline(&mut m.name).hint_text(crate::i18n::shaped(&named)).desired_width(160.0)).labelled_by(label.id);
     });
     #[cfg(not(target_arch = "wasm32"))]
     ui.horizontal(|ui| {
@@ -1833,6 +1881,16 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
     if trend_running(app, ui) {
         return;
     }
+    // A collection's trend the web app is reading (#3883): its progress and Cancel are the status
+    // bar's, and its result comes here once it lands.
+    if app.workflow.trend.web_summary.is_some_and(|n| app.session.plugin_summaries().iter().any(|r| r.id == n)) {
+        heading(ui, "Trend over a series of rasters");
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(tl!("Reading the collection's dates: the status bar shows the progress and Cancel."));
+        });
+        return;
+    }
     heading(ui, "Trend over a series of rasters");
     let f = &mut app.workflow.trend;
     if f.test.is_empty() {
@@ -1877,8 +1935,8 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
             for n in rasters {
                 let mut on = f.ticked.contains(n);
                 let date = rustgis_engine::cmd::cube::layer_date(&app.session, n)
-                    .map_or_else(|| tl!("no date in the name").to_string(), |d| rustgis_engine::data::time::format(d, "YYYY-MM-DD"));
-                if ui.checkbox(&mut on, format!("{n}  ({date})")).changed() {
+                    .map_or_else(|| tl_raw!("no date in the name").to_string(), |d| rustgis_engine::data::time::format(d, "YYYY-MM-DD"));
+                if ui.checkbox(&mut on, crate::i18n::shaped(&format!("{n}  ({date})"))).changed() {
                     if on {
                         f.ticked.push(n.clone());
                     } else {
@@ -2022,9 +2080,13 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
     if !months.is_empty() {
         p["months"] = Value::Array(months);
     }
-    // The web app has no threads: the run is made here.
+    // The web app has no threads: the run is made here, or a STAC collection's read with
+    // callbacks, its layers added once it lands (#3883).
     #[cfg(target_arch = "wasm32")]
-    run(app, "cube.trend", p);
+    {
+        let r = app.run("cube.trend", p);
+        trend_started(app, r);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     match rustgis_engine::cmd::cube::trend_start(&mut app.session, &p) {
         Ok(job) => {
@@ -2286,6 +2348,11 @@ fn load_script(app: &mut RustGisApp, ctx: &egui::Context) {
         return;
     }
     let Some(path) = crate::dialogs::pick_open(&["txt"], tl!("Script")) else { return };
+    open_script_path(app, ctx, path);
+}
+
+/// Opens a script file picked from the system's asynchronous picker on the desktop.
+pub(crate) fn open_script_path(app: &mut RustGisApp, ctx: &egui::Context, path: String) {
     // One byte past the limit is enough to refuse it, whatever the file's size.
     let read = std::fs::File::open(&path).and_then(|file| {
         use std::io::Read;
@@ -3058,6 +3125,33 @@ mod tests {
             let workflow = Workflow { layer: layer.clone(), number2: text.into(), ..Default::default() };
             let e = app.session.run("analysis.viewshed", &viewshed_params(&workflow, at)).unwrap_err();
             assert_eq!(e, format!(r#"radius must be a number of metres above 0, not "{text}""#));
+        }
+    }
+
+    /// The Resample box sends the factor as typed, as the command line would (#4238): 2.6 and
+    /// 1.25 are refused as there, not rounded to 3 or 1 (then 2); an empty box is the command's 2.
+    #[test]
+    fn the_resample_box_sends_the_factor_as_typed() {
+        use base64::Engine;
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_000_000.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let grid =
+            Raster::new("grid", 8, 8, vec![vec![1.0; 64]], gt, Crs::from_epsg(32633).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write(&grid, 0).unwrap());
+        app.session.run("layer.addDataBytes", &json!({"fileName": "grid.tif", "data": data})).unwrap();
+        let box_with = |text: &str| resample_params(&Workflow { layer: "grid".into(), number: text.into(), ..Default::default() });
+        for (text, shown) in [("2.6", "2.6"), ("1.25", "1.25"), ("1", "1"), ("-3", "-3"), ("abc", r#""abc""#)] {
+            let e = app.session.run("raster.process", &box_with(text)).unwrap_err();
+            let want = format!(
+                "factor {shown}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize"
+            );
+            assert_eq!(e, want, "box {text:?}");
+        }
+        for (text, width) in [("", 4), ("  ", 4), (" 4 ", 2)] {
+            let r = app.session.run("raster.process", &box_with(text)).unwrap_or_else(|e| panic!("box {text:?}: {e}"));
+            let made = app.session.map().layer(r["layer"].as_u64().unwrap() as u32).and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+            assert_eq!(made.width, width, "box {text:?}");
         }
     }
 
@@ -4734,7 +4828,17 @@ mod tests {
         std::fs::create_dir_all(&second).unwrap();
         let mut app = RustGisApp::with_sample();
         app.reads_off_frame = true;
-        app.run("project.saveAs", json!({"path": first.join("p.rgis").to_string_lossy()})).unwrap();
+        // Save As writes on a thread of its own too: the project is moved once it lands.
+        let save_as = |app: &mut RustGisApp, path: std::path::PathBuf| {
+            app.run("project.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while crate::exportjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the save never finished");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the save's thread to finish
+            }
+            assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+        };
+        save_as(&mut app, first.join("p.rgis"));
         let layers = app.session.map().layers.len();
         app.run("raster.rasterize", json!({"layer": "Countries", "field": "name", "cellSize": 5, "path": "burned.tif"})).unwrap();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -4742,7 +4846,7 @@ mod tests {
             assert!(std::time::Instant::now() < end, "the run never finished");
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the worker to fill its slot
         }
-        app.run("project.saveAs", json!({"path": second.join("p.rgis").to_string_lossy()})).unwrap();
+        save_as(&mut app, second.join("p.rgis"));
         assert!(!land_job(&mut app));
         assert!(app.workflow.error.is_none(), "{:?}", app.workflow.error);
         assert_eq!(app.session.map().layers.len(), layers + 1);

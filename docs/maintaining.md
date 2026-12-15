@@ -76,6 +76,8 @@ same files. New and changed code follows these rules; not every existing reader 
   writes it.
 - A project, map or layer file, a model or a web tool lists in `requires` each capability it needs
   that an older reader would lose or misread: a reader refuses one it doesn't know, naming it.
+  A style file does too: it stays a bare list of styles unless one uses a capability, and is then
+  `{"format", "requires", "styles"}`, which a release reading only the list refuses.
   A task file does too (#2818): `task.save` lists what its steps need, a `model.run` step's inline
   graph included, and `task.import` refuses one it doesn't know. Presentation and notebook readers
   don't check `requires` yet. A release reads
@@ -149,6 +151,10 @@ settings, where 0 and `null` are one light),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
+`raster-classify-manual` (a saved `raster.symbology` step of type `classify` with `"method":
+"manual"` or `"breaks"`, which an older reader refuses, or runs as five Natural Breaks classes with
+at most an "ignores 'breaks'" notice (#4074); a Classify layer saved with manual breaks needs
+nothing, as an older reader draws and keeps it as saved),
 `raster-scaled` (a raster layer whose values are in physical units, a band's scale and offset
 applied, stored as `scaled`, which an older reader would read as stored and save without; or a
 GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),
@@ -262,6 +268,19 @@ and save the layer again without the setting, or run the step without it.
 A label class with a minimum size (`labels.placement` with a `minSize`) requires `label-shrink`, in
 a layer, a saved style or a saved `labels.placement` step: an older reader would leave out the labels
 that don't fit at their size and save the layer again without the setting, or run the step without it.
+
+A label class with an overrun (`labels.placement` with an `overrun`) requires `label-overrun`, in a
+layer, a saved style or a saved `labels.placement` step: an older reader would place the labels with
+the usual overrun and save the layer again without the setting, or run the step without it.
+
+A label class that repels its crowded labels (its `repel` settings) requires `label-repel`, in a
+layer or a saved style: an older reader would place the labels one at a time and save the layer
+again without the setting.
+
+A label class starting its callout lines at fields (`callout_from`, set by Convert To Annotation for
+the labels the map draws a line from) requires `label-callout-from`, in a layer or a saved style: an older
+reader would start every line at the annotation's own point, drawing none, and save the layer again
+without the setting.
 
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer
@@ -390,6 +409,12 @@ instead of drawing the layer's first rows and saving it again without (#3409). S
 one, require it too; `null` needs nothing. A saved `layout.import` whose `text` has such a table
 requires it as well.
 
+Projects with a layout table that lists only what its map frame shows (`in_frame_only`) require
+`layout-table-in-frame`, so an older reader refuses them instead of listing every row and saving it
+again without (#3409). Saved `layout.addElement` commands with `inFrameOnly` on, and
+`layout.update` commands that give it, require it too, as does a saved `layout.import` whose `text`
+has such a table.
+
 Projects with a layout colorbar whose labels aren't 8 points (`text_size`) or have their decimals
 chosen (`decimals`) require `layout-colorbar-labels`, so an older reader refuses them instead of
 drawing the default labels and saving the colorbar again without (#3437). In a hand-edited file, a
@@ -426,10 +451,29 @@ Projects with a layout north arrow whose halo is on (`halo.on` on a north arrow)
 saving the arrow again without (#3645). Saved commands require it as for a scale bar's halo, and a
 saved `layout.update` doesn't, for the reason given for a north arrow's font.
 
+Projects with a layout north arrow drawn from an SVG (`svg` on a north arrow) require
+`layout-north-arrow-svg`, so an older reader refuses them instead of drawing the built-in arrow and
+saving it again without the SVG (#4308). Saved commands require it as for a north arrow's font,
+and so does a saved `layout.update` with an `svg` text; one with a `path` doesn't, since it doesn't
+say what kind of element it changes.
+
 Projects with a layout text whose halo is on (`halo.on` on a text) require `layout-text-halo`, so
 an older reader refuses them instead of drawing the text bare and saving it again without
 (#3690). Saved commands require it as for a scale bar's halo, and a saved `layout.update` doesn't,
 for the reason given for a north arrow's font.
+
+Projects with a layout text that has an outline or a fill other than solid (`outline`, or `fill`
+`"none"`, on a text) require `layout-text-outline`, so an older reader refuses them instead of
+drawing the letters solid and saving them again so (#3459). Saved `layout.addElement` commands
+for a text or dynamic text that give an outline or `"fill": "none"` require it, and imported
+layouts as for a text's halo; a saved `layout.update` doesn't, for the reason given for a north
+arrow's font.
+
+Projects with a layout text whose letters are hatched (`fill` `{"hatch": {...}}` on a text) require
+`layout-text-hatch`, so an older reader refuses them instead of drawing the letters solid and
+saving them again so (#3459). Saved `layout.addElement` commands for a text or dynamic text that
+give a hatch (`{"hatch": ...}` or `"hatch"`) require it, and imported layouts as for a text's
+outline; a saved `layout.update` doesn't, for the reason given for a north arrow's font.
 
 Projects with a layout legend whose halo is on (`halo.on` on a legend) require
 `layout-legend-halo`, so an older reader refuses them instead of drawing its texts bare and
@@ -441,6 +485,24 @@ Projects with a layout element anchored to a place on a map frame (`anchor` on t
 it was saved with, which the map no longer shows it at (#3925). Saved commands require it as for a
 scale bar's halo, and a saved `layout.update` that gives an anchor does too (`null` doesn't), as it
 does for a background.
+
+Projects with a soft shadow on a layout element (`shadow` on a rectangle or an ellipse) require
+`layout-element-shadow`, so an older reader refuses them instead of drawing the layout without
+the shadow and saving it again without (#3458). So does a saved `layout.update` that gives one
+(`null` doesn't), and a saved `layout.import`, `report.existingTemplate` or script step whose
+layout has one on a rectangle or an ellipse. A shadow on another kind needs nothing, as the read
+drops it. One on an ellipse also requires `layout-ellipse-shadow`, in a project and in such an
+import, since a reader whose rectangles alone cast one would drop it. A saved `layout.update`
+doesn't say which kind it changes, and needs no more: that reader refuses the shadow there, saying
+so.
+
+Projects with an animation keyframe keeping the view's bearing or pitch (`bearing` or `pitch` on
+a keyframe, which `animation.add` always sets) require `keyframe-turn`, so an older reader refuses
+them instead of playing and exporting the animation at the camera's own bearing and pitch and
+saving the keyframes again without (#4497). A north-up, untilted keyframe (0) requires it too:
+saved again without its fields, it would follow the camera when read back. A keyframe without the
+fields (one saved before them) needs nothing and follows the camera, as it did. A saved
+`animation.add` needs nothing: it takes no new parameter, and the keyframe it adds is the view.
 
 Projects with a layout element other than a text turned (`rotation` on the element) require
 `layout-element-rotation`, so an older reader refuses them instead of drawing it upright and
@@ -457,10 +519,10 @@ Projects with a map frame whose grid writes its labels outside the frame (`label
 written only then, and required even with the grid's labels off) require
 `layout-grid-labels-outside`, so an older reader refuses them instead
 of drawing the labels inside and saving the grid again without. A saved `layout.addElement` for a
-grid (unless it turns the grid off), a saved `layout.update` with a `"grid"` object, and a saved
-script with either, require it when they give `"labelPosition": "outside"`; a saved
-`layout.import` or `report.existingTemplate` requires it when the layout text it carries inline
-holds `"label_position": "outside"`; one that names a file by `path` isn't read, and what it
+grid (unless it turns the grid off), a saved `layout.update` or `layout.publication` with a `"grid"`
+object, and a saved script with any of them, require it when they give `"labelPosition": "outside"`;
+a saved `layout.import` or `report.existingTemplate` requires it when the layout text it carries
+inline holds `"label_position": "outside"`; one that names a file by `path` isn't read, and what it
 brings in requires the capability once it is in the project.
 
 Projects with a map frame whose grid has a step across of its own (`step_y`, written only then)
@@ -469,6 +531,13 @@ and saving the grid again without it (#4019). A saved `layout.addElement` for a 
 `layout.update` or `layout.publication` with a `"grid"` object, require it when they give `stepY`
 (`null` doesn't); a saved `layout.import` or `report.existingTemplate` requires it when the layout
 text it carries inline holds `"step_y"`.
+
+Projects with a map frame holding more than one grid (`grids`, written only then) require
+`layout-multi-grid`, so an older reader refuses them instead of drawing the first alone and saving
+the others away (#4019). A saved `layout.addElement` for a grid, and a saved `layout.update` with a
+`"grid"` object, require it when they give `index` (`null` doesn't); a saved `layout.import` or
+`report.existingTemplate` requires it when the layout text it carries inline has a map frame with a
+non-empty `"grids"` array, even one holding a single grid (an empty array doesn't).
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
@@ -611,6 +680,30 @@ nothing. A saved `layout.import` or `report.existingTemplate` carrying such a fr
 well, as does a saved `project.openText` whose project has one, and a layout file (`.rgislayout`)
 with one lists it in its header.
 
+Projects with a map frame that leaves out its map's graticule (`hide_graticule` on a map frame
+element) require `layout-map-graticule`, so an older reader refuses them instead of drawing the
+graticule and saving the frame again without the setting (#3261). Saved `layout.addFrame`,
+`layout.update` and `layout.publication` commands whose `mapGraticule` is `false` require it too;
+`true` and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
+frame requires it as well, as does a saved `project.openText` whose project has one, and a layout
+file (`.rgislayout`) with one lists it in its header.
+
+Projects with a map frame whose extent indicator is filled (`extent_fill` on a map frame element, or
+`fill` on one of its `more_extents`) require `layout-extent-fill`, so an older reader refuses them
+instead of drawing the outlines unfilled and saving the frame again without the fill (#4019). A saved
+`layout.addElement` for an extent indicator, and a saved `layout.update` with an `"extentIndicator"`
+object, require it when they give `fill` (`null` doesn't); a saved `layout.import` or
+`report.existingTemplate` requires it when the layout text it carries inline holds a filled
+indicator, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a map frame shaped by a layer's polygons (`{"Layer": {"layer": …}}` as a map frame's
+`shape`) require `layout-frame-layer-shape`, so an older reader refuses them by name instead of failing on a
+shape it doesn't know (#3457). Saved `layout.addFrame` commands that give `shape` as an object
+require it too (a string shape needs nothing there), and so does a saved `layout.update` with any
+`shape`, which an older reader doesn't take at all. A saved `layout.import` or
+`report.existingTemplate` carrying such a frame requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
+
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving
 the legend again without the setting (#3237). Saved `layout.addElement` and `layout.update`
@@ -745,3 +838,23 @@ A proposal for a dependency answers:
 One maintainer takes the [release quality pass](contributing.md#releases) for each release and
 says so in the version-bump pull request. Each point left for the pass is fixed, filed as an issue,
 or dropped with a reply on its comment; none carries into a second release unrecorded.
+
+## Review outcomes
+
+The review-deferral check also reports **advisory** missing outcomes for categorized defects
+and human replies deferring a finding (including other reviewers' findings). It does not decide
+whether an unclassified suggestion is a defect. A PR author or maintainer records the outcome
+on a line of its own in the review thread:
+
+- `Review outcome: fixed <commit or other verification evidence>`
+- `Review outcome: rejected <reason the finding does not apply>`
+- `Review outcome: tracked https://github.com/opengeos/RustGIS/issues/123`
+
+Resolved threads are checked too: resolving a thread alone does not record its disposition.
+The latest explicit outcome is used. Tracked links must name an accessible issue in this
+repository; a privately drafted issue is not tracking. Open and closed issues both count, so a
+follow-up already fixed stays linked. Fixed/rejected explanations are human evidence, not proof
+that CI independently validates. These advisories leave the existing release-quality deferral
+rule in force and do not block merging. Categorized security findings are excluded from these advisories; they stay in private
+reporting and need no public issue or sensitive explanation. Categorized quality points use the
+existing quality marker instead of a defect outcome. The check never creates issues or posts replies.

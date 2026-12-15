@@ -43,10 +43,10 @@ pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Ve
     // The lines across keep the same step unless a Y step is given.
     let step_y = own_y.map_or(step, |y| if across(y) > MAX_ACROSS_LINES as f64 { wider(y, ext.height()) } else { y });
     if step > asked {
-        crate::approximations::grid_step_widened(asked, step, MAX_UP_LINES);
+        crate::approximations::grid_step_widened(asked, step, MAX_UP_LINES, false);
     }
     if let Some(y) = own_y.filter(|y| step_y > *y) {
-        crate::approximations::grid_step_widened(y, step_y, MAX_ACROSS_LINES);
+        crate::approximations::grid_step_widened(y, step_y, MAX_ACROSS_LINES, true);
     }
     // Lines run a little past the frame so they cross its edges rather than end on them.
     let pad = span * 0.02;
@@ -89,6 +89,19 @@ pub(crate) fn measured_lines(
     comma: bool,
     lines: &mut Vec<(Vec<Coord>, String, bool)>,
 ) {
+    measured_lines_saying(g, tr, lonlats, comma, lines, true);
+}
+
+/// [`measured_lines`], saying a step it widens when `say` (a step the code picked itself, as the
+/// map view's, is no step asked).
+pub(crate) fn measured_lines_saying(
+    g: &Grid,
+    tr: &rustgis_data::raster::Transformer,
+    lonlats: &[Coord],
+    comma: bool,
+    lines: &mut Vec<(Vec<Coord>, String, bool)>,
+    say: bool,
+) {
     let mut ext = Extent::EMPTY;
     for c in lonlats.iter().filter_map(|c| tr.from_lonlat(*c)) {
         ext.expand(c);
@@ -108,12 +121,23 @@ pub(crate) fn measured_lines(
     };
     // A step too fine for the frame (a 1 m grid over a country) is widened, not drawn as a blur.
     let widen = |step: f64| if span / step > MAX_MEASURED_LINES { nice_step(span * 8.0 / WIDENED_LINES, step) } else { step };
+    let asked = step;
     let step = widen(step);
     // The northings keep the same step unless a Y step is given.
-    let step_y = match g.step_y.filter(|_| !g.mgrs).map(|y| y.clamp(0.0, rustgis_map::layout::MAX_MEASURED_STEP)) {
+    let asked_y = g.step_y.filter(|_| !g.mgrs).map(|y| y.clamp(0.0, rustgis_map::layout::MAX_MEASURED_STEP));
+    let step_y = match asked_y {
         Some(y) if y > 0.0 => widen(y.max(rustgis_map::layout::MIN_MEASURED_STEP)),
         _ => step,
     };
+    // Said of a step asked for, not of one picked for the frame (`step` 0).
+    if say && given > 0.0 && step > asked {
+        crate::approximations::measured_step_widened(asked, step, MAX_MEASURED_LINES as usize, false);
+    }
+    if let Some(y) = asked_y.filter(|y| say && *y > 0.0).map(|y| y.max(rustgis_map::layout::MIN_MEASURED_STEP))
+        && step_y > y
+    {
+        crate::approximations::measured_step_widened(y, step_y, MAX_MEASURED_LINES as usize, true);
+    }
     let pad = span * 0.02;
     let (x0, x1, y0, y1) = (ext.min_x - pad, ext.max_x + pad, ext.min_y - pad, ext.max_y + pad);
     let back = |x: f64, y: f64| tr.to_lonlat(Coord::new(x, y));
@@ -221,9 +245,13 @@ pub(crate) fn nice_step(span: f64, smallest: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].iter().map(|k| k * p).find(|s| *s >= rough).unwrap_or(10.0 * p)
 }
 
+/// The stretches of each edge the labels of a frame's grids already take (edge, from, to, in
+/// pixels), inside the frame and outside it: a later grid's label that would touch one is left out.
+pub(super) type Taken = [Vec<(Edge, f32, f32)>; 2];
+
 /// A grid over a frame as [`plan_grid`] works it out, before any of it is drawn: its lines, its
 /// MGRS square names and the edge labels kept, so the frame can leave out the map labels that
-/// would fall under them (#3359) before [`GridPlan::paint`] draws them.
+/// would fall under them (#3359) before [`GridPlan::paint_lines`] and [`GridPlan::paint_text`] draw them.
 pub(super) struct GridPlan {
     ppp: f32,
     /// The lines and ticks, in pixels, with their colour and width in points.
@@ -279,14 +307,23 @@ impl GridPlan {
         covered.into_iter().map(|[l, t, r, b]| [l - reach, t - reach, r + reach, b + reach]).collect()
     }
 
-    /// Draws on `pm` the lines, the MGRS square names and the labels inside the frame, in that
-    /// order.
-    pub(super) fn paint(&self, pm: &mut Canvas) {
+    /// Draws on `pm` the lines.
+    pub(super) fn paint_lines(&self, pm: &mut Canvas) {
         if let Some(p) = &self.path {
             let stroke = Stroke { width: self.line_width.max(0.0) * self.ppp, ..Stroke::default() };
             pm.stroke_path(p, &paint(self.line_color, 1.0), &stroke, Transform::identity(), None);
         }
-        for pass in self.passes() {
+    }
+
+    /// Draws on `pm` the MGRS square names and the labels inside the frame, in that order: the halos
+    /// of the grid's own when `halos`, else the letters (with the usual border only when the grid has
+    /// no halo of its own). Frames with several grids run `true` for every grid before `false` for
+    /// any, so within a frame a later grid's wide halo never covers an earlier grid's letters, inside
+    /// the frame or outside it (frames are drawn in element order, and one drawn later is painted over
+    /// an earlier one where they overlap): a frame paints the [`GridPlan::paint_outside`] halos under
+    /// its own drawing, before any of its letters, and their letters after it (#4359).
+    pub(super) fn paint_text(&self, pm: &mut Canvas, halos: bool) {
+        for pass in self.passes_of(halos) {
             for (s, x, y) in &self.squares {
                 grid_text(pm, s, (x * self.ppp, y * self.ppp), self.mgrs_px, true, pass);
             }
@@ -299,12 +336,15 @@ impl GridPlan {
     }
 
     /// Draws labels that go outside the frame on the page's canvas, where the frame's top left is
-    /// at `origin`, each `push` pixels further out, past the frame's border.
-    pub(super) fn paint_outside(&self, pm: &mut Canvas, origin: (f32, f32), push: f32) {
+    /// at `origin`, each `push` pixels further out, past the frame's border; the halos of the grid's
+    /// own when `halos`, else the letters (as [`GridPlan::paint_text`]). The frame paints the halos
+    /// before its own drawing and the letters after it, so a wide halo reaches no letter inside the
+    /// frame (#4359).
+    pub(super) fn paint_outside(&self, pm: &mut Canvas, origin: (f32, f32), push: f32, halos: bool) {
         if !self.outside {
             return;
         }
-        for pass in self.passes() {
+        for pass in self.passes_of(halos) {
             for l in &self.labels {
                 self.paint_label(pm, l, l.placed(origin, push), pass);
             }
@@ -341,6 +381,11 @@ impl GridPlan {
             None => vec![LabelPass::Usual],
             Some(own) => own.map(|h| LabelPass::Halo(h, self.ppp)).into_iter().chain([LabelPass::Letters]).collect(),
         }
+    }
+
+    /// The halo passes of [`GridPlan::passes`] when `halos`, else the others.
+    fn passes_of(&self, halos: bool) -> Vec<LabelPass> {
+        self.passes().into_iter().filter(|p| matches!(p, LabelPass::Halo(..)) == halos).collect()
     }
 
     fn paint_label(&self, pm: &mut Canvas, l: &PlannedLabel, (cx, cy): (f32, f32), pass: LabelPass) {
@@ -398,15 +443,17 @@ fn grid_text(pm: &mut Canvas, s: &str, (cx, cy): (f32, f32), px: f32, bold: bool
 #[cfg(test)]
 pub(super) fn draw_grid(pm: &mut Canvas, map: &Map, view: &View, g: &Grid, comma: bool) -> Vec<(Edge, [f32; 4])> {
     let size = (pm.width() as f32, pm.height() as f32);
-    plan_grid(size, map, view, g, comma).map_or_else(Vec::new, |plan| {
-        plan.paint(pm);
+    plan_grid(size, map, view, g, comma, &mut Taken::default()).map_or_else(Vec::new, |plan| {
+        plan.paint_lines(pm);
+        plan.paint_text(pm, true);
+        plan.paint_text(pm, false);
         plan.boxes()
     })
 }
 
 /// [`draw_grid`] worked out for a frame `size` pixels, nothing drawn yet: `None` where the frame
 /// shows no place on the Earth or a measured grid has no coordinate system to draw in.
-pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comma: bool) -> Option<GridPlan> {
+pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comma: bool, taken: &mut Taken) -> Option<GridPlan> {
     let ppp = view.pixels_per_point as f32;
     // Its labels' size against the default (#2581): their room from the edge and between them,
     // and MGRS squares' names, follow in proportion, a point at the default being `unit` pixels.
@@ -549,7 +596,7 @@ pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comm
             }
     };
     let mut planned = Vec::new();
-    for (edge, at, s) in kept_labels(labels, (pw, ph), (along, across), label_px, unit) {
+    for (edge, at, s) in kept_labels(labels, (pw, ph), (along, across), label_px, unit, &mut taken[usize::from(outside)]) {
         let tw = text::measure(&s, label_px / 1.33, false);
         // Its centre, and half its size across and down (its halo and descenders included: the
         // halo [`text::text_at`] draws reaches `halo` past the letters along the text).
@@ -666,11 +713,12 @@ pub(super) fn mgrs_squares(
 /// of a label, `along` its edge, fits, and none at a side's ends by a top or bottom label), within
 /// the frame across (how far it reaches in from its edge, `across`, at most the frame's other side:
 /// one reaching further in is left out, at any size, rather than cut by the frame), and none over
-/// another. Meridians are labelled along the top and bottom and parallels along the sides first; a
-/// line that leaves the frame through the other edges (a slanting meridian on a projected map) is
-/// labelled there only well clear of the labels already set on that edge. Their room from the
-/// corners and between them is in `unit`s, a point at the labels' default size in pixels, so it
-/// follows their size.
+/// another, of this grid or of an earlier one of the frame (`taken` holds the stretches of each edge
+/// that the frame's kept labels already take, and gains this grid's). Meridians are labelled
+/// along the top and bottom and parallels along the sides first; a line that leaves the frame
+/// through the other edges (a slanting meridian on a projected map) is labelled there only well
+/// clear of the labels already set on that edge. Their room from the corners and between them is
+/// in `unit`s, a point at the labels' default size in pixels, so it follows their size.
 /// A label left out for want of room is thinning, as on any map, not a loss to report: the grid
 /// still shows its lines, and the user guide says labels go where there is room.
 pub(super) fn kept_labels(
@@ -679,10 +727,10 @@ pub(super) fn kept_labels(
     (along, across): (impl Fn(Edge, &str) -> f32, impl Fn(Edge, &str) -> f32),
     label_h: f32,
     unit: f32,
+    taken: &mut Vec<(Edge, f32, f32)>,
 ) -> Vec<(Edge, f32, String)> {
     let own_edge = |edge: Edge, lon: bool| matches!(edge, Edge::Top | Edge::Bottom) == lon;
     labels.sort_by_key(|(edge, _, _, lon)| !own_edge(*edge, *lon));
-    let mut taken: Vec<(Edge, f32, f32)> = Vec::new();
     let mut kept = Vec::new();
     for (edge, at, s, lon) in labels {
         let length = along(edge, &s);

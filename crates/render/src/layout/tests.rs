@@ -2,6 +2,8 @@ use super::*;
 
 mod colorbar_labels;
 mod element_rotation;
+mod extent_fill;
+mod frame_shape_layer;
 mod grid_fine_step;
 mod grid_halo;
 mod grid_labels_outside;
@@ -10,6 +12,7 @@ mod legend_breaks;
 mod legend_effects;
 mod legend_flush;
 mod legend_font;
+mod legend_frame;
 mod legend_halo;
 mod legend_hidden;
 mod legend_levels;
@@ -17,9 +20,13 @@ mod legend_patch;
 mod legend_patch_shape;
 mod legend_row;
 mod legend_wrap;
+mod map_graticule;
+mod multi_grid;
 mod scale_bar_labels;
 mod statistic_passes;
 mod text_halo;
+mod text_hatch;
+mod text_outline;
 
 thread_local! {
     /// How often [`LegendRow::symbol_side`] measured a row on this thread, and
@@ -29,6 +36,9 @@ thread_local! {
     /// While a test counts them (`Some`): the column counts [`measure`] laid a legend's rows
     /// into on this thread, in turn.
     pub(super) static LAYOUTS_MEASURED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+    /// While a test collects them (`Some`): each line of text a legend drew in ink on this
+    /// thread, with its size in pixels, as [`legend_line`] was given them.
+    pub(super) static LINES_DRAWN: std::cell::RefCell<Option<Vec<(String, f32)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `rows` at 1:`scale`, measured at `size` times the default as the drawing measures them
@@ -1034,7 +1044,7 @@ fn layout_no_data_legend_follows_the_frame() {
     .unwrap();
     let fallback = l.renderer.symbol_for(&l.dataset, 2);
     let listed = |map: &mut Map, all: bool, show: bool| {
-        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, show, &[], &mut None, &Env::default()).unwrap());
+        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, show, &[], &mut None, (&Env::default(), None)).unwrap());
         let opts = LegendOptions {
             show_no_data: show,
             hide_other: true,
@@ -1546,6 +1556,8 @@ fn each_element_is_a_layer_with_its_id() {
     let mut layout = Layout::new("Layers", 120.0, 90.0);
     let text = |t: &str| ElementKind::text(t, 12.0, Rgba::rgb(0, 0, 0), false);
     let (a, b) = (layout.add("Texto", (10.0, 10.0, 60.0, 10.0), text("Um")), layout.add("Texto", (10.0, 30.0, 60.0, 10.0), text("Dois")));
+    // Named alike, as an older project has them.
+    layout.elements[1].name = "Texto".into();
     let layers = |layout: &Layout| {
         let (drawing, _) = render_drawing(layout, &mut [], 96.0, &PageInfo::default()).unwrap();
         let (_, _, items) = drawing.finish();
@@ -1688,6 +1700,27 @@ fn the_tokens_offered_are_the_ones_expanded() {
         assert!(!expand(token, &layout, &info, None).contains('{'), "{token}");
     }
     assert_eq!(expand("{page} of {pages}, {pageName} · {layout}", &layout, &info, None), "2 of 5, North · Atlas");
+}
+
+/// A layout prints the date and time on the computer's clock, in its time zone, year first or day
+/// first (#4214).
+#[test]
+fn a_layout_prints_the_computers_date_and_time() {
+    use rustgis_map::graphics::{civil, day_first_date, local_now};
+    let mut layout = Layout::new("Atlas", 100.0, 100.0);
+    let info = PageInfo { page: 1, pages: 1, page_name: String::new() };
+    // The clock read on either side, so a minute that turns over meanwhile still matches.
+    let year_first = || {
+        let (date, time) = civil(local_now());
+        format!("{date} {time}")
+    };
+    let before = year_first();
+    let got = expand("{date} {time}", &layout, &info, None);
+    assert!(got == before || got == year_first(), "{got}, the clock {before}");
+    layout.day_first_date = true;
+    let before = day_first_date(local_now());
+    let got = expand("{date}", &layout, &info, None);
+    assert!(got == before || got == day_first_date(local_now()), "{got}, the clock {before}");
 }
 
 /// A WMS or WMTS layer's legend is its service's picture under its name, as the Layers pane
@@ -2596,6 +2629,7 @@ fn layer_names_can_be_left_off_a_legend() {
             font: Default::default(),
             styles: Default::default(),
             wrap: None,
+            ground: None,
         };
         legend_sizes_asked_mm(&mut map.clone(), 1e6, &asked).unwrap()[0].1
     };
@@ -2744,6 +2778,7 @@ fn a_legends_fit_is_the_same_at_every_resolution() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     for (fit, room) in [(LegendFit::AdjustSize, (40.0, 20.0 * row)), (LegendFit::AdjustColumns, (100.0, 12.0 * row))] {
         let (page, mut maps, scale) = fit_page(rows_map(32), room, (1, fit), ("", 9.0));
@@ -2792,6 +2827,7 @@ fn a_fitted_legend_exports_as_a_manual_legend_of_its_fitted_size() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let info = PageInfo::default();
     let export = |(page, mut maps, _): (Layout, Vec<Map>, f64)| {
@@ -3130,6 +3166,7 @@ fn a_legend_measured_in_its_own_columns_lays_out_only_those() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let six = legend_sizes_asked_mm(&mut map, 1e6, &asked).unwrap();
     for (columns, laid_in) in [(0, 1), (1, 1), (2, 2), (3, 3), (6, 6), (9, 6)] {
@@ -3315,7 +3352,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
         (0..pm.height()).filter(|&y| (0..pm.width()).any(|x| pm.pixel(x, y).is_some_and(|p| p.red() < 200))).max().unwrap_or(0)
     };
     let depth = |map: &Map, drawn: Option<&[(u32, Vec<LegendEntry>)]>, hide_other: bool| depth_without(map, drawn, hide_other, &[]);
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert_eq!(drawn.len(), 1, "the empty layer draws nothing: {drawn:?}");
     let (shown, all) = (depth(&map, Some(&drawn), false), depth(&map, None, false));
     // The drawn legend is two rows (the layer's heading and "a"); every class makes it six
@@ -3389,7 +3426,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
     {
         classes.retain(|(k, _)| k != "a");
     }
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert!(depth(&map, Some(&drawn), false) > 0, "<all other values> alone is listed");
     assert_eq!(depth(&map, Some(&drawn), true), 0, "and hidden, the layer is left out");
     // So is one whose drawn features all fall in a fully transparent <all other values>,
@@ -3403,7 +3440,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
         }
     };
     set_other_alpha(&mut map, 0);
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert_eq!(depth(&map, Some(&drawn), false), 0, "the invisible fallback stands for nothing");
     set_other_alpha(&mut map, 255);
     // A class that bears the fallback's name is a class: hiding the fallback keeps it.
@@ -3422,7 +3459,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
             rows.iter_mut().for_each(|f| f.attrs = vec![Value::Text(rustgis_map::symbology::OTHER_VALUES.into())]);
         });
     }
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert!(depth(&map, Some(&drawn), true) > 0, "the class named like the fallback is still listed");
     // A Graduated layer with no classes still shows its plain swatch, as before #207.
     if let Some(l) = map.layers.iter_mut().find(|l| l.id == pts) {
@@ -3458,12 +3495,15 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
             scale: 1e8,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3612,6 +3652,43 @@ fn layout_exports_refuse_incomplete_in_place_rasters() {
     assert!(render_pending(&layout, &mut maps, 72.0, &PageInfo::default()).is_ok(), "previews retain the drawing notices");
 }
 
+/// An export cancelled while a raster read in place is drawn is said cancelled, as
+/// [`rustgis_data::DataError::Cancelled`]'s text the callers look for, not as that raster's failure
+/// (#3637): the map frame, page image and drawing, and the map's PNG and drawing alike.
+#[test]
+fn a_cancelled_export_of_a_raster_read_in_place_is_said_cancelled() {
+    struct Cancelled;
+    impl rustgis_data::progress::Probe for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
+    let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+    rl.in_place = true;
+    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    r.overview = Some((1000, 10));
+    rl.data = Some(std::sync::Arc::new(r));
+    let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    let cancelled = rustgis_data::DataError::Cancelled.to_string();
+    let _installed = rustgis_data::progress::install(Some(std::sync::Arc::new(Cancelled)));
+    assert_eq!(frame_map(&mut map, camera, 64.0, 64.0, 1.0).err(), Some(cancelled.clone()), "map frame");
+    assert_eq!(crate::render_png(&mut map, &view).err(), Some(cancelled.clone()), "map PNG");
+    assert_eq!(crate::render_drawing(&mut map, &view).err(), Some(cancelled.clone()), "map drawing");
+    let mut layout = Layout::new("Cancelled raster", 64.0, 64.0);
+    let kind = serde_json::from_value(serde_json::json!({"MapFrame": {
+        "map": map.name, "center": {"x": 0.5, "y": 0.995}, "scale": 100.0 / rustgis_geom::PIXEL_M
+    }}))
+    .unwrap();
+    layout.add("Raster", (0.0, 0.0, 64.0, 64.0), kind);
+    let mut maps = vec![map];
+    assert_eq!(render(&layout, &mut maps, 72.0, &PageInfo::default()).err(), Some(cancelled.clone()), "page image");
+    assert_eq!(render_drawing(&layout, &mut maps, 72.0, &PageInfo::default()).err(), Some(cancelled), "page drawing");
+}
+
 /// A page with maps showing copies of one relief (each layer the first of its map, so with the
 /// same id), each under its own sun, drawn again until it has no shadows to come, as the
 /// Layout view draws it while they land. Panics if it never settles.
@@ -3658,12 +3735,15 @@ fn page_settles_with_suns(suns: &[f64]) {
             scale: 1e7,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3740,12 +3820,15 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             scale: 2.5e6,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3847,12 +3930,15 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             scale: 2.5e6,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3971,7 +4057,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
     };
     let want = ["[Land cover]", "Forest", "2", "3", "4", "5"];
     assert_eq!(labels(&legend_rows(&map, None, &opts)), want);
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert_eq!(labels(&legend_rows(&map, Some(&drawn), &opts)), want);
     // Its swatches are the pane's colours.
     let pane: Vec<Rgba> = map.layers[0]
@@ -4001,14 +4087,14 @@ fn a_legend_lists_a_classified_rasters_classes() {
     let exclude = ["land cover".to_string()];
     assert!(legend_rows(&map, None, &LegendOptions { exclude: &exclude, ..opts }).is_empty());
     map.layers[0].visible = false;
-    assert!(shown_legends(&map, 1e6, false, &Env::default()).is_empty());
+    assert!(shown_legends(&map, 1e6, false, &Env::default(), None).is_empty());
     assert!(legend_rows(&map, None, &opts).is_empty());
     // A raster on a ramp: a colorbar keys it, the legend doesn't list it.
     let ramp = ramp_map(
         rustgis_map::raster::RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Harbour, invert: false },
         rustgis_map::raster::Stretch::MinMax,
     );
-    assert!(legend_rows(&ramp, None, &opts).is_empty() && shown_legends(&ramp, 1e6, false, &Env::default()).is_empty());
+    assert!(legend_rows(&ramp, None, &opts).is_empty() && shown_legends(&ramp, 1e6, false, &Env::default(), None).is_empty());
 }
 
 /// A drawn legend fills each class's swatch with its colour, under the raster's name.
@@ -4032,12 +4118,15 @@ fn indicator_page(color: Rgba, width: f64) -> Pixmap {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: color,
         extent_width: width,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4168,6 +4257,35 @@ fn a_layout_dash_drawn_solid_is_said() {
     assert!(solid[0].contains(": 1 dashed line(s)"), "{solid:?}");
     let (_, said) = crate::shadows_said(|| render(&shape_page(rect(&[6.0, 6.0])), &mut [], 96.0, &PageInfo::default()).unwrap());
     assert!(dashes(&said).is_empty(), "{said:?}");
+}
+
+/// A shadowed rectangle or ellipse strokes its outline twice, for its shadow and for itself: a
+/// dash pattern drawn solid in both is still one line in the notice, and two shapes are two
+/// (#3458).
+#[test]
+fn a_shadowed_shapes_dash_drawn_solid_is_one_line() {
+    let dash = rustgis_map::symbology::Dash::new(&[0.1, 0.1]);
+    let (fill, outline) = (Rgba::new(0, 0, 0, 0), Rgba::rgb(0, 0, 0));
+    let rect = ElementKind::Rectangle { fill, outline, width: 2.0, radius: 0.0, dash };
+    let oval = ElementKind::Ellipse { fill, outline, width: 2.0, dash };
+    let solid = |page: &Layout| {
+        let (_, said) = crate::shadows_said(|| render(page, &mut [], 96.0, &PageInfo::default()).unwrap());
+        said.notices.into_iter().filter(|n| n.contains("dashed line(s) drawn solid")).collect::<Vec<_>>()
+    };
+    let shadowed = |kinds: &[ElementKind]| {
+        let mut l = Layout::new("L", 100.0, 50.0);
+        for kind in kinds {
+            let id = l.add("Shape", (10.0, 10.0, 80.0, 30.0), kind.clone());
+            l.element_mut(id).unwrap().shadow = Some(rustgis_map::layout::Shadow::default());
+        }
+        l
+    };
+    for kind in [&rect, &oval] {
+        let said = solid(&shadowed(std::slice::from_ref(kind)));
+        assert!(said.len() == 1 && said[0].contains(": 1 dashed line(s)"), "{kind:?}: {said:?}");
+    }
+    let said = solid(&shadowed(&[rect, oval]));
+    assert!(said.len() == 1 && said[0].contains(": 2 dashed line(s)"), "{said:?}");
 }
 
 /// A dashed box round a turned text, on one page (#1763): the picture has the box's gaps and
@@ -5101,12 +5219,15 @@ fn a_map_frame_border_takes_its_colour_and_width_or_none() {
                 scale: 1e7,
                 shape,
                 grid: None,
+                grids: Vec::new(),
                 sections: Vec::new(),
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                extent_fill: None,
                 more_extents: Vec::new(),
                 extent_numbers: false,
+                hide_graticule: false,
                 border_color,
                 border_width,
                 bearing: 0.0,
@@ -5166,12 +5287,15 @@ fn an_extent_indicator_on_a_globe_lands_on_the_area() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5218,12 +5342,15 @@ fn a_frame_on_the_globe_is_outlined_by_what_it_shows() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5275,12 +5402,15 @@ fn a_frame_partly_off_the_globe_is_outlined_without_a_chord() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5353,12 +5483,15 @@ fn a_globe_frame_across_the_antimeridian_is_outlined_in_one_piece() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5400,12 +5533,15 @@ fn outline_on(map: Map, source: (Coord, f64, f64, f64), locator: Map, view: (Coo
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5591,6 +5727,57 @@ fn a_ring_is_cut_at_its_maps_own_edge() {
     assert_eq!(ring_on_flat(&Map::new("m"), Some(Coord::new(0.0, 0.0)), &flat, false), flat.to_vec());
 }
 
+/// A filled outline is filled whole where the map cuts it (#4019): across a world projection's
+/// edge, and past a globe's horizon, where it runs along the limb.
+#[test]
+fn a_cut_outline_is_filled_whole() {
+    fn drawn(map: &Map, center: Coord, scale: f64, (w, s, e, n): (f64, f64, f64, f64)) -> impl Fn(f64, f64) -> bool + '_ {
+        let camera = rustgis_map::layout::frame_camera(map, center, scale, 0.0, 0.0);
+        let view = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+        let side = |a: (f64, f64), b: (f64, f64)| {
+            (0..16).map(move |i| {
+                let t = f64::from(i) / 16.0;
+                Some(Coord::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+            })
+        };
+        let mut ring: Vec<Option<Coord>> =
+            side((w, s), (e, s)).chain(side((e, s), (e, n))).chain(side((e, n), (w, n))).chain(side((w, n), (w, s))).collect();
+        ring.push(ring[0]);
+        let mut canvas = Canvas::new(800, 600).unwrap();
+        fill_outline(&mut canvas, map, &view, &ring, false, Rgba::rgb(0, 0, 255));
+        outline_lonlat(&mut canvas, map, &view, &ring, false, Rgba::rgb(255, 0, 0), 1.0);
+        let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(&camera, 800.0, 600.0));
+        let pm = canvas.into_pixmap();
+        move |lon: f64, lat: f64| {
+            let c = Coord::new(lon, lat);
+            let (x, y) = match &globe {
+                Some(g) => g.forward(c),
+                None => map.to_map(c).and_then(|m| camera.try_to_screen(m, 800.0, 600.0)),
+            }
+            .unwrap();
+            pm.pixel(x as u32, y as u32).unwrap().blue() == 255
+        }
+    }
+    let mut robinson = Map::new("m");
+    robinson.set_projection(rustgis_map::Projection::Custom("robinson".into()));
+    let filled = drawn(&robinson, Coord::new(0.0, 0.0), 3e8, (150.0, -30.0, 210.0, 30.0));
+    for (lon, lat) in [(155.0, 25.0), (155.0, -25.0), (-155.0, 25.0), (-155.0, -25.0), (178.0, 0.0), (-178.0, 0.0)] {
+        assert!(filled(lon, lat), "({lon}, {lat})");
+    }
+    assert!(!filled(0.0, 0.0));
+    let mut globe = Map::new("m");
+    globe.set_projection(rustgis_map::Projection::from_code("globe").unwrap());
+    let filled = drawn(&globe, Coord::new(0.0, 0.0), 3e8, (60.0, -20.0, 120.0, 20.0));
+    assert!(filled(75.0, 0.0), "inside");
+    // Just inside the limb at the equator, beyond the straight chord between where its sides
+    // go behind the horizon.
+    let camera = rustgis_map::layout::frame_camera(&globe, Coord::new(0.0, 0.0), 3e8, 0.0, 0.0);
+    let seen = rustgis_map::globe::Globe::new(&camera, 800.0, 600.0);
+    let last = (60..90).map(f64::from).take_while(|&lon| seen.forward(Coord::new(lon, 0.0)).is_some()).last().unwrap();
+    assert!(filled(last - 2.0, 0.0), "up to the limb, at {last}");
+    assert!(!filled(0.0, 0.0));
+}
+
 /// A flat frame wider than the world, outlined on another flat frame, is drawn where it is
 /// (#2348): its first point past -180° doesn't move it a turn east, so both its sides show.
 #[test]
@@ -5602,12 +5789,15 @@ fn a_flat_frame_wider_than_the_world_is_outlined_where_it_is() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5827,6 +6017,62 @@ fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
     assert!(off.iter().any(|loss| loss.off_page), "{off:?}");
     // A page with room for the row under the wrapped title: nothing is lost.
     assert!(losses(head + 2.0 * row).iter().all(|loss| !loss.off_page));
+}
+
+/// A title wraps to its legend's box less the subtitle's row: in a box just tall enough for the
+/// whole wrapped title, the title gives up a line, said as cut by the box, rather than push its
+/// subtitle out of the box unsaid (#3522). The engine sizes the rows' room the same way.
+#[test]
+fn a_legends_wrapped_title_leaves_its_subtitle_room_in_the_box() {
+    let info = PageInfo::default();
+    let w = 30.0;
+    let whole = legend_title_block_mm(LONG_LEGEND_TITLE, (w, 60.0), 9.0);
+    assert!(whole > 2.0 * legend_title_mm(9.0), "the title wraps: {whole}");
+    let losses = |subtitle: &str| {
+        let mut l = Layout::new("Page", 120.0, 120.0);
+        let frame = l.add(
+            "Frame",
+            (60.0, 60.0, 5.0, 5.0),
+            serde_json::from_value(serde_json::json!({"MapFrame":{"map":"m", "center":{"x":0,"y":0}, "scale":1000000}})).unwrap(),
+        );
+        let kind = ElementKind::Legend {
+            frame,
+            title: LONG_LEGEND_TITLE.into(),
+            all_classes: false,
+            hide_other: false,
+            show_no_data: false,
+            exclude: vec![],
+            columns: 1,
+            patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+            patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
+            wrap_width: None,
+            one_row: false,
+            column_breaks: Default::default(),
+            layer_order: Default::default(),
+            labels: BTreeMap::new(),
+            class_labels: Default::default(),
+            hidden_classes: Default::default(),
+            color: None,
+            text_size: rustgis_map::layout::LEGEND_TEXT_PT,
+            fit: LegendFit::Manual,
+            show_layer_names: rustgis_map::layout::LayerNames::Shown,
+            show_counts: Default::default(),
+            sizes: Default::default(),
+            subtitle: subtitle.into(),
+            font: Default::default(),
+            font_name: None,
+            styles: Default::default(),
+            halo: Default::default(),
+        };
+        l.add("Legend", (0.0, 0.0, w, whole), kind);
+        text_losses(&l, &[Map::new("m")], 96.0, &info)
+    };
+    // Without a subtitle the whole title fits its box.
+    assert!(losses("").iter().all(|loss| loss.left_out == 0), "{:?}", losses(""));
+    // With one, the title's last line gives way to it, and that is said.
+    let cut = losses("Wg");
+    assert!(cut.iter().any(|loss| loss.left_out >= 1 && loss.below_box), "{cut:?}");
 }
 
 /// A box whose height is a title's two-line block to the pixel keeps the second line wherever it
@@ -6257,12 +6503,15 @@ fn colorbars_draw_the_raster_colour_scale() {
             scale: 1e8,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6384,12 +6633,15 @@ fn grid_page(grid: rustgis_map::layout::Grid) -> Pixmap {
             scale: 2e8,
             shape: FrameShape::Rectangle,
             grid: Some(grid),
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6428,12 +6680,15 @@ fn winterthur_page(grid: rustgis_map::layout::Grid, projection: rustgis_map::Pro
             scale: 25_000.0,
             shape: FrameShape::Rectangle,
             grid: Some(grid),
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6687,12 +6942,15 @@ fn a_measured_grid_on_the_globe_seen_whole_is_drawn() {
             scale: 2e8,
             shape: FrameShape::Rectangle,
             grid: Some(grid),
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6724,12 +6982,15 @@ fn a_grid_on_the_globe_is_drawn_on_it() {
             scale: 2e8,
             shape: FrameShape::Rectangle,
             grid: Some(grid),
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6895,7 +7156,7 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
         recorded: None,
         label_layers: Default::default(),
     };
-    let framed = finish_frame(img, &map, ppp, Some((&map, &view, &all, false)), &[], None).0;
+    let framed = finish_frame(img, &map, ppp, Some((&map, &view, std::slice::from_ref(&all), false)), &[], None, None).0;
     let (a, b) = (labels_pm.pixmap(), framed.pixmap());
     assert_ne!(a.data(), b.data(), "the credit is drawn");
     for (_, [x0, y0, x1, y1]) in &labels {
@@ -6961,7 +7222,7 @@ fn a_map_label_under_a_grid_label_is_left_out() {
                 recorded: None,
                 label_layers: layers,
             };
-            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None).0.into_pixmap()
+            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, std::slice::from_ref(g), false)), &[], None, None).0.into_pixmap()
         };
     let finished = |labels, unplaced, grid: Option<&Grid>| finished_with(labels, unplaced, Default::default(), grid);
     let over = label("Trinidad and Tobago", (x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -7042,7 +7303,8 @@ fn a_text_graphic_in_a_tilted_frame_is_drawn_over_a_grid_label() {
                 );
             }
         }
-        let over = FrameOver { grid: Some((&grid, false)), sections: &[], shape: None };
+        let over =
+            FrameOver { grids: std::slice::from_ref(&grid), comma: false, sections: &[], fills: &[], shape: None, hide_graticule: false };
         let canvas = frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &Env::default()).unwrap().unwrap();
         canvas.pixmap().clone()
     };
@@ -7069,10 +7331,10 @@ fn credit_pixels((w, h): (f32, f32), credit: &str, shape: &FrameShape) -> Vec<(u
         recorded: None,
         label_layers: Default::default(),
     };
-    let framed = finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], Some(shape)).0;
+    let framed = finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, Some(shape.into())).0;
     let pm = framed.pixmap();
     let mut mask = Mask::new(pm.width(), pm.height()).unwrap();
-    let path = shape_path(shape, Rect::from_xywh(0.0, 0.0, w * ppp, h * ppp).unwrap()).unwrap();
+    let path = shape_path(shape.into(), Rect::from_xywh(0.0, 0.0, w * ppp, h * ppp).unwrap()).unwrap();
     mask.fill_path(&path, FillRule::Winding, true, tiny_skia::Transform::identity());
     (0..pm.height())
         .flat_map(|y| (0..pm.width()).map(move |x| (x, y)))
@@ -7112,7 +7374,7 @@ fn a_shaped_frames_attribution_stays_inside_its_shape() {
 fn a_shaped_frames_attribution_takes_the_lowest_row_that_holds_it() {
     let size = crate::ATTRIBUTION_SIZE;
     let place = |(w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]| {
-        let (bottom, right) = attribution_in_shape((w, h), tw, shape, labels);
+        let (bottom, right) = attribution_in_shape((w, h), tw, shape.into(), labels);
         (crate::attribution_center(w, tw, right), h - bottom - size * 0.9)
     };
     let (_, circle) = place((142.0, 142.0), 100.0, &FrameShape::Circle, &[]);
@@ -7166,7 +7428,7 @@ fn a_huge_shaped_frames_attribution_is_placed_within_the_cell_budget() {
     assert!((side * scale).ceil().powi(2) <= 1.01 * ATTRIBUTION_MASK_CELLS, "{scale}");
     assert_eq!(attribution_mask_scale((227.0, 227.0)), 1.0, "a point a cell on an ordinary frame");
     let (tw, size) = (175.0, crate::ATTRIBUTION_SIZE);
-    let (bottom, right) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
+    let (bottom, right) = attribution_in_shape((side, side), tw, (&FrameShape::Circle).into(), &[]);
     let (cx, cy) = (crate::attribution_center(side, tw, right), side - bottom - size * 0.9);
     let r = side / 2.0;
     for (dx, dy) in [(-0.5, -0.8), (0.5, -0.8), (-0.5, 0.8), (0.5, 0.8)] {
@@ -7196,7 +7458,7 @@ fn credit_is_cut((w, h): (f32, f32), credit: &[String], shape: Option<&FrameShap
         recorded: None,
         label_layers: Default::default(),
     };
-    finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], shape).1
+    finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, shape.map(Drawn::from)).1
 }
 
 /// A frame says its credit is cut off exactly when no place in it holds all of it (#3474): a
@@ -7232,8 +7494,8 @@ fn a_frame_says_when_its_attribution_is_cut_off() {
 /// Whether the credit of `tw` points placed on a `w` × `h` point frame of `shape` with `labels`
 /// (as [`attribution_in_shape`] places it) is cut off, at 2 pixels a point (#3474).
 fn placed_credit_is_cut((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> bool {
-    let inset = attribution_in_shape((w, h), tw, shape, labels);
-    credit_leaves_frame((w, h), tw, inset, Some(shape))
+    let inset = attribution_in_shape((w, h), tw, shape.into(), labels);
+    credit_leaves_frame((w, h), tw, inset, Some(shape.into()))
 }
 
 /// The verdict is on the credit as drawn: cut when its box leaves the shape, however the search
@@ -7292,7 +7554,7 @@ fn a_slanted_shapes_verdict_is_the_boxs_against_its_edges() {
     for i in 0..400 {
         let w = tw + 1.0 + i as f32 * 0.15;
         let h = 150.0;
-        let (bottom, right) = attribution_in_shape((w, h), tw, &trapezoid, &[]);
+        let (bottom, right) = attribution_in_shape((w, h), tw, (&trapezoid).into(), &[]);
         let (x0, x1) = (crate::attribution_center(w, tw, right) - tw / 2.0, crate::attribution_center(w, tw, right) + tw / 2.0);
         let foot = h - bottom - crate::ATTRIBUTION_SIZE * 0.9 + crate::ATTRIBUTION_SIZE * 0.8;
         // The edges at the box's foot, the narrowest row it spans.
@@ -8357,12 +8619,15 @@ fn colour_test_page() -> (Vec<Map>, Layout, u32) {
             scale: 10_000_000.0,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -8785,12 +9050,14 @@ fn graticule_labels_keep_clear_of_each_other() {
         label(Edge::Top, 4.0, "44°W", true),
         label(Edge::Right, 15.0, "2°S", false),
     ];
-    let kept: Vec<String> =
-        kept_labels(labels.clone(), (600.0, 500.0), (along, |_: Edge, _: &str| 20.0), 10.0, 1.0).into_iter().map(|(.., s)| s).collect();
+    let kept: Vec<String> = kept_labels(labels.clone(), (600.0, 500.0), (along, |_: Edge, _: &str| 20.0), 10.0, 1.0, &mut Vec::new())
+        .into_iter()
+        .map(|(.., s)| s)
+        .collect();
     assert_eq!(kept, ["6°S", "42°W", "34°W"]);
     // Labels reaching further in than a short frame is across are left out, not cut by it:
     // on a frame 30 pixels tall, the top's; the sides', 600 wide, keep theirs.
-    let kept: Vec<String> = kept_labels(labels, (600.0, 30.0), (along, |_: Edge, _: &str| 40.0), 10.0, 1.0)
+    let kept: Vec<String> = kept_labels(labels, (600.0, 30.0), (along, |_: Edge, _: &str| 40.0), 10.0, 1.0, &mut Vec::new())
         .into_iter()
         .filter(|(edge, ..)| *edge == Edge::Top)
         .map(|(.., s)| s)
@@ -8799,8 +9066,8 @@ fn graticule_labels_keep_clear_of_each_other() {
     // And on a frame 15 pixels wide, the sides' labels, whose flat labels reach their width in.
     let across = |edge: Edge, s: &str| if matches!(edge, Edge::Left | Edge::Right) { s.len() as f32 * 5.0 + 6.0 } else { 6.0 };
     let side = vec![label(Edge::Right, 200.0, "6°S", false), label(Edge::Left, 250.0, "8°S", false)];
-    assert_eq!(kept_labels(side.clone(), (600.0, 500.0), (along, across), 10.0, 1.0).len(), 2, "a wide frame keeps them");
-    assert!(kept_labels(side, (15.0, 500.0), (along, across), 10.0, 1.0).is_empty(), "a narrow one leaves them out");
+    assert_eq!(kept_labels(side.clone(), (600.0, 500.0), (along, across), 10.0, 1.0, &mut Vec::new()).len(), 2, "a wide frame keeps them");
+    assert!(kept_labels(side, (15.0, 500.0), (along, across), 10.0, 1.0, &mut Vec::new()).is_empty(), "a narrow one leaves them out");
 }
 
 /// A text's layer statistics (#2853) fill in from the frame's map, written as a chart's values
@@ -9377,7 +9644,7 @@ fn a_legends_text_size_scales_its_rows_but_not_its_point_symbols() {
     let blue = Rgba::rgb(0, 0, 255);
     let outlined =
         rustgis_map::Symbol { fill: red, stroke: blue, stroke_width: 12.0, ..rustgis_map::Symbol::default_for(GeometryType::Polygon, 0) };
-    let solid = rustgis_map::fills::FillLayer { color: Some(red), pattern: rustgis_map::fills::FillPattern::Solid };
+    let solid = rustgis_map::fills::FillLayer { level: None, color: Some(red), pattern: rustgis_map::fills::FillPattern::Solid };
     // (The stacked one at the default size: a stack is always composited, and cut, as #2518 set.)
     for (fills, opts) in [(vec![], small), (vec![solid], LegendOptions { size: 1.0, text_size: 9.0, ..opts })] {
         let stacked = !fills.is_empty();
@@ -9487,6 +9754,7 @@ fn plain_stroke(color: Rgba, width: f32) -> rustgis_map::LineStroke {
 /// Hatch lines `spacing` points apart, a point wide, across.
 fn hatch(color: Rgba, spacing: f32) -> rustgis_map::fills::FillLayer {
     rustgis_map::fills::FillLayer {
+        level: None,
         color: Some(color),
         pattern: rustgis_map::fills::FillPattern::Hatch { angle: 0.0, spacing, width: 1.0, offset: 0.0 },
     }
@@ -9621,7 +9889,8 @@ fn a_legend_cuts_a_shifted_stroke_at_its_box() {
 #[test]
 fn a_legend_draws_a_polygons_stacked_fills() {
     let (black, red, white) = (Rgba::rgb(0, 0, 0), Rgba::rgb(255, 0, 0), Rgba::rgb(255, 255, 255));
-    let solid = rustgis_map::fills::FillLayer { color: Some(Rgba::rgb(0, 200, 0)), pattern: rustgis_map::fills::FillPattern::Solid };
+    let solid =
+        rustgis_map::fills::FillLayer { level: None, color: Some(Rgba::rgb(0, 200, 0)), pattern: rustgis_map::fills::FillPattern::Solid };
     let map = shape_legend_map(GeometryType::Polygon, |l| l.fill_layers = vec![solid, hatch(black, 3.0)]);
     let pm = point_legend(&map);
     assert!(inked(&pm, 1..15, 4..11, black) > 5, "the hatch");
@@ -9660,7 +9929,7 @@ fn a_legend_draws_a_polygons_stacked_fills() {
 fn a_legend_draws_a_polygons_outline_over_its_fills() {
     let (blue, green) = (Rgba::rgb(0, 0, 255), Rgba::rgb(0, 200, 0));
     let s = rustgis_map::Symbol { stroke: blue, stroke_width: 2.0, ..rustgis_map::Symbol::default_for(GeometryType::Polygon, 0) };
-    let solid = rustgis_map::fills::FillLayer { color: Some(green), pattern: rustgis_map::fills::FillPattern::Solid };
+    let solid = rustgis_map::fills::FillLayer { level: None, color: Some(green), pattern: rustgis_map::fills::FillPattern::Solid };
     let map = shape_legend_map(GeometryType::Polygon, |l| {
         l.renderer = rustgis_map::Renderer::Single(s);
         l.fill_layers = vec![solid];
@@ -10262,12 +10531,15 @@ fn section_lines_are_drawn_over_their_frame() {
             scale: 1e7,
             shape,
             grid: None,
+            grids: Vec::new(),
             sections,
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -10444,6 +10716,7 @@ fn a_legend_labels_a_layers_classes_itself() {
             font: Default::default(),
             styles: Default::default(),
             wrap: None,
+            ground: None,
         };
         legend_size_asked_mm(&mut map, 1e6, &asked, 1).unwrap().0
     };
@@ -10558,7 +10831,7 @@ fn a_legend_counts_the_features_of_each_row() {
     let mut own = ClassLabels::default();
     own.by_layer.insert("pts".into(), BTreeMap::from([("c0".into(), "First".into())]));
     let rows = |map: &mut Map, all: bool, counted: bool, own: &ClassLabels| -> Vec<String> {
-        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, false, &[], &mut None, &Env::default()).unwrap());
+        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, false, &[], &mut None, (&Env::default(), None)).unwrap());
         let opts = LegendOptions {
             show_no_data: false,
             hide_other: false,
@@ -10570,7 +10843,7 @@ fn a_legend_counts_the_features_of_each_row() {
             labels: &NO_LABELS,
             class_labels: own,
             hidden_classes: &NO_HIDDEN_CLASSES,
-            counts: counted.then_some(Counts { env: &env, streamed: &[] }),
+            counts: counted.then_some(Counts { env: &env, streamed: &[], framed: false }),
             scale: 1e6,
             size: 1.0,
             text_size: 9.0,
@@ -11062,4 +11335,574 @@ fn a_point_swatch_stacks_its_marks_by_level() {
     assert_eq!(red_at_centre(&layer), 255, "off: the red square, stored last, on top");
     layer.stroke_levels = true;
     assert_eq!(red_at_centre(&layer), 0, "on: the black square at level 1 drawn after level 0");
+}
+
+/// A rectangle with a soft shadow (#3458): `shadow` on a black rectangle of `shape_page`, its
+/// fill opaque and its outline none.
+fn shadowed_page(shadow: Option<rustgis_map::layout::Shadow>) -> Layout {
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = shape_page(ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 0.0, dash: None });
+    let id = l.elements[0].id;
+    l.element_mut(id).unwrap().shadow = shadow;
+    l
+}
+
+/// A rectangle's shadow falls below and to the right of it by its offset, none above or to the
+/// left, and its blur gives it a soft edge (#3458).
+#[test]
+fn a_rectangle_casts_its_shadow_below_and_right_with_a_soft_edge() {
+    use rustgis_map::layout::Shadow;
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let px = |mm: f64| (mm * 96.0 / 25.4).round() as u32;
+    let grey = |pm: &Pixmap, (x, y): (f64, f64)| rgb(pm, px(x), px(y)).0;
+    // The rectangle is (10, 10) to (90, 40) mm; the shadow 2 mm right and down, blurred by 1 mm.
+    let shadow = Shadow { dx: 2.0, dy: 2.0, blur: 1.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 };
+    let plain = png(&shadowed_page(None));
+    let cast = png(&shadowed_page(Some(shadow)));
+    // Right of it and below it, within the offset: shaded, where the plain page is white.
+    for at in [(91.0, 25.0), (50.0, 41.0), (91.0, 41.0)] {
+        assert_eq!(grey(&plain, at), 255, "{at:?} on the plain page");
+        let g = grey(&cast, at);
+        assert!((100..240).contains(&g), "{at:?}: {g}");
+    }
+    // Left of it and above it, past the blur: none.
+    for at in [(8.0, 25.0), (50.0, 8.0), (8.0, 8.0)] {
+        assert_eq!(grey(&cast, at), 255, "{at:?}");
+    }
+    // The rectangle itself is drawn over it, as before.
+    assert_eq!(grey(&cast, (50.0, 25.0)), 0);
+    // Soft: across its right edge (92 mm, give or take the blur) the grey rises through many steps.
+    let row: Vec<u8> = (px(90.5)..px(95.0)).map(|x| rgb(&cast, x, px(25.0)).0).collect();
+    assert!(row.windows(2).all(|w| w[0] <= w[1]), "lighter outward: {row:?}");
+    let steps = row.iter().filter(|&&g| g > 130 && g < 250).count();
+    assert!(steps >= 3, "a soft edge: {row:?}");
+    // With no blur, the edge is hard: the next pixels out are already white.
+    let hard = png(&shadowed_page(Some(Shadow { blur: 0.0, ..shadow })));
+    let row: Vec<u8> = (px(90.5)..px(95.0)).map(|x| rgb(&hard, x, px(25.0)).0).collect();
+    // (Two pixels at most: the moved edge falls between pixels, each smoothed.)
+    assert!(row.iter().filter(|&&g| g > 130 && g < 250).count() <= 2, "a hard edge: {row:?}");
+}
+
+/// A turned rectangle casts the shadow of its turned shape, still moved right and down on the
+/// page, not along its own turned sides (#3458).
+#[test]
+fn a_turned_rectangle_casts_its_shadow_along_the_page() {
+    use rustgis_map::layout::Shadow;
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = Layout::new("L", 100.0, 50.0);
+    // A 20 mm square about (50, 25) mm, turned 45°: a diamond whose corners are 14.14 mm out.
+    let id = l.add(
+        "Square",
+        (40.0, 15.0, 20.0, 20.0),
+        ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 0.0, dash: None },
+    );
+    let e = l.element_mut(id).unwrap();
+    e.set_rotation(45.0);
+    e.shadow = Some(Shadow { dx: 3.0, dy: 0.0, blur: 0.0, color: black, opacity: 0.5 });
+    let pm = render(&l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let px = |mm: f64| (mm * 96.0 / 25.4).round() as u32;
+    let at = |x: f64, y: f64| rgb(&pm, px(x), px(y)).0;
+    // Past the right corner (64.1 mm) and within the 3 mm it is moved: shaded.
+    let g = at(65.6, 25.0);
+    assert!((100..240).contains(&g), "right of the turned square: {g}");
+    // Left of the left corner (35.9 mm): moved away from there, none.
+    assert_eq!(at(35.0, 25.0), 255);
+    // Above and below the top and bottom corners: moved across, not down, so none.
+    assert_eq!(at(50.0, 9.8), 255);
+    assert_eq!(at(50.0, 40.2), 255);
+}
+
+/// In a vector page (a PDF's drawing), the shadow is one picture drawn before the rectangle, which
+/// stays a vector fill (#3458); without a shadow there is no picture, and a layout saved without
+/// one has no shadow key.
+#[test]
+fn a_rectangles_shadow_is_a_picture_under_its_vectors_in_a_pdf() {
+    use crate::vector::{Brush, Item};
+    use rustgis_map::layout::Shadow;
+    let order = |l: &Layout| {
+        let (drawing, _) = render_drawing(l, &mut [], 600.0, &PageInfo::default()).unwrap();
+        let (_, _, items) = drawing.finish();
+        // Each element is a group (its layer): what is drawn, in order, through the groups.
+        fn flat<'a>(items: &'a [Item], out: &mut Vec<&'a Item>) {
+            for i in items {
+                match i {
+                    Item::Group(g) => flat(&g.items, out),
+                    other => out.push(other),
+                }
+            }
+        }
+        let mut drawn = Vec::new();
+        flat(&items, &mut drawn);
+        let items = drawn;
+        let image = items.iter().position(|i| matches!(i, Item::Image(_)));
+        let black = items.iter().position(|i| {
+            matches!(i, Item::Fill { brush: Brush::Solid(c), .. } if { let c = c.to_color_u8(); (c.red(), c.green(), c.blue()) == (0, 0, 0) })
+        });
+        let pixels = items.iter().find_map(|i| match i {
+            Item::Image(im) => Some((im.pixels.width, im.pixels.height)),
+            _ => None,
+        });
+        (image, black, pixels)
+    };
+    let (image, black, _) = order(&shadowed_page(None));
+    assert_eq!(image, None);
+    assert!(black.is_some());
+    let (image, black, pixels) = order(&shadowed_page(Some(Shadow::default())));
+    let (Some(image), Some(black)) = (image, black) else { panic!("{image:?} {black:?}") };
+    assert!(image < black, "the shadow ({image}) before the rectangle ({black})");
+    // Worked out at no more than 300 dpi on a page drawn at 600: the 80 mm rectangle and its reach
+    // are under 1,200 pixels across, not 1,900 or more.
+    let (w, _) = pixels.unwrap();
+    assert!(w < 1200, "{w} pixels across");
+    // Saved: no key without one, the settings with one, read back the same.
+    let json = serde_json::to_string(&shadowed_page(None)).unwrap();
+    assert!(!json.contains("shadow"), "{json}");
+    let with = shadowed_page(Some(Shadow::default()));
+    let back: Layout = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+    assert_eq!(back.elements[0].shadow, Some(Shadow::default()));
+}
+
+/// In an SVG, a rectangle's shadow is an `<image>` in its element's group before its `<rect>`,
+/// placed on the page in millimetres below and right of it; none without a shadow (#3458).
+#[test]
+fn a_rectangles_shadow_is_an_image_before_its_rect_in_an_svg() {
+    use rustgis_map::layout::Shadow;
+    let svg = |l: &Layout| crate::svg::layout_svg(l, &mut [], 150.0, &PageInfo::default()).unwrap().0;
+    let plain = svg(&shadowed_page(None));
+    assert!(plain.contains("id=\"element-") && !plain.contains("<image"), "{plain}");
+    let shadow = Shadow { dx: 2.0, dy: 2.0, blur: 1.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 };
+    let cast = svg(&shadowed_page(Some(shadow)));
+    // In the rectangle's own group (the page's paper is a rect before it).
+    let group = cast.find("id=\"element-").unwrap();
+    let (image, rect) = (group + cast[group..].find("<image").unwrap(), group + cast[group..].find("<rect").unwrap());
+    assert!(image < rect, "the shadow first");
+    // Its box: from about the rectangle's corner (10 mm), less the blur's reach, to past its far
+    // corner (90 mm and 40 mm) by the offset and the blur.
+    let attr = |name: &str| -> f64 {
+        let tag = &cast[image..];
+        let at = tag.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+        tag[at..at + tag[at..].find('"').unwrap()].parse().unwrap()
+    };
+    let (x, y, w, h) = (attr("x"), attr("y"), attr("width"), attr("height"));
+    assert!((8.0..12.5).contains(&x) && (8.0..12.5).contains(&y), "({x}, {y})");
+    assert!(x + w > 92.0 && x + w < 96.0 && y + h > 42.0 && y + h < 46.0, "to ({}, {})", x + w, y + h);
+}
+
+/// A circle: a black ellipse 30 mm across about (50, 25) mm on a 100 × 50 mm page, its shadow
+/// `shadow` (#3458).
+fn shadowed_circle(shadow: Option<rustgis_map::layout::Shadow>) -> Layout {
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = Layout::new("L", 100.0, 50.0);
+    let id = l.add("Badge", (35.0, 10.0, 30.0, 30.0), ElementKind::Ellipse { fill: black, outline: black, width: 0.0, dash: None });
+    l.element_mut(id).unwrap().shadow = shadow;
+    l
+}
+
+/// An ellipse casts the shadow of its round shape, not of its box: moved right and down, it shades
+/// beside and below the circle but not the corner of its box (#3458). In an SVG it is an `<image>`
+/// before the `<ellipse>`.
+#[test]
+fn an_ellipse_casts_a_round_shadow() {
+    use rustgis_map::layout::Shadow;
+    let shadow = Shadow { dx: 3.0, dy: 3.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 };
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let px = |mm: f64| (mm * 96.0 / 25.4).round() as u32;
+    let (plain, cast) = (png(&shadowed_circle(None)), png(&shadowed_circle(Some(shadow))));
+    let grey = |pm: &Pixmap, (x, y): (f64, f64)| rgb(pm, px(x), px(y)).0;
+    // Within 15 mm of the moved centre (53, 28) and past the circle itself: shaded.
+    for at in [(67.0, 28.0), (50.0, 42.0)] {
+        assert_eq!(grey(&plain, at), 255, "{at:?} on the plain page");
+        let g = grey(&cast, at);
+        assert!((100..240).contains(&g), "{at:?}: {g}");
+    }
+    // The corner of its moved box, 18 mm from that centre: a rectangle's shadow, not a circle's.
+    assert_eq!(grey(&cast, (66.0, 41.0)), 255);
+    // Above and left of it, none; the circle itself drawn over its shadow.
+    assert_eq!(grey(&cast, (36.0, 12.0)), 255);
+    assert_eq!(grey(&cast, (50.0, 25.0)), 0);
+    let svg = |l: &Layout| crate::svg::layout_svg(l, &mut [], 150.0, &PageInfo::default()).unwrap().0;
+    assert!(!svg(&shadowed_circle(None)).contains("<image"));
+    let cast = svg(&shadowed_circle(Some(shadow)));
+    let group = cast.find("id=\"element-").unwrap();
+    let (image, ellipse) = (cast[group..].find("<image"), cast[group..].find("<ellipse"));
+    assert!(image.zip(ellipse).is_some_and(|(i, e)| i < e), "the shadow first: {cast}");
+}
+
+/// A rectangle far larger than the page casts its shadow from the part round the page only: the
+/// picture is about the page's size, not the rectangle's (#3458).
+#[test]
+fn a_huge_rectangles_shadow_is_worked_out_round_the_page_only() {
+    use rustgis_map::layout::Shadow;
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = Layout::new("L", 100.0, 50.0);
+    let id = l.add(
+        "Huge",
+        (50.0, 25.0, 5000.0, 5000.0),
+        ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 0.0, dash: None },
+    );
+    let e = l.element_mut(id).unwrap();
+    e.shadow = Some(Shadow { dx: -2.0, dy: -2.0, ..Shadow::default() });
+    let k = 300.0 / 25.4;
+    let page = tiny_skia::IntRect::from_xywh(0, 0, (100.0 * k) as u32, (50.0 * k) as u32).unwrap();
+    match element_shadow(&l.elements[0], k, (page, k)) {
+        crate::shadow::Cast::Shadow { pixmap, .. } => {
+            assert!(pixmap.width() <= page.width() && pixmap.height() <= page.height(), "{} × {}", pixmap.width(), pixmap.height());
+        }
+        _ => panic!("no shadow"),
+    }
+}
+
+/// A turned rectangle's thick outline casts its shadow out to the tips of its mitred corners
+/// (#3458).
+#[test]
+fn a_turned_rectangles_mitred_corners_cast_their_shadow() {
+    use rustgis_map::layout::Shadow;
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = Layout::new("L", 100.0, 50.0);
+    let id = l.add(
+        "Turned",
+        (40.0, 15.0, 20.0, 20.0),
+        ElementKind::Rectangle { fill: black, outline: black, width: 40.0, radius: 0.0, dash: None },
+    );
+    let e = l.element_mut(id).unwrap();
+    e.rotation = 45.0;
+    e.shadow = Some(Shadow { dx: 0.0, dy: 0.0, blur: 0.0, color: black, opacity: 1.0 });
+    let k = 300.0 / 25.4;
+    let page = tiny_skia::IntRect::from_xywh(0, 0, (100.0 * k) as u32, (50.0 * k) as u32).unwrap();
+    let crate::shadow::Cast::Shadow { pixmap, x, y } = element_shadow(&l.elements[0], k, (page, k)) else { panic!("no shadow") };
+    // The right corner is half the diagonal right of the centre (50, 25) mm; the outline's half
+    // width, 20 points, reaches √2 times that past it at the miter's tip. Most of the way out there
+    // the outline still covers the axis, and so does its shadow.
+    let ppp = k / PT_PER_MM;
+    let corner = 50.0 * k + 10.0 * std::f64::consts::SQRT_2 * k;
+    let tip = 20.0 * ppp * std::f64::consts::SQRT_2;
+    let at = (corner + 0.85 * tip).round() as i32 - x;
+    let row = (25.0 * k).round() as i32 - y;
+    // (`pixel` reads on into the next row past a row's end: off the picture is no shadow.)
+    let on = |c: i32, r: i32| u32::try_from(c).ok().zip(u32::try_from(r).ok()).filter(|(c, r)| *c < pixmap.width() && *r < pixmap.height());
+    let alpha = on(at, row).and_then(|(c, r)| pixmap.pixel(c, r)).map_or(0, |p| p.alpha());
+    assert!(alpha > 200, "the shadow at {at}, {row} of a {} × {} picture: {alpha}", pixmap.width(), pixmap.height());
+}
+
+/// Two rectangles on [`shadowed_page`], one under the other, each with `shadow`.
+fn two_cards(shadow: Option<rustgis_map::layout::Shadow>) -> Layout {
+    let mut l = shadowed_page(shadow);
+    l.elements[0].h = 12.0;
+    let mut second = l.elements[0].clone();
+    second.id = l.elements.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+    second.name = "Banner".to_string();
+    second.y += 18.0;
+    l.elements.push(second);
+    l
+}
+
+/// What a render of [`two_cards`] said when their shadows were left out: one dropped effect,
+/// counting and naming both.
+fn says_both_shadows_left_out(l: &Layout) {
+    let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].0, Some(rustgis_data::loss::LossCode::DroppedEffect));
+    assert!(said[0].1.starts_with("the drop shadows of 2 layout element(s) aren't drawn"), "{:?}", said[0].1);
+    for e in &l.elements {
+        let named = format!("layout {:?}, {} ({})", l.name, e.name, e.id);
+        assert!(said[0].1.contains(&named), "{named} in {:?}", said[0].1);
+    }
+}
+
+/// Without the memory to cast rectangles' shadows, the page is drawn without them and that is
+/// said once, counting and naming the elements, in a PNG and in an SVG; with it, nothing is said
+/// (#3458).
+#[test]
+fn a_rectangle_drawn_without_its_shadow_says_so() {
+    use rustgis_map::layout::Shadow;
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let svg = |l: &Layout| crate::svg::layout_svg(l, &mut [], 96.0, &PageInfo::default()).map(|(s, _)| s);
+    let shadowed = two_cards(Some(Shadow::default()));
+    crate::approximations::take();
+    let cast = png(&shadowed);
+    assert!(crate::approximations::take().is_empty(), "a shadow drawn says nothing");
+    let cast_svg = svg(&shadowed).unwrap();
+    assert!(crate::approximations::take().is_empty(), "a shadow written says nothing");
+    crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
+    let left = png(&shadowed);
+    crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+    says_both_shadows_left_out(&shadowed);
+    assert!(left.data() == png(&two_cards(None)).data(), "drawn as without a shadow");
+    assert!(cast.data() != left.data());
+    // The SVG says it as the PNG does, and holds no picture of a shadow.
+    crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
+    let left_svg = svg(&shadowed);
+    crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+    let left_svg = left_svg.unwrap();
+    says_both_shadows_left_out(&shadowed);
+    assert_eq!(cast_svg.matches("<image").count(), 2, "a picture for each shadow written");
+    assert_eq!(left_svg.matches("<image").count(), 0, "{left_svg}");
+}
+
+/// A shadow whose picture to cast from would be past what memory allows, with a grid about as large
+/// worked out from it, is left out before the picture is made, and that is said (#3458).
+#[test]
+fn a_shadow_whose_picture_is_past_memory_is_left_out_before_it_is_made() {
+    use rustgis_map::layout::Shadow;
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let shadowed = two_cards(Some(Shadow::default()));
+    crate::approximations::take();
+    crate::shadow::PICTURE_LIMIT.with(|l| l.set(Some(1)));
+    let left = png(&shadowed);
+    crate::shadow::PICTURE_LIMIT.with(|l| l.set(None));
+    says_both_shadows_left_out(&shadowed);
+    assert!(left.data() == png(&two_cards(None)).data(), "drawn as without a shadow");
+    // Within it, drawn.
+    let cast = png(&shadowed);
+    assert!(crate::approximations::take().is_empty());
+    assert!(cast.data() != left.data());
+    // An unseen shadow, at no opacity or in a clear colour, is no loss past it either.
+    for unseen in [Shadow { opacity: 0.0, ..Shadow::default() }, Shadow { color: Rgba::new(0, 0, 0, 0), ..Shadow::default() }] {
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(Some(1)));
+        let drawn = png(&two_cards(Some(unseen)));
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(None));
+        assert!(crate::approximations::take().is_empty(), "{unseen:?}");
+        assert!(drawn.data() == png(&two_cards(None)).data(), "{unseen:?}");
+    }
+    // So is the shadow of a rectangle that draws nothing: a clear fill, and no outline or a clear one.
+    let clear = Rgba::new(0, 0, 0, 0);
+    for (outline, width) in [(Rgba::rgb(0, 0, 0), 0.0), (clear, 1.0)] {
+        let empty = |shadow: Option<Shadow>| {
+            let mut l = two_cards(shadow);
+            for e in &mut l.elements {
+                e.kind = ElementKind::Rectangle { fill: clear, outline, width, radius: 0.0, dash: None };
+            }
+            l
+        };
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(Some(1)));
+        let drawn = png(&empty(Some(Shadow::default())));
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(None));
+        assert!(crate::approximations::take().is_empty(), "{outline:?} {width}");
+        assert!(drawn.data() == png(&empty(None)).data(), "{outline:?} {width}");
+    }
+}
+
+/// `{date}` and `{time}` print UTC when the computer's time zone can't be read, and say so with
+/// their code, once however many texts hold them: a layout's texts, and a map's graphics text in
+/// its frame (#4362). A zone that is read, or texts without them, say nothing.
+#[test]
+fn a_clock_printed_in_utc_for_want_of_a_time_zone_is_said() {
+    use rustgis_data::Geometry;
+    use rustgis_data::loss::LossCode;
+    let black = Rgba::rgb(0, 0, 0);
+    let page = |texts: &[&str]| {
+        let mut l = Layout::new("L", 100.0, 60.0);
+        for (i, t) in texts.iter().enumerate() {
+            l.add("Text", (5.0, 5.0 + 15.0 * i as f64, 60.0, 10.0), ElementKind::text(*t, 12.0, black, false));
+        }
+        l
+    };
+    let said = |layout: &Layout, maps: &mut [Map], unread: bool| {
+        crate::approximations::ZONE_UNREAD.with(|z| z.set(Some(unread)));
+        let (_, said) = crate::shadows_said(|| render(layout, maps, 96.0, &PageInfo::default()).unwrap());
+        crate::approximations::ZONE_UNREAD.with(|z| z.set(None));
+        said.notices.into_iter().filter(|n| n.loss == Some(LossCode::AssumedTimeZone)).map(|n| n.text).collect::<Vec<_>>()
+    };
+    let clocks = page(&["Printed {date}", "at {time}"]);
+    let utc = said(&clocks, &mut [], true);
+    assert!(utc.len() == 1 && utc[0].contains("UTC") && utc[0].contains("time zone can't be read"), "{utc:?}");
+    assert!(said(&clocks, &mut [], false).is_empty());
+    assert!(said(&page(&["World", "{page} of {pages}"]), &mut [], true).is_empty());
+    // A map's graphics text, drawn in the page's frame.
+    let mut map = Map::new("M");
+    (map.basemap, map.graticule) = (rustgis_map::Basemap::Blank, false);
+    let center = Coord::new(0.0, 0.0);
+    let id = map.add_graphics("Graphics");
+    let text = rustgis_map::graphics::Graphic {
+        kind: "text",
+        geometry: Geometry::Point(center),
+        text: Some("{time}".into()),
+        fill: Some(black),
+        outline: None,
+        width: None,
+        size: None,
+        font_size: Some(12.0),
+        bold: false,
+        italic: false,
+        align: None,
+        letter_spacing: 0.0,
+        image: None,
+    };
+    rustgis_map::graphics::push(&mut map.layer_mut(id).unwrap().dataset, text);
+    let mut framed = Layout::new("L", 100.0, 60.0);
+    let frame = serde_json::json!({"MapFrame":{"map":map.name,"center":center,"scale":1_000_000.0}});
+    framed.add("Map", (0.0, 0.0, 100.0, 60.0), serde_json::from_value(frame).unwrap());
+    let utc = said(&framed, std::slice::from_mut(&mut map), true);
+    assert_eq!(utc.len(), 1, "{utc:?}");
+    assert!(said(&framed, std::slice::from_mut(&mut map), false).is_empty());
+}
+
+/// What a frame shows of a layer: shapes reaching into its box, turned with the map, that its
+/// filters draw, whether or not the layer is on (#3409).
+#[test]
+fn a_frame_shows_the_features_reaching_into_its_box() {
+    use rustgis_data::{Dataset, Geometry};
+    // `push` takes any shape: one layer, whatever its type says, holds a row of each kind tried.
+    let mut ds = Dataset::new("shapes", GeometryType::Polygon, vec![]);
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    let square = |d: f64| vec![at(-d, -d), at(d, -d), at(d, d), at(-d, d), at(-d, -d)];
+    for g in [
+        Some(Geometry::Point(at(0.0, 0.0))),
+        Some(Geometry::Point(at(60.0, 0.0))),
+        // Crosses the frame with no corner in it.
+        Some(Geometry::Line(vec![vec![at(-60.0, 0.0), at(60.0, 0.0)]])),
+        // Holds the whole frame.
+        Some(Geometry::Polygon(vec![vec![square(50.0)]])),
+        None,
+    ] {
+        ds.push(g, vec![]);
+    }
+    let mut layer = rustgis_map::Layer::new(1, ds);
+    let map = Map::new("m");
+    let camera = frame_camera(&map, at(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    let shown = |layer: &rustgis_map::Layer, map: &Map, camera: &rustgis_map::Camera| {
+        rows_in_frame(map, layer, camera, (400.0, 400.0), &Default::default(), &Env::default())
+    };
+    assert_eq!(shown(&layer, &map, &camera), [true, false, true, true, false]);
+    layer.visible = false;
+    assert_eq!(shown(&layer, &map, &camera), [true, false, true, true, false], "a layer turned off");
+    layer.definition_query = Some("1 = 0".into());
+    assert_eq!(shown(&layer, &map, &camera), [false; 5]);
+}
+
+/// A turned frame's box is turned too: a place in the north-up box around it, not in it, is out.
+#[test]
+fn a_turned_frame_shows_what_its_turned_box_holds() {
+    use rustgis_data::{Dataset, Geometry};
+    let map = Map::new("m");
+    let straight = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    let turned = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 45.0, 0.0);
+    // Near the straight frame's corner: past the turned frame's side.
+    let corner = map.to_lonlat(straight.to_map(390.0, 10.0, 400.0, 400.0)).unwrap();
+    let mut ds = Dataset::new("p", GeometryType::Point, vec![]);
+    ds.push(Some(Geometry::Point(corner)), vec![]);
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = |camera| rows_in_frame(&map, &layer, camera, (400.0, 400.0), &Default::default(), &Env::default());
+    assert_eq!((shown(&straight), shown(&turned)), (vec![true], vec![false]));
+}
+
+/// Only what a tilted, round or globe frame draws: nothing over the horizon or in a circle's
+/// corner, and a polygon holding the frame's middle whatever its corners (#3409).
+#[test]
+fn a_shaped_tilted_or_globe_frame_shows_what_it_draws() {
+    use rustgis_data::{Dataset, Geometry};
+    use rustgis_map::layout::FrameShape;
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    // `push` takes any shape, so points go in too, whatever the layer's type says.
+    let of = |geometry: Vec<Geometry>| {
+        let mut ds = Dataset::new("g", GeometryType::Polygon, vec![]);
+        for g in geometry {
+            ds.push(Some(g), vec![]);
+        }
+        rustgis_map::Layer::new(1, ds)
+    };
+    let shown = |map: &Map, layer: &rustgis_map::Layer, camera: &rustgis_map::Camera, shape: &FrameShape| {
+        rows_in_frame(map, layer, camera, (400.0, 400.0), shape, &Env::default())
+    };
+    let flat = Map::new("m");
+    // A circle leaves its box's corners out.
+    let straight = frame_camera(&flat, at(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    let corner = flat.to_lonlat(straight.to_map(10.0, 10.0, 400.0, 400.0)).unwrap();
+    let points = of(vec![Geometry::Point(corner), Geometry::Point(at(0.0, 0.0))]);
+    assert_eq!(shown(&flat, &points, &straight, &FrameShape::Rectangle), [true, true]);
+    assert_eq!(shown(&flat, &points, &straight, &FrameShape::Circle), [false, true]);
+    // Past a steeply tilted camera's reach is sky: 30 degrees ahead at this scale.
+    let tilted = frame_camera(&flat, at(0.0, 0.0), 100_000.0, 0.0, 80.0);
+    assert!(tilted.sky_y(400.0).is_some());
+    let far = of(vec![Geometry::Point(at(0.0, 30.0)), Geometry::Point(at(0.0, 0.0))]);
+    assert_eq!(shown(&flat, &far, &tilted, &FrameShape::Rectangle), [false, true]);
+    // A circle in a wide box is the round one in its middle, as it is drawn.
+    let beside = flat.to_lonlat(straight.to_map(100.0, 200.0, 800.0, 400.0)).unwrap();
+    let wide = of(vec![Geometry::Point(beside), Geometry::Point(at(0.0, 0.0))]);
+    let in_wide = rows_in_frame(&flat, &wide, &straight, (800.0, 400.0), &FrameShape::Circle, &Env::default());
+    assert_eq!(in_wide, [false, true]);
+    // A triangle whose tip is over the sky is cut at the sky line, not bent down to it.
+    let sky = tilted.sky_y(400.0).unwrap();
+    let under = flat.to_lonlat(tilted.to_map(200.0 - sky / 4.0, sky + 5.0, 400.0, 400.0)).unwrap();
+    let triangle = FrameShape::Polygon(vec![(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)]);
+    assert_eq!(shown(&flat, &of(vec![Geometry::Point(under)]), &tilted, &triangle), [true]);
+    // On a globe, a polygon over the view with every corner behind the horizon.
+    let mut globe = Map::new("g");
+    globe.projection = rustgis_map::Projection::Globe;
+    let near = frame_camera(&globe, at(0.0, 0.0), 1_000_000.0, 0.0, 0.0);
+    let huge = vec![at(-80.0, -80.0), at(80.0, -80.0), at(80.0, 80.0), at(-80.0, 80.0), at(-80.0, -80.0)];
+    let layer = of(vec![Geometry::Polygon(vec![vec![huge]])]);
+    assert_eq!(shown(&globe, &layer, &near, &FrameShape::Rectangle), [true]);
+}
+
+/// The threaded path runs only on a computer with more than one core: the thread setting never goes
+/// above them.
+#[test]
+fn the_rows_in_frame_keep_their_order_across_threads() {
+    use rustgis_data::{Dataset, Geometry};
+    let map = Map::new("m");
+    let camera = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    // Several blocks of rows, every third one at the centre and the rest far off the frame.
+    let mut ds = Dataset::new("g", GeometryType::Point, vec![]);
+    for row in 0..60_000 {
+        ds.push(Some(Geometry::Point(Coord::new(if row % 3 == 0 { 0.0 } else { 90.0 }, 0.0))), vec![]);
+    }
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = rows_in_frame(&map, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
+    assert_eq!(shown, (0..60_000).map(|row| row % 3 == 0).collect::<Vec<_>>());
+}
+
+#[test]
+fn little_work_or_a_huge_row_is_placed_on_one_thread() {
+    assert_eq!(threads_for(10, 10, 8, false), 1, "little work");
+    assert_eq!(threads_for(usize::MAX, usize::MAX, 8, false), 1, "a row no second thread has room for");
+    assert_eq!(threads_for(usize::MAX, 1, 8, true), 1, "a globe");
+}
+
+#[test]
+fn a_line_through_a_frames_corners_reaches_into_it() {
+    use rustgis_data::Geometry;
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    let square = [at(0.0, 0.0), at(400.0, 0.0), at(400.0, 400.0), at(0.0, 400.0)];
+    let line = |a: Coord, b: Coord| Geometry::Line(vec![vec![a, b]]);
+    assert!(reaches(&line(at(-10.0, -10.0), at(410.0, 410.0)), &square), "corner to corner");
+    assert!(reaches(&line(at(-10.0, 0.0), at(410.0, 0.0)), &square), "along an edge");
+    assert!(!reaches(&line(at(500.0, 0.0), at(600.0, 0.0)), &square), "further along the edge's line");
+    assert!(!reaches(&line(at(-10.0, 10.0), at(10.0, -10.0 - 1.0)), &square), "past a corner");
+}
+
+#[test]
+fn a_line_running_behind_the_globe_is_shown_up_to_the_horizon() {
+    use rustgis_data::{Dataset, Geometry};
+    let mut globe = Map::new("g");
+    globe.projection = rustgis_map::Projection::Globe;
+    let camera = frame_camera(&globe, Coord::new(0.0, 0.0), 1_000_000.0, 0.0, 0.0);
+    let mut ds = Dataset::new("g", GeometryType::Polyline, vec![]);
+    // Across the frame to behind the horizon, and round the back of the globe.
+    for (from, to) in [(30.0, -120.0), (120.0, -120.0)] {
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(from, 0.0), Coord::new(to, 0.0)]])), vec![]);
+    }
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = rows_in_frame(&globe, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
+    assert_eq!(shown, [true, false]);
+}
+
+/// A vertex behind a tilted camera has no place on the screen: the frame's outline is taken to
+/// the ground instead.
+#[test]
+fn a_tilted_frame_takes_a_line_running_behind_its_camera_where_it_lies() {
+    use rustgis_data::{Dataset, Geometry};
+    let map = Map::new("m");
+    let camera = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 60.0);
+    // Mercator places, `x` and `y` points of the ground at the centre from it.
+    let res = (camera.to_map(201.0, 200.0, 400.0, 400.0).x - camera.center.x).abs();
+    let at = |x: f64, y: f64| map.to_lonlat(Coord::new(camera.center.x + x * res, camera.center.y + y * res)).unwrap();
+    let mut ds = Dataset::new("g", GeometryType::Polyline, vec![]);
+    // One passing behind the frame, and one running from its middle to far behind the camera.
+    for [from, to] in [[at(-900.0, 250.0), at(1200.0, -1200.0)], [at(0.0, 0.0), at(0.0, -5000.0)]] {
+        ds.push(Some(Geometry::Line(vec![vec![from, to]])), vec![]);
+    }
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = rows_in_frame(&map, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
+    assert_eq!(shown, [false, true]);
 }

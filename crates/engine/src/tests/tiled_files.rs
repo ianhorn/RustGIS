@@ -302,6 +302,32 @@ fn a_tool_reads_a_tiled_file_at_its_full_size() {
     assert_eq!(out.value(0, count), &rustgis_data::Value::Int(1024 * 1024), "every pixel of the file, not of its overview: {names:?}");
 }
 
+/// A tiled layer whose pixels are gone (its read failed) refuses a tool by its name and the read's
+/// error, not in words naming neither.
+#[test]
+fn a_tool_over_a_tiled_layer_without_pixels_says_which_and_why() {
+    let d = dir("tool-gone");
+    let path = checkerboard(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let id = s.map().layer_by_name("checks").unwrap().id;
+    let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+    rl.data = None;
+    rl.error = Some("the disk went away".into());
+    let zone = d.join("zone.geojson");
+    std::fs::write(
+        &zone,
+        r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"id": 1},
+            "geometry": {"type": "Polygon", "coordinates": [[[9.9, 44.9], [11.1, 44.9], [11.1, 46.1], [9.9, 46.1], [9.9, 44.9]]]}}]}"#,
+    )
+    .unwrap();
+    s.run("layer.addData", &json!({"path": zone.display().to_string(), "name": "zone"})).unwrap();
+    let e =
+        s.run("gp.run", &json!({"tool": "zonalStats", "params": {"raster": "checks", "polygons": "zone", "output": "stats"}})).unwrap_err();
+    assert!(e.contains("checks") && e.contains("the disk went away"), "{e}");
+}
+
 /// A file that fits is held whole. A larger file can read its PAM metadata in place.
 #[test]
 fn a_file_that_fits_is_held_whole_and_a_larger_file_can_use_pam_in_place() {
@@ -711,6 +737,36 @@ impl Drop for BlocksPast {
     fn drop(&mut self) {
         crate::cmd::in_blocks::BLOCKS_PAST.with(|c| c.set(None));
     }
+}
+
+/// Band math that reads another layer reads its own layer whole: over a file too large for that
+/// at its full size, it is refused with what to do, rather than run on an overview's coarser grid.
+/// So is one whose other layers, read whole, don't fit together.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn band_math_reading_another_layer_refuses_a_file_too_large_to_read_whole() {
+    let d = dir("bandmath-extras");
+    let path = thousandths(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "other"})).unwrap();
+    let _blocks = BlocksPast::at(900_000);
+    let p = json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other'", "name": "out"});
+    let e = s.run("raster.function", &p).unwrap_err();
+    assert!(e.contains("too large to read whole") && e.contains("clip"), "{e}");
+    assert!(s.map().layer_by_name("out").is_none());
+    drop(_blocks);
+    // The other layers, read whole and kept for the run, must fit together before the first is
+    // read: one file layer fits, three of them don't, each refused before reading.
+    let _blocks = BlocksPast::at(6_000_000);
+    s.run("layer.addData", &json!({"path": path, "name": "third"})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "fourth"})).unwrap();
+    let p = json!({"layer": "checks", "function": "bandMath", "expression": "'other' + 'third' + 'fourth'", "name": "out"});
+    let e = s.run("raster.function", &p).unwrap_err();
+    assert!(e.contains("the other layers this expression reads") && e.contains("clip"), "{e}");
+    s.run("raster.function", &json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other'", "name": "one"})).unwrap();
+    assert!(s.map().layer_by_name("one").is_some());
 }
 
 /// Indices over a layer read in place whose file is too large to read whole at its full size run
@@ -1335,6 +1391,42 @@ fn raster_functions_and_resamples_run_a_block_at_a_time() {
     assert!(!d.join("Fallback.rgis.data").exists());
 }
 
+/// A resample of a file too large to hold whose factor the run refuses (#4238) is planned as one
+/// that writes its result, as a factor of 2 is: the Assistant is asked for files rather than not.
+/// The run then refuses the factor, naming it, and leaves no layer and no file. A factor of 64,
+/// whose result is held, asks for nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_resample_factor_the_run_refuses_is_planned_as_writing() {
+    struct Live;
+    impl crate::policy::Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    let d = dir("resample-refused");
+    let path = thousandths(&d);
+    let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(300_000));
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Survey.rgis"));
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
+    let p = |factor: Value| json!({"layer": "checks", "operation": "resample", "factor": factor, "name": "out"});
+    let review = |s: &Session, factor: Value| s.review(&scope, &crate::policy::Call::command("raster.process", p(factor)));
+    assert!(matches!(review(&s, json!(2)), crate::policy::Outcome::NeedsApproval(_)), "factor 2: its result is written");
+    assert!(matches!(review(&s, json!(64)), crate::policy::Outcome::Allowed), "factor 64: its result is held");
+    for factor in [json!(1.25), json!(1), json!(100), json!("abc")] {
+        assert!(matches!(review(&s, factor.clone()), crate::policy::Outcome::NeedsApproval(_)), "factor {factor}: asked");
+        let e = s.run("raster.process", &p(factor.clone())).unwrap_err();
+        let want =
+            format!("factor {factor}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+        assert_eq!(e, want);
+        assert!(s.map().layer_by_name("out").is_none(), "factor {factor}: no layer");
+    }
+    assert!(!d.join("Survey.rgis.data").exists(), "no file written");
+}
+
 /// A resample's pixel covering no pixel with a value takes the result's no-data value, the
 /// file's, and one covering some averages those alone, whether the file is held whole or read a
 /// block at a time.
@@ -1391,5 +1483,8 @@ fn a_resampled_palette_says_its_colours_go() {
         s.run("raster.process", &p).unwrap();
         let notes: Vec<String> = said(&s, mark).into_iter().filter(|n| n.contains("colour table isn't kept")).collect();
         assert_eq!(notes.len(), 1, "in blocks {in_blocks}: {notes:?}");
+        // A loss, with its code, so `--strict`, Python and MCP see it.
+        let coded = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedColorTable)).count();
+        assert_eq!(coded, 1, "in blocks {in_blocks}");
     }
 }

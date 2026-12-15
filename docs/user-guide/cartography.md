@@ -20,10 +20,13 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   expression keeps the number chosen. By command, `maxClasses` takes any number up to 1,000
   (`layer.symbology={"type": "unique", "field": "UnidMapFin", "maxClasses": 1000}`); other
   symbologies refuse it. The Symbology pane lists up to 1,000 classes, and says how many more an
-  imported style has. Past the colour scheme's own colours (Harbour has ten), a qualitative
+  imported style has. With more than 200 classes, only the rows in view are built, so Tab moves
+  through those and then on past the list: scroll to reach a class below them. Past the colour
+  scheme's own colours (Harbour has ten), a qualitative
   scheme gives the next classes its colours again, lighter or darker (by 12 % and then 24 % in
   OKLab lightness) and then with the hue turned, so a class and the one a round of colours later
-  never share a colour. A field with hundreds of values, such as a soil map's units, often reads
+  never share a colour. A grey stop, which a hue turn leaves grey, gives fifteen colours before one
+  comes back, so past fifteen rounds of the scheme two of its classes can share a colour. A field with hundreds of values, such as a soil map's units, often reads
   better grouped by an expression, such as the unit code with every digit removed (`PVAe38` and `PVAe1`
   both give `PVAe`: `replace(replace(UnidMapFin, '1', ''), '2', '')` and so on for each digit),
   with each group named with `layer.classStyle={"value": "…", "label": "…"}`. The
@@ -150,6 +153,11 @@ draws a circle, so the point still shows. By command:
 ```text
 layer.marker={"layer":"Peaks","char":"▲","font":"DejaVu Sans","size":12}
 ```
+
+By command, a marker symbol's `size` is 1 to 80 points; a size outside that is set to the nearer
+end, and a notice says so. A layer sized by a field or an expression (Size by) still draws each
+point at the size those give (the expression's over the field's), and a point that neither gives
+a number is drawn at the symbol's size.
 
 A marker can also be an **image**: a PNG, JPEG or SVG file picked with **Image…** at the end of
 **Shape** (choose it again for another image), or given by command as base64 (at most
@@ -500,6 +508,39 @@ start, back from its end, on from its middle), `"averageAngle"` turns a mark at 
 the line over that stretch of it (smoother on a line of many short bends), `"rotate": false`
 keeps marks upright, and `"outline"` gives markers an outline as wide as the stroke.
 
+Line stroke widths, offsets, saved dash patterns and marker settings outside their supported ranges are brought
+into range with a `changed.repaired` loss notice. Reading a project, map, layer/group or style file
+also reports excess strokes under `dropped.over-limit`; each stack keeps its first 16.
+Finite marker angles wrap to the equivalent turn without a loss notice.
+
+A stroke can also draw an arrow along the line, as flows, routes and annotations are drawn, as
+QGIS's arrow line draws it: **Draw** › **Arrow**. Its body runs from a **Start width** at its tail
+to an **End width** where it meets the head (with heads at both ends, its end width throughout).
+The head is **Head length** long and reaches **Head thickness** from the line on each side;
+**Heads** puts it at the line's end, its start or both, and **Drawn** draws the whole arrow or
+only its half left or right of the line's direction. With **Curved** off, an arrow runs straight
+from a part's first vertex to its last, leaving out the bends between; **Per segment** draws one
+along each segment instead, following the line.
+**Curved**, it bends along the circle through the part's first, middle and last vertex, or, per
+segment, through each two segments in turn (a last segment left alone is straight). One arrow
+per part of a closed line (its first vertex its last) isn't drawn, straight or curved, as in
+QGIS; per segment, it is. A line shorter than its heads is lengthened to hold them. The arrow
+is filled in the stroke's colour, shifted by its offset (a curved one away from its circle's
+centre, or towards it when negative), and **Outline** draws its outline as wide as the stroke.
+Lengths are in points, each from 0 to 100. By command, `"arrow"` on a stroke; what it leaves
+out takes a new QGIS arrow's (1 mm wide, a 1.5 mm head at its end, curved, per segment), and a
+key it doesn't read is said:
+
+```text
+layer.lineStrokes={"layer":"Flows","strokes":[{"color":"#1565C0","arrow":{"startWidth":2,"endWidth":6,"headLength":10,"headThickness":8,"curved":false,"perSegment":false}}]}
+layer.lineStrokes={"layer":"Ferries","strokes":[{"color":"#FFFFFF","width":0.8,"arrow":{"heads":"both","half":"left","outline":"#333333"}}]}
+```
+
+A stroke given markers and an arrow by command draws both, the arrow under the markers; on a
+point layer, which draws marks only, an arrow is kept but not drawn, and the command says so. A
+project with an arrow requires the `line-arrows` capability: an older RustGIS refuses to open it
+rather than drawing a plain line and saving it without the arrow.
+
 ### Fills
 
 A polygon layer fills with one colour by default. The **Fills** section of the Symbology pane
@@ -540,6 +581,21 @@ A gradient's `from` and `to` are places in the feature's box (`[across, down]`, 
 globe, patterns keep to the screen rather than the map as it turns). A layout legend draws
 them in the polygon's swatch, and the Layers and Symbology panes in its patch.
 
+Polygons draw in levels too: **Draw fills in levels** draws every feature's fills of one level
+before any of the next, so a fill at a higher level lies over every neighbour's lower ones, as
+QGIS's symbol levels draw them. A fill's level is its place in the stack (the bottom one 0) unless
+it is given one in its **Level** row. The outline is drawn with each feature's top fill, over it,
+unless **Outline level** gives it a level of its own: at level 1 over fills at 0, every polygon's
+outline lies over every neighbour's fill, so shared edges and overlapping polygons keep their
+outlines whole. A polygon with no stacked fills draws its fill at level 0. As for lines and
+points, a frame holds as many features waiting for their levels as the memory left allows. By
+command (`"level"` on a fill; `"outlineLevel"`, `null` for with the fills):
+
+```text
+layer.fillLayers={"layer":"Parcels","fills":[{"color":"#F2EBD9","level":0},{"color":"#8A6E4B","pattern":"hatch","angle":45,"level":2}]}
+layer.strokeLevels={"layer":"Parcels","on":true,"outlineLevel":1}
+```
+
 **Hatch only flagged polygons.** Use an overlay to hatch unreliable estimates while keeping
 the choropleth's colours visible.
 
@@ -553,6 +609,34 @@ the choropleth's colours visible.
    shows its hatch lines, as does its patch in the Layers pane.
 
 The new layer contains a copy of the selected features. Recreate it if the flag values change.
+
+### Sizes and units
+
+RustGIS measures sizes in two kinds of point, and both are shown as "pt":
+
+- **Symbol sizes and line widths** are in points of 1/96 inch, a screen pixel at 100 %. These
+  include marker sizes, Proportional Symbols' smallest and largest sizes, outline, line and
+  stroke widths and offsets, dash lengths, line marks, fill patterns, diagrams, drop shadows and
+  glows, clusters, heat maps and point displacement, graphics, and the widths of layout lines,
+  rectangles, ellipses, grids, frame borders and backgrounds. Three label lengths are measured
+  this way too: a class's clearance, the distance within which duplicates are left out, and a
+  callout's longest line. Such a size is drawn so:
+  a 72 pt circle marker is 72 pixels across in a map exported at 96 dpi, which is 0.75 inch, and
+  1 pt is 0.75 of a typographic point. Other shapes differ from the circle: a square is 0.9 of
+  its size across, a diamond 0.9 wide and 1.15 tall, a triangle as wide and 0.93 tall, and a star
+  about 1.14 wide and 1.09 tall.
+- **Text sizes** (labels, layout text, legend and chart text) are typographic points, 1/72 inch,
+  as in other programs: a 72 pt label's em is one inch. So are the lengths drawn with the text:
+  a label's offset, halo, letter spacing, repeat, distance from its line and background, and a
+  layout text's outline and halo.
+
+So a size from ArcGIS Pro, QGIS or a style guide, where every point is 1/72 inch, is typed as is
+for text and multiplied by 4/3 for a symbol or a line: a 3 pt marker is 4 here, a 0.75 pt line
+is 1. Styles imported from QGIS, and the symbols of an ArcGIS map or feature service layer, are
+converted when they come in: a service's 9 pt marker is 12 here, as large as ArcGIS draws it.
+In the panes, both read "pt", and a size in points of 1/96 inch says so when the pointer rests
+on it. The command help names these sizes as points of 1/96 inch; a length it gives in points
+with no more is a text's.
 
 ### Reference scale
 
@@ -750,6 +834,11 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   them where they were found along the line, and the distance grows with the labels at a reference
   scale (`labels.placement={"layer": "Rivers", "lineOffset": 4}`; negative is below, `0` or `null`
   on the line).
+- **Past the line's ends**: a label along a line (Parallel or Curved) may run past each end of it,
+  by about three quarters of its text size unless you set how far (Labeling pane › Position › **Set how far
+  past the line's ends**, 0 to 200 points). More of it labels lines shorter than their names; 0
+  keeps every label within its line (`labels.placement={"layer": "Rivers", "overrun": 30}`; `null`
+  goes back to that).
 - **Show all labels** (Labeling pane › Position): the view's first 20,000 label candidates, by
   weight, then priority, are drawn, over the others where they crowd, rather than some left out
   (`labels.placement={"layer": "Cities", "showAll": true}`).
@@ -797,6 +886,10 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   the layer, and a command sets it too (`labels.placement={"layer": "Hospitals", "obstacleWeight":
   5}`; a fraction is rounded and a number past 0 or 10 brought to it, with a notice; `0` or `null`
   turns it off).
+- **Label Weights** (Labeling pane › Position › **All weights…**): every weight of the map in one
+  window: the **Weight** of each class of each layer with labels on, and the obstacle weight of
+  each layer that can be an obstacle, listed as in the Layers pane. A weight changed there is the
+  same setting as in that layer's Labeling pane.
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
   both their clearances apart: a river's name with 10 keeps a town's with 2 at least 12 points
@@ -845,11 +938,12 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   range with a notice. Clean settings give no such notice.
 - **Font**: the labels' font family, any installed on the computer (Labeling pane › Symbol
   › **Font**; type part of a name to find it), or the label font the interface uses. Bold and
-  italic take the family's own bold and italic faces where it has them. The family is saved by
-  its name, so a project keeps it on a computer that lacks it, drawing its labels in the label
-  font there (the pane shows it as not installed), and in the browser, which reads no installed
-  fonts (`labels.style={"layer": "Rivers", "font": "Liberation Serif"}`; `labels.fonts` lists the
-  installed families, `{"font": ""}` goes back to the label font).
+  italic take the family's own bold and italic faces where it has them, of normal width where the
+  family also has narrow or wide ones (`Arial` draws Arial, `Arial Narrow` the narrow faces). The
+  family is saved by its name, so a project keeps it on a computer that lacks it, drawing its
+  labels in the label font there (the pane shows it as not installed), and in the browser, which
+  reads no installed fonts (`labels.style={"layer": "Rivers", "font": "Liberation Serif"}`;
+  `labels.fonts` lists the installed families, `{"font": ""}` goes back to the label font).
 - **SQL**: label only the features that match a SQL clause (the language of definition
   queries), such as `pop_max > 5000000`. In the Labeling pane, Class › **SQL** › **New
   expression**: write the clause (the field and operator buttons, and the **Functions** and
@@ -865,7 +959,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   "aboveRight"}`). Lines can be labelled **along** them (Position › Along lines): **Parallel**
   sets the text straight, turned to the line's direction across it; **Curved** turns each
   character with the line where it bends. Both sit at the middle of the line's longest stretch
-  in view, centred on the line and kept upright, and may run past its ends by about a letter; a
+  in view, centred on the line and kept upright, and may run past its ends (how far: **Past the line's ends**, above); a
   line too short for its text, or (curved) one bending more than 25° from one character to the
   next, is left unlabelled. A text over 200 characters long is set straight rather than
   curved. Points with these placements, and polygons placed parallel, are labelled as automatic
@@ -1013,6 +1107,22 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Convert** (Labeling › Map Labeling, or Layers › right-click › **Convert To Annotation**) turns a
   layer's labels into an annotation layer: one point per label, carrying its
   text in a `TEXT` field, which you can then edit, move or delete like any other features.
+  Each point is where the map places the label in the current view (its other places and
+  callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
+  there), and the conversion says the scale. A label drawn on two lines to fit keeps that
+  break in `TEXT`, and one drawn smaller keeps that size in `SIZE` (before the
+  layer's reference scale, which the annotation doesn't take). A label the
+  view doesn't place stays at its feature's label point; a label moved by hand stays where it was
+  put. A tilted view can't be converted from unless labels are paused. With labels locked, they
+  are locked again where the map places them next, the annotation's with them, so its labels show.
+  In the app the labels are placed on a thread of its own, with progress and **Cancel**, so the window stays
+  usable. If the map changes meanwhile (its view, time slider, label settings or lock, or a layer's rows, name,
+  query, visibility, transparency or scale range, hidden guide layers included), the conversion changes nothing
+  and says so: convert again.
+  While labels are paused, or with more features and vertices in the map's vector layers than the
+  free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
+  one not moved by hand is at its feature's label point, with its class's offset and guide,
+  and the conversion says so.
   The annotation layer is held in the labelled layer's system; for a layer in
   longitude/latitude, Web Mercator or another system in degrees, in the project's coordinate
   system when it has one (not a geocentric one). In a projected system a label's point is found in its own coordinates, where a map in that system draws it; a moved label that
@@ -1023,6 +1133,17 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   of two), which can be some way from where the label was drawn: its angle, curve, repeats and
   distance from the line are left out, and the conversion says how many, and how many of them
   belong to a class that repeats along lines (each becomes one point).
+  A label the map draws a line from back to its feature (one a callout moved, or one moved by hand
+  in a class with callouts; not one along a line, which becomes a point at its line's middle
+  vertex and gets none) keeps that line: the annotation gets two number fields,
+  `FROM_X` and `FROM_Y`, holding the feature's place in longitude and latitude as the map drew it,
+  and its classes draw the line from there to the text, with the length and style of the class's
+  callouts at the conversion. The fields exist only when the map draws such a line, and are empty
+  for the other labels. When you move an annotation point by hand, the line stays on the feature and
+  its text end follows the text, and turning **Callouts** off on the annotation hides the lines. The
+  conversion says how many labels keep their feature's place, and how many lines it couldn't keep
+  (a point with no longitude and latitude). A project with these lines requires the `label-callout-from`
+  capability: an older version refuses it instead of drawing the annotation without them.
 - **Label classes** label different features differently, such as large cities in larger text.
   Each class has a SQL clause choosing its features, and its own field, text symbol, placement
   and visibility range. Each class labels every feature its clause matches, the **Default**
@@ -1365,9 +1486,10 @@ is placed: it says "Text", is selected, and opens in the **Format** pane (beside
 right-hand panes) with its text selected, so you type over
 it. Shift+Enter starts a new line, and Enter ends the text. Dynamic Text is a menu of values that
 update as the map changes (map name, scale, date, time, coordinate system, number of layers, map
-centre): pick one, then click the map, and the text starts with its token (`{map}`, `{scale}`,
-`{date}`, `{time}`, `{crs}`, `{layers}` or `{center}`); the pane's **Insert Dynamic Text** menu adds
-more. Picture: drag a rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
+centre; the date and time are the computer's, in its time zone): pick one, then click the map,
+and the text starts with its token (`{map}`, `{scale}`, `{date}`, `{time}`, `{crs}`, `{layers}`
+or `{center}`); the pane's **Insert Dynamic Text** menu adds more. Picture: drag a
+rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
 to Explore after each graphic unless Keep Tool is on. Each graphic keeps its own fill, outline,
 width, text size, bold, italic, alignment and letter spacing in the layer's attributes, so you can
 edit them in the attribute table or with `graphics.style`. To change a text later, click anywhere

@@ -8,6 +8,8 @@
 //! Sources are hostile input: malformed rows are skipped and counted, never a panic.
 
 pub mod arcgis;
+#[cfg(not(target_arch = "wasm32"))]
+mod client_pool;
 pub mod credentials;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod duckdb;
@@ -31,6 +33,8 @@ pub mod myconn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mysql;
 pub mod parquet;
+#[cfg(not(target_arch = "wasm32"))]
+mod pg_where;
 pub mod pgconn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod postgis;
@@ -531,8 +535,20 @@ pub fn rounded_dates_note(fields: &[crate::Field], counts: &[usize]) -> Option<c
 }
 
 /// [`rounded_dates_note`], for a reader whose serial dates may be kept as text (a time without a
-/// day): said as date or time values when a counted field isn't a date-time field.
+/// day): said as date or time values when a counted field isn't a date-time field. A date field
+/// counts only a serial whose time rounds up to the next midnight, so one of date fields alone
+/// says the day moved.
 pub(crate) fn rounded_serials_note(fields: &[crate::Field], counts: &[usize]) -> Option<crate::loss::Note> {
+    let dates_only = fields.iter().zip(counts).all(|(f, n)| *n == 0 || f.ty == crate::FieldType::Date);
+    let total: usize = counts.iter().sum();
+    if dates_only && total > 0 {
+        let what = if total == 1 { "1 date moved".to_string() } else { format!("{total} dates moved") };
+        let text = format!(
+            "{what} to the next day, as the time stored with it was a fraction of a microsecond before midnight and rounds up to it, in {}",
+            crate::io::named_fields(fields, counts)
+        );
+        return Some(crate::loss::Note::loss(crate::loss::LossCode::ChangedRounded, text));
+    }
     let date_times = fields.iter().zip(counts).all(|(f, n)| *n == 0 || f.ty == crate::FieldType::DateTime);
     rounded_note(fields, counts, if date_times { ("date-time", "date-times") } else { ("date or time value", "date or time values") })
 }
@@ -591,8 +607,46 @@ pub enum DrawRows<'a> {
     Ids(&'a [u64]),
 }
 
+/// A source that reads only the rows a definition query keeps ([`FeatureSource::narrowed`]).
+pub struct Narrowed {
+    pub source: Box<dyn FeatureSource>,
+    /// How much of the query it applies.
+    pub applied: Applied,
+}
+
+/// How much of a definition query a [`Narrowed`] source applies as it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// All of it, exactly: each row it reads matches, and its counts ([`Batch::matched`]) count
+    /// matches.
+    Exactly,
+    /// Every term, but one (a `LIKE`) where the expression may answer otherwise: its counts are
+    /// of the rows it matches, and the layer checks each row it reads again.
+    Rechecked,
+    /// Some of the query's AND-terms: the rows it reads still need the whole query.
+    Part,
+}
+
 /// A vector data source read in place.
 pub trait FeatureSource: Send + Sync {
+    /// This source reading only the rows `query` keeps, where it can apply (part of) it as it
+    /// reads, as a database does in its own query: `query` is a definition query parsed against
+    /// `fields`, the layer's. `None` when it can apply none of it. Reads nothing.
+    fn narrowed(&self, _query: &crate::query::Expr, _fields: &[Field]) -> Option<Narrowed> {
+        None
+    }
+    /// The extent in longitude/latitude of every feature this source reads, measured by the
+    /// source itself in one request (a database, over the rows it keeps): for a source
+    /// [`FeatureSource::narrowed`] to a definition query, the extent of its matches. Empty when
+    /// none is located. `None` where the source doesn't measure it so.
+    fn measured_extent(&self) -> Option<Result<Extent>> {
+        None
+    }
+    /// Whether its ids are the rows' numbers as a read gives them (a table without a key), so a
+    /// read of other rows, as under another definition query, can give a feature another's id.
+    fn numbers_rows(&self) -> bool {
+        false
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
@@ -604,6 +658,13 @@ pub trait FeatureSource: Send + Sync {
     /// leaves drawing alone.
     fn visits_chunks(&self) -> bool {
         self.streams_chunks()
+    }
+    /// Whether a view the source reads only a sample of, under a definition query the source
+    /// doesn't apply whole, is walked ([`FeatureSource::visit_chunks`]) for the matches. A view's
+    /// read has no Cancel, so a source whose walk would go on after the view moved on (a
+    /// database) draws its sample instead.
+    fn walks_views(&self) -> bool {
+        self.visits_chunks()
     }
     /// Whether a read by area ([`FeatureSource::visit_chunks`] with an extent) gives every
     /// feature of a whole read whose shape meets the area: false where some can't be placed by
@@ -633,7 +694,9 @@ pub trait FeatureSource: Send + Sync {
     /// extent) besides. Callback errors stop traversal. Success returns an empty, complete
     /// summary batch. Its `matched` is the provider's count of matches: the features visited for
     /// GeoPackage, FlatGeobuf and GeoParquet, the records the index matched for Shapefile (which
-    /// may include rows skipped or deleted).
+    /// may include rows skipped or deleted). The callback must not read a source of the same
+    /// database server: a MySQL, PostGIS or SQL Server walk can hold that connection's only
+    /// client until it ends, so such a read would wait for it for good.
     fn visit_chunks(&self, _extent: Option<Extent>, _bytes: usize, _visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         Err(DataError::Unsupported("a source that can't be read a chunk at a time".into()))
     }
@@ -683,6 +746,25 @@ pub trait FeatureSource: Send + Sync {
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
         self.visit_whole_rows(check_workspace, visit)
+    }
+    /// Whether [`FeatureSource::visit_whole_fields_with_workspace`] reads only the fields it is
+    /// given, leaving the others and the geometry unread.
+    fn reads_fields_alone(&self) -> bool {
+        false
+    }
+    /// Like `visit_whole_rows_with_workspace`, each row holding only the fields at `keep` (places
+    /// in [`SourceInfo::fields`], in that order) and no geometry, for a source that can leave the
+    /// rest unread ([`FeatureSource::reads_fields_alone`]). The rows are those a whole read gives:
+    /// one it can't read is left out and counted here too.
+    #[doc(hidden)]
+    fn visit_whole_fields_with_workspace(
+        &self,
+        _keep: &[usize],
+        _check_workspace: &dyn Fn(usize) -> Result<()>,
+        _workspace_left: &dyn Fn() -> usize,
+        _visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        None
     }
     /// Whether [`FeatureSource::visit_ids_chunks`] is available.
     fn visits_ids(&self) -> bool {
@@ -1283,6 +1365,79 @@ impl FeatureSource for Fetching {
     }
 }
 
+/// A source read for only some of its fields and no geometry ([`materialize_fields`]).
+struct FieldsOnly<'a> {
+    source: &'a dyn FeatureSource,
+    keep: &'a [usize],
+    /// The source's, listing only the fields kept.
+    info: SourceInfo,
+}
+
+impl FeatureSource for FieldsOnly<'_> {
+    fn info(&self) -> &SourceInfo {
+        &self.info
+    }
+
+    fn coord_crs(&self) -> crate::raster::Crs {
+        self.source.coord_crs()
+    }
+
+    fn lost_to_crs(&self) -> bool {
+        self.source.lost_to_crs()
+    }
+
+    fn text_encoding(&self) -> &'static str {
+        self.source.text_encoding()
+    }
+
+    fn skipped_at_open(&self) -> usize {
+        self.source.skipped_at_open()
+    }
+
+    /// Read whole through [`FeatureSource::visit_whole_rows_with_workspace`], never a chunk at a time.
+    fn visits_chunks(&self) -> bool {
+        true
+    }
+
+    fn visit_chunks(&self, _extent: Option<Extent>, _bytes: usize, _visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        Err(DataError::Format(format!("{}: a read of some fields is read whole", self.info.name)))
+    }
+
+    fn visit_whole_rows_with_workspace(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        self.source.visit_whole_fields_with_workspace(self.keep, check_workspace, workspace_left, visit)
+    }
+
+    fn read(&self, _req: &Request) -> Result<Batch> {
+        Err(DataError::Format(format!("{}: a read of some fields is read whole", self.info.name)))
+    }
+}
+
+/// [`materialize`] of only the fields at `keep` (places in the source's fields, in ascending
+/// order) and no geometry, for a source that can leave the rest unread
+/// ([`FeatureSource::reads_fields_alone`]): a tool that reads a few fields of a large layer and
+/// nothing else, as Summary Statistics does, then reads only those. The dataset lists those
+/// fields alone, its rows in the order a whole read gives them. `None` for a source that can't,
+/// or places that aren't the source's, which a caller reads whole instead.
+pub fn materialize_fields(src: &dyn FeatureSource, keep: &[usize]) -> Option<Result<(Dataset, ReadReport)>> {
+    if !reads_fields(src, keep) {
+        return None;
+    }
+    let all = &src.info().fields;
+    let mut info = src.info().clone();
+    info.fields = keep.iter().filter_map(|&k| all.get(k).cloned()).collect();
+    Some(materialize(&FieldsOnly { source: src, keep, info }))
+}
+
+/// Whether [`materialize_fields`] reads the fields at `keep` of `src`.
+pub fn reads_fields(src: &dyn FeatureSource, keep: &[usize]) -> bool {
+    src.reads_fields_alone() && src.remote().is_none() && keep.is_sorted() && keep.iter().all(|&k| k < src.info().fields.len())
+}
+
 /// The vector layers in a file: the feature tables of a GeoPackage, or the one layer of others.
 pub fn layers(path: &Path) -> Result<Vec<String>> {
     match ext(path).as_str() {
@@ -1625,7 +1780,7 @@ fn ext(path: &Path) -> String {
 pub(crate) fn given_epsg(given: &str) -> Result<(u16, Option<crate::loss::Note>)> {
     match Crs::parse(given) {
         Ok(c) if c.epsg() > 0 => Ok((c.epsg(), crate::raster::wkt::unapplied_note(given, c).map(|note| note.prefixed("crs")))),
-        _ => Err(DataError::Format(format!("'{given}': give the coordinate system as EPSG:<code>"))),
+        _ => Err(DataError::Format(format!("'{given}': give the coordinate system as an EPSG code (EPSG:4326)"))),
     }
 }
 
@@ -2206,6 +2361,11 @@ pub(crate) struct Fitted {
 /// into rustls, and with two providers built in rustls picks neither by itself (the MySQL
 /// client's `ClientConfig::builder()` would panic).
 #[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecates ring for lacking post-quantum key exchange; moving every \
+              client to aws-lc-rs is a separate change"
+)]
 pub(crate) fn tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

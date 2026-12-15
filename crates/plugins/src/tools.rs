@@ -193,14 +193,31 @@ impl Host for Messages<'_> {
     }
 }
 
-/// The layer `name` as a GeoJSON FeatureCollection: its selected features when it has a
-/// selection (tools honour a selection like the built-in ones do).
-fn layer_geojson(inputs: &dyn Inputs, name: &str) -> Result<Value, String> {
+/// Keep each requested spelling in the request, but count the resolved dataset only once.
+#[derive(Default)]
+struct InputFields {
+    counted: HashSet<*const rustgis_data::Dataset>,
+    changes: rustgis_data::io::FieldRenames,
+}
+
+/// The layer `name`, given as the parameter `key`, as a GeoJSON FeatureCollection: its selected
+/// features when it has a selection (tools honour a selection like the built-in ones do).
+fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, fields: &mut InputFields) -> Result<Value, String> {
+    // A raster's layer holds no features: given, it would reach the tool as an empty collection.
+    if inputs.is_raster(name) {
+        return Err(format!("'{name}' is a raster layer, and '{key}' doesn't take rasters"));
+    }
     let ds = inputs.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))?;
     let sel = inputs.selection(name);
     // GeoJSON is longitude/latitude, whatever system the layer holds its coordinates in.
+    let mut encode = |sent: &rustgis_data::Dataset| {
+        if !sent.features.is_empty() && fields.counted.insert(std::ptr::from_ref(ds)) {
+            fields.changes.add_geojson(sent);
+        }
+        Ok(rustgis_data::io::to_geojson(&*sent.in_lonlat()?))
+    };
     if sel.is_empty() {
-        return Ok(rustgis_data::io::to_geojson(&*ds.in_lonlat()?));
+        return encode(ds);
     }
     let sub = rustgis_data::Dataset {
         name: ds.name.clone(),
@@ -216,7 +233,7 @@ fn layer_geojson(inputs: &dyn Inputs, name: &str) -> Result<Value, String> {
         held_in: ds.held_in,
         shown_in: None,
     };
-    Ok(rustgis_data::io::to_geojson(&*sub.in_lonlat()?))
+    encode(&sub)
 }
 
 fn run(spec: &ToolSpec, inputs: &dyn Inputs, params: &Value) -> Result<ToolResult, String> {
@@ -229,6 +246,7 @@ pub struct Job {
     pub(crate) plugin: Arc<Plugin>,
     pub(crate) name: String,
     pub(crate) request: Value,
+    pub(crate) input_renames: Option<rustgis_data::loss::LossMessage>,
 }
 
 impl Job {
@@ -245,6 +263,7 @@ impl Job {
         }
         let reply = reply.map_err(|e| format!("{}: {e}", self.name))?;
         let mut result = output(&reply, &self.name)?;
+        result.losses.extend(self.input_renames.clone());
         log.lines.append(&mut result.messages);
         result.messages = log.lines;
         Ok(result)
@@ -276,15 +295,18 @@ pub fn prepare_pinned(plugin: &Arc<Plugin>, tid: &str, inputs: &dyn Inputs, para
     }
     let decl = plugin.manifest.tools.iter().find(|t| t.id == tid).ok_or_else(|| format!("{} has no tool '{tid}'", plugin.manifest.name))?;
     let mut layers = Map::new();
+    let mut fields = InputFields::default();
     for p in decl.params.iter().filter(|p| is_layer_kind(&p.kind)) {
         if let Some(name) = params.get(&p.name).and_then(Value::as_str).filter(|n| !n.is_empty())
             && !layers.contains_key(name)
         {
-            layers.insert(name.to_string(), layer_geojson(inputs, name)?);
+            layers.insert(name.to_string(), layer_geojson(inputs, &p.name, name, &mut fields)?);
         }
     }
     let request = request(decl, params, layers)?;
-    Ok(Job { name: decl.name.clone(), plugin: plugin.clone(), request })
+    let input_renames =
+        fields.changes.geojson_note(&decl.name).and_then(|n| n.loss.map(|code| rustgis_data::loss::LossMessage { code, text: n.text }));
+    Ok(Job { name: decl.name.clone(), plugin: plugin.clone(), request, input_renames })
 }
 
 /// The request running the tool `decl`: its parameters and layers, and its files beside them
@@ -294,7 +316,14 @@ pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: 
     let mut params = params.clone();
     let mut files = Map::new();
     for p in decl.params.iter().filter(|p| matches!(p.kind.as_str(), "file" | "folder")) {
-        let Some(v) = params.get(&p.name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
+        // A path empty or only spaces names nothing, as a command's dialog fields
+        // ([`command_paths`]). Any other is taken as given: spaces may start or end a file's name,
+        // and the checks on files to write (`map_inputs`) saw it as given.
+        if let Some(o) = params.as_object_mut().filter(|o| o.get(&p.name).and_then(Value::as_str).is_some_and(|t| t.trim().is_empty())) {
+            o.remove(&p.name);
+            continue;
+        }
+        let Some(v) = params.get(&p.name).filter(|v| !v.is_null()) else { continue };
         let want = match p.mode {
             _ if p.kind == "folder" => Some(Want::Folder),
             crate::manifest::FileMode::Path => Some(Want::File),
@@ -315,6 +344,28 @@ pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: 
         request["files"] = Value::Object(files);
     }
     Ok(request)
+}
+
+/// A command's `params` with the full path of each `folder` field and each `file` field in `save`
+/// mode of its dialog (`m.commands[].form`, `form`) that they give, checked as a tool's are: the
+/// folder must be there, and so must the folder of a file to write. Nothing is read or made. A
+/// path empty or only spaces is taken out, as the dialog sends none; any other is taken as given,
+/// as spaces may start or end a file's name. A field left out or `null` is left as it is; an error
+/// names the field by its label, in the interface language (#3382).
+pub fn command_paths(m: &crate::manifest::Manifest, form: &[crate::manifest::ParamDecl], params: &Value) -> Result<Value, String> {
+    let mut params = params.clone();
+    let Some(given) = params.as_object_mut() else { return Ok(params) };
+    for p in form.iter().filter(|p| p.kind == "folder" || (p.kind == "file" && p.mode == crate::manifest::FileMode::Save)) {
+        if given.get(&p.name).and_then(Value::as_str).is_some_and(|t| t.trim().is_empty()) {
+            given.remove(&p.name);
+            continue;
+        }
+        let Some(v) = given.get(&p.name).filter(|v| !v.is_null()) else { continue };
+        let want = if p.kind == "folder" { Want::Folder } else { Want::NewFile };
+        let full = full_path(v, want).map_err(|e| format!("{}: {e}", m.translate(&crate::language(), &p.label)))?;
+        given.insert(p.name.clone(), Value::String(full));
+    }
+    Ok(params)
 }
 
 /// What a `file` parameter's value names, as `{"name", "data"}` with the contents in base64. The
@@ -357,6 +408,9 @@ fn full_path(v: &Value, want: Want) -> Result<String, String> {
         Want::Folder => "give a folder path",
         _ => "give a file path",
     })?;
+    if path.contains('\0') {
+        return Err("a path can't hold a NUL character".into());
+    }
     let full = std::path::absolute(path).map_err(|e| format!("{path}: {e}"))?;
     let found = std::fs::metadata(&full);
     match (want, found) {
@@ -366,8 +420,13 @@ fn full_path(v: &Value, want: Want) -> Result<String, String> {
         (Want::Folder, Ok(m)) if !m.is_dir() => return Err(format!("{path} is not a folder")),
         (Want::NewFile, found) => {
             // `absolute` keeps a trailing separator, which names a folder.
-            if path.ends_with(std::path::is_separator) || found.is_ok_and(|m| !m.is_file()) {
+            if path.ends_with(std::path::is_separator) || found.as_ref().is_ok_and(|m| !m.is_file()) {
                 return Err(format!("{path} is not a file"));
+            }
+            // A link to a file that isn't there would write that file, under another name than
+            // the one given, which the checks for files named twice or read can't see.
+            if found.is_err() && std::fs::symlink_metadata(&full).is_ok() {
+                return Err(format!("{path} is a link to a file that isn't there"));
             }
             if !full.parent().is_some_and(std::path::Path::is_dir) {
                 return Err(format!("{path}: its folder doesn't exist"));
@@ -568,14 +627,36 @@ mod tests {
             let c = &v["geometry"]["coordinates"];
             (c[0].as_f64().unwrap() - lon).abs() < 1e-9 && (c[1].as_f64().unwrap() - lat).abs() < 1e-9
         };
-        let whole = layer_geojson(&Held(ds.clone(), vec![]), "Wells").unwrap();
+        let whole = layer_geojson(&Held(ds.clone(), vec![]), "input", "Wells", &mut Default::default()).unwrap();
         let f = whole["features"].as_array().unwrap();
         assert_eq!(f.len(), 2);
         assert!(near(&f[0], 11.5, 48.7) && near(&f[1], 11.6, 48.8), "{whole}");
-        let picked = layer_geojson(&Held(ds, vec![1]), "Wells").unwrap();
+        let picked = layer_geojson(&Held(ds, vec![1]), "input", "Wells", &mut Default::default()).unwrap();
         let f = picked["features"].as_array().unwrap();
         assert_eq!(f.len(), 1);
         assert!(near(&f[0], 11.6, 48.8), "{picked}");
+    }
+
+    /// A raster layer named where a plugin tool takes a layer is refused, as a raster, rather than
+    /// given to it as an empty collection (#4242).
+    #[test]
+    fn a_raster_layer_is_refused_where_a_plugin_tool_takes_a_layer() {
+        struct Raster(Dataset);
+        impl Inputs for Raster {
+            fn dataset(&self, l: &str) -> Option<&Dataset> {
+                (l == "dem").then_some(&self.0)
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &[]
+            }
+            fn is_raster(&self, l: &str) -> bool {
+                l == "dem"
+            }
+        }
+        // As the map holds a raster's layer: no rows, no geometry.
+        let inputs = Raster(Dataset::new("dem", GeometryType::None, vec![]));
+        let refused = layer_geojson(&inputs, "zones", "dem", &mut Default::default()).unwrap_err();
+        assert_eq!(refused, "'dem' is a raster layer, and 'zones' doesn't take rasters");
     }
 
     /// GeoJSON loss notices from plugin tool outputs (layers and tables) reach `ToolResult.losses`

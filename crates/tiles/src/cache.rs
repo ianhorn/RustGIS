@@ -144,8 +144,43 @@ fn current_progress() -> Option<Arc<Progress>> {
 
 /// Only a live request's failure describes the shared resource. A dropped or retired read
 /// must let the next caller retry immediately under its own authority, without classifying cancellation by error text.
+/// So must a read given up at a data cube summary's overall time limit, known by its fetcher's
+/// record ([`is_past_read_limit`]), not its words: that limit is the summary's, not the file's, so a read without it (the map's) isn't refused
+/// with the summary's error for a cooldown (#3883).
 pub(crate) fn keep_failure(message: &str, still: &Option<Still>) -> bool {
-    message != DROPPED && check_still(still).is_ok()
+    message != DROPPED && !(read_time_limit(still).is_some() && is_past_read_limit(message)) && check_still(still).is_ok()
+}
+
+/// The failures given at a read's overall time limit, as the fetcher gave them
+/// ([`note_past_read_limit`]): at most this many, the oldest let go first.
+const PAST_LIMIT_KEPT: usize = 64;
+
+fn past_limit_failures() -> &'static Mutex<std::collections::VecDeque<String>> {
+    static F: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
+    F.get_or_init(Mutex::default)
+}
+
+/// Records `message`, exactly as the fetcher answers it (redacted, its address named), as a read's
+/// failure at its overall time limit ([`past_read_limit`]). The failure is then known by what it
+/// is, not by its words, which redaction may have changed (a login's password that is also a
+/// word of the reason) (#3883).
+pub fn note_past_read_limit(message: &str) {
+    let mut kept = past_limit_failures().lock().unwrap_or_else(|e| e.into_inner());
+    if kept.iter().any(|m| m == message) {
+        return;
+    }
+    if kept.len() >= PAST_LIMIT_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back(message.to_string());
+}
+
+/// Whether `message` is a read's failure at its overall time limit, as its fetcher recorded it
+/// ([`note_past_read_limit`]), or that failure with more said around it: one the readers that go
+/// on past a failed document (counting it unread) or a failed `HEAD` (reading the file anyway)
+/// give as the read's error instead, as the summary's limit is reached (#3883).
+pub(crate) fn is_past_read_limit(message: &str) -> bool {
+    past_limit_failures().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| message.contains(m.as_str()))
 }
 
 /// Shared cache callbacks retain their caller across ready hits and loading waiters. A loader
@@ -629,6 +664,39 @@ pub fn held_to_public<T>(held: bool, f: impl FnOnce() -> T) -> T {
     }
     let still = rustgis_data::source::remote::held_still(Arc::new(|| true));
     with_optional_still(Some(still), f)
+}
+
+/// The longest one read of a data cube summary in the browser may take, from when it is sent to
+/// the last byte of its answer (#3883). Summaries take one turn in the browser, so a read that
+/// comes in slowly but steadily, which the stall guard never gives up, would otherwise hold every
+/// other summary back until its size cap (a search document's [`MAX_DOWNLOAD`], 256 MB: over an
+/// hour at 64 KB/s). Five minutes is ample for what a summary reads: a window is at most a few
+/// megabytes, and a search page a few, where 256 MB would need about 0.9 MB/s throughout.
+pub const SUMMARY_READ_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// Runs `f` with every request made in it held to [`SUMMARY_READ_LIMIT`], where the fetcher keeps
+/// a limit (the browser's): the limit is part of the request context
+/// ([`rustgis_data::source::remote::time_limited_still`]), so the reads asked for from answers
+/// that carry the context on are held too.
+pub fn with_summary_read_limit<T>(f: impl FnOnce() -> T) -> T {
+    let still = rustgis_data::source::remote::time_limited_still(Arc::new(|| true));
+    with_optional_still(Some(still), f)
+}
+
+/// The overall time limit a request made in `still` is held to ([`with_summary_read_limit`]).
+pub fn read_time_limit(still: &Option<Still>) -> Option<Duration> {
+    rustgis_data::source::remote::is_time_limited(still).then_some(SUMMARY_READ_LIMIT)
+}
+
+/// Why a read past its overall time `limit` ([`read_time_limit`]) failed, saying the limit: the
+/// fetcher names the file in front ([`rustgis_data::diagnostics::message_with_address`]) and
+/// records what it answers ([`note_past_read_limit`]).
+pub fn past_read_limit(limit: Duration) -> String {
+    let secs = limit.as_secs();
+    let limit = if secs >= 60 && secs.is_multiple_of(60) { format!("{} minutes", secs / 60) } else { format!("{secs} seconds") };
+    format!(
+        "not read in full within {limit}, the most one read of a data cube summary may take in the browser; the server answers too slowly from here: try again later, or use the desktop app"
+    )
 }
 
 /// Runs `f` with every request made in it never signed with the session's implicit S3
@@ -1173,6 +1241,7 @@ pub fn clear() {
     crate::mbtiles::forget();
     crate::cog::forget();
     crate::warp::forget();
+    crate::status::clear();
     rustgis_data::source::remote::forget();
     CLEARS.fetch_add(1, Ordering::Relaxed);
     // The map draws again (and the pop-up's pictures are forgotten): the waker wakes an idle app,
@@ -1253,6 +1322,7 @@ fn forget_resources(resources: &std::collections::HashSet<String>, bases: &std::
     // Map tiles made from a service's pictures, kept only while one is missing or on its way,
     // and their plans: all are made again (those kept in the cache stay till `clear`).
     crate::warp::forget();
+    crate::status::retain_urls(|url| !resources.contains(forgotten_as(resource_of(url))) && !bases.contains(canonical_resource(url)));
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -1265,6 +1335,7 @@ pub fn reload_archive(url: &str) {
     let abandoned = crate::pmtiles::reload_archive(url);
     crate::mbtiles::reload_archive(url);
     crate::source::forget_archive(url);
+    crate::status::retain_urls(|u| u != url);
     drop(epochs);
     // Dropping callbacks can complete tile answers and start queued reads: never under locks.
     drop(abandoned);
@@ -1635,6 +1706,30 @@ pub const RANGE: &str = "#rustgis-range=";
 /// Length of an inclusive byte range `a..=b`, or `None` when `a > b` or `b - a + 1` overflows `u64`.
 pub fn range_len(a: u64, b: u64) -> Option<u64> {
     b.checked_sub(a)?.checked_add(1)
+}
+
+/// The octets a `Content-Range` header says an answer holds, and the file's length when it gives
+/// one (`bytes 200-299/1000`: 200, 299 and 1000); none when it can't be read (`bytes */1000`,
+/// another unit).
+fn content_range_span(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let header = header.trim();
+    let rest = header.get(..5).filter(|unit| unit.eq_ignore_ascii_case("bytes")).and(header.get(5..))?.trim_start();
+    let (span, total) = match rest.split_once('/') {
+        Some((span, total)) => (span, total.trim().parse().ok()),
+        None => (rest, None),
+    };
+    let (a, b) = span.split_once('-')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?, total))
+}
+
+/// Why a `206 Partial Content` for the octets `a..=b` isn't them: its `Content-Range` starts at
+/// another octet, runs past `b`, is inverted, or stops before `b` while the file goes on past it.
+/// It may stop sooner at the file's end, or when it doesn't give the file's length (`/*`). No
+/// header, or one that can't be read, says nothing against it.
+pub fn other_octets((a, b): (u64, u64), content_range: Option<&str>) -> Option<String> {
+    let (from, to, total) = content_range.and_then(content_range_span)?;
+    let short = to < b && total.is_some_and(|len| to.saturating_add(1) < len);
+    (from != a || to > b || to < from || short).then(|| format!("the server answered octets {from}-{to}, not the {a}-{b} asked for"))
 }
 
 /// Splits an address into the address to fetch and the byte range it asks for, if any.
@@ -2766,6 +2861,16 @@ mod native {
     use super::{Capture, DROPPED, Done, Fetched, FetchedDone, MAX_BYTES};
     use crate::address::{Origin, Reach};
     use crate::failure::{Failure, Reason};
+
+    /// A login-carrying redirect's refusal (`error`) without the destination, which may echo the
+    /// login: the refusal's own words are kept, so a probe still reads it as a policy refusal
+    /// ([`crate::address::is_refusal`]) rather than a passing network failure.
+    pub(super) fn redirect_refused(error: &str) -> String {
+        match crate::address::refusal_words(error) {
+            Some(words) => format!("redirect destination is not allowed: {words}"),
+            None => "redirect destination is not allowed".into(),
+        }
+    }
 
     /// Runs `work` on a thread of its own, handing it `done`. When the system refuses a thread,
     /// `done` hears `refused` (given why) instead, so the caller is answered either way.
@@ -4168,14 +4273,6 @@ mod native {
         len.trim().parse::<u64>().ok().filter(|len| *len > 0)
     }
 
-    /// The octets a `Content-Range` header says an answer holds (`bytes 200-299/1000`: 200 and
-    /// 299); none when it can't be read.
-    pub(super) fn content_range_span(header: &str) -> Option<(u64, u64)> {
-        let span = header.trim().strip_prefix("bytes")?.trim_start().split('/').next()?;
-        let (a, b) = span.split_once('-')?;
-        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
-    }
-
     /// The sign-ins' tokens a hop to `at` carries, as (header, value, whether a refusal must be
     /// status-only): none for a `bare` request (signed for S3, or read anonymously, as a plugin's
     /// `host.fetch` is), at any hop.
@@ -4428,7 +4525,7 @@ mod native {
                 // a login in its chosen destination, even after revocation.
                 Origin { url: at.clone(), reach: ceiling }
                     .check(&next)
-                    .map_err(|e| if carried_login { "redirect destination is not allowed".to_string() } else { e })?;
+                    .map_err(|e| if carried_login { redirect_refused(&e) } else { e })?;
                 // Never from HTTPS down to plain HTTP, however either scheme is written.
                 if crate::address::is_https(&at) && !crate::address::is_https(&next) {
                     return Err(if carried_login {
@@ -4465,11 +4562,9 @@ mod native {
             }
             // A range answered (206) with other octets than asked for: never read as the range. An
             // answer may end sooner (the file's end), never start elsewhere or run past the range.
-            if let Some((a, b)) = range.filter(|_| !whole)
-                && let Some((from, to)) = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(content_range_span)
-                && (from != a || to > b)
+            if let Some(asked) = range.filter(|_| !whole)
+                && let Some(why) = super::other_octets(asked, resp.headers().get("content-range").and_then(|v| v.to_str().ok()))
             {
-                let why = format!("the server answered octets {from}-{to}, not the {a}-{b} asked for");
                 return Err(rustgis_data::diagnostics::message_with_address(url, &why).into());
             }
             let mut buf = Vec::new();
@@ -4660,7 +4755,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn review_replacement_blocks_old_rendered_completion() {
+    fn late_old_completion_cannot_overwrite_new_header_tiles() {
         let _turn = turn();
         for same_version_reload in [false, true] {
             let url = "https://rendered-replacement.example/image.tif";
@@ -5654,7 +5749,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn review_native_etag_keeps_opaque_octets() {
+    fn native_etag_keeps_opaque_octets() {
         let _turn = turn();
         let response = b"HTTP/1.1 200 OK\r\nETag: \"\x80\xff\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntile".to_vec();
         let fetched = download_blocking_with_origin(&serve_bytes(vec![response])).unwrap();
@@ -6055,6 +6150,25 @@ mod tests {
         let f = got.expect_err("a refusal");
         assert_eq!(f.text(), "http status: 400");
         assert!(f.excerpt().is_none() && f.header("x-request-id").is_none(), "{f:?}");
+    }
+
+    /// A login-carrying redirect refused for where it leads drops the destination and stays a
+    /// policy refusal, so a header probe doesn't fall back to its cached snapshot (#3825).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_sanitized_redirect_refusal_is_still_a_refusal() {
+        let destination = "http://192.168.1.9/data.tif?token=secret";
+        let refused = crate::address::Origin { url: "https://public.example/a.tif".into(), reach: crate::address::Reach::Public }
+            .check(destination)
+            .unwrap_err();
+        assert!(crate::address::is_refusal(&refused), "{refused}");
+        let said = native::redirect_refused(&refused);
+        assert!(crate::address::is_refusal(&said), "{said}");
+        assert!(!said.contains("192.168") && !said.contains("secret"), "{said}");
+        // Another reason the destination isn't followed stays a plain failure.
+        let other = native::redirect_refused("a document cannot select another service login");
+        assert_eq!(other, "redirect destination is not allowed");
+        assert!(!crate::address::is_refusal(&other));
     }
 
     /// What tells errors apart reads them without a refusing server's words (#3938).
@@ -7275,6 +7389,82 @@ Connection: close
         }
     }
 
+    /// A 206's `Content-Range` against the octets asked for (#4126): another first octet, a span
+    /// past the last, an inverted one, or one stopping short while the file goes on is named; the
+    /// same span, or one ending at the file's end or with its length unknown, isn't. No header,
+    /// or one that can't be read (`*`, another unit), says nothing against it.
+    #[test]
+    fn a_partial_answer_for_other_octets_is_named() {
+        let asked = (0, 9);
+        assert_eq!(
+            super::other_octets(asked, Some("bytes 10-19/100")).as_deref(),
+            Some("the server answered octets 10-19, not the 0-9 asked for")
+        );
+        assert_eq!(
+            super::other_octets(asked, Some("bytes 0-19/100")).as_deref(),
+            Some("the server answered octets 0-19, not the 0-9 asked for")
+        );
+        assert_eq!(
+            super::other_octets((88, 175), Some(" bytes 0-87/176 ")).as_deref(),
+            Some("the server answered octets 0-87, not the 88-175 asked for")
+        );
+        assert_eq!(
+            super::other_octets(asked, Some("bytes 0-5/100")).as_deref(),
+            Some("the server answered octets 0-5, not the 0-9 asked for")
+        );
+        assert_eq!(
+            super::other_octets((9, 20), Some("bytes 9-0/100")).as_deref(),
+            Some("the server answered octets 9-0, not the 9-20 asked for")
+        );
+        assert_eq!(
+            super::other_octets(asked, Some("Bytes 10-19/100")).as_deref(),
+            Some("the server answered octets 10-19, not the 0-9 asked for")
+        );
+        for same in [
+            "bytes 0-9/100",
+            "BYTES 0-9/100",
+            "bytes 0-9/*",
+            "bytes 0-5/6",
+            "bytes 0-5/*",
+            "bytes 0-5",
+            "bytes */100",
+            "items 0-9/100",
+            "bytes 0-x/100",
+            "",
+        ] {
+            assert_eq!(super::other_octets(asked, Some(same)), None, "{same}");
+        }
+        assert_eq!(super::other_octets(asked, None), None);
+    }
+
+    /// On the desktop too, a 206 that stops before the range asked for while the file goes on is
+    /// refused, the octets it holds named (#4126); one that stops at the file's end is read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_partial_answer_stopping_short_is_refused() {
+        let _turn = turn();
+        let agent = native::agent();
+        let base = serve(vec![
+            "HTTP/1.1 206 Partial Content
+Content-Range: bytes 0-5/100
+Content-Length: 6
+Connection: close
+
+012345"
+                .into(),
+            "HTTP/1.1 206 Partial Content
+Content-Range: bytes 0-5/6
+Content-Length: 6
+Connection: close
+
+012345"
+                .into(),
+        ]);
+        let f = native::get_detailed(&agent, &format!("{base}/f.bin{RANGE}0-9")).unwrap_err();
+        assert!(f.message.ends_with("the server answered octets 0-5, not the 0-9 asked for"), "{}", f.message);
+        assert_eq!(native::get_detailed(&agent, &format!("{base}/f.bin{RANGE}0-9")).unwrap(), b"012345");
+    }
+
     /// A range from the start answered whole (200) is read one byte past the range, no further
     /// (#3936): a longer file is refused as a server without ranges before it all comes, and one
     /// that fits in the range is the answer.
@@ -8142,6 +8332,29 @@ Connection: close
         let e = with_still(still, || native::get(&agent, &format!("{base}/a{RANGE}0-3"), &[])).unwrap_err();
         assert!(!connection_dropped(&e), "{e}");
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// A read's failure at its overall time limit is known by its fetcher's record, not by its
+    /// words (#3883): one whose words a login's redaction changed is still known, and other text
+    /// with the same words isn't taken for one. Recorded, it is never kept for a cooldown when a
+    /// time-limited read gave it.
+    #[test]
+    fn a_failure_past_a_read_limit_is_known_by_its_record() {
+        let limit = past_read_limit(SUMMARY_READ_LIMIT);
+        // As redaction of a password "full" would leave it.
+        let redacted = format!("https://limit-record.example/a.tif: {}", limit.replace("full", "[redacted]"));
+        let other = format!("https://limit-record.example/b.tif: {limit}");
+        assert!(!is_past_read_limit(&redacted) && !is_past_read_limit(&other));
+        note_past_read_limit(&redacted);
+        assert!(is_past_read_limit(&redacted) && is_past_read_limit(&format!("summary: {redacted}")));
+        assert!(!is_past_read_limit(&other), "known by its words");
+        let limited = rustgis_data::source::remote::time_limited_still(Arc::new(|| true));
+        assert!(!keep_failure(&redacted, &Some(limited.clone())));
+        assert!(keep_failure(&other, &Some(limited)) && keep_failure(&redacted, &None));
+        for n in 0..PAST_LIMIT_KEPT {
+            note_past_read_limit(&format!("https://limit-record.example/{n}.tif: {limit}"));
+        }
+        assert!(!is_past_read_limit(&redacted), "the oldest is let go");
     }
 
     #[test]

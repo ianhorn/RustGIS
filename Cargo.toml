@@ -4,7 +4,7 @@ members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "apps/rustgis", "apps/rustgis-cli", "xtask"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.95"
@@ -40,6 +40,9 @@ schemars = "1.2"
 log = "0.4"
 # std::time that also works in the browser (std panics on wasm32-unknown-unknown).
 web-time = "1"
+# The computer's time zone, for the clock `{date}` and `{time}` print (#4214); `wasmbind` reads
+# the browser's.
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
 
 # geo / formats / rendering
 geo = "0.33"
@@ -55,8 +58,8 @@ encoding_rs = "0.8"
 csv = "1"
 tiny-skia = "0.12"
 # Picture markers drawn from SVG (opengeos/RustGIS#2266): no text, fonts, compressed SVG or raster
-# images, so an SVG reads no files and passes no image caps. 0.50 bounds how deep it nests.
-resvg = { version = "0.50", default-features = false }
+# images, so an SVG reads no files and passes no image caps. 0.51 bounds how deep it nests.
+resvg = { version = "0.51", default-features = false }
 # What resvg's reader (usvg) builds an SVG's paths and arcs with and matches its style sheets with,
 # read ahead to bound it (crates/render/src/picture/svg.rs): the versions it already brings in.
 svgtypes = "0.16"
@@ -75,9 +78,9 @@ unicode-segmentation = "1.13"
 # Zstandard decoder `rustgis-data` turns on, C that clang compiles for the browser build too).
 tiff = "0.11"
 # Reading PDF pages (GeoPDFs, and plain PDFs as scans) on the desktop (#2336).
-hayro = "0.9"
+hayro = "0.10"
 # The version hayro reads fonts with: to tell a font program in the file it can't load.
-hayro-font = "0.5"
+hayro-font = "0.6"
 # LZW chunks the tiff crate fails on (issue #350), decoded with the version it uses.
 weezl = "0.2"
 # The tests' Zstandard-compressed GeoTIFFs (the version the tiff crate decodes with).
@@ -110,9 +113,9 @@ parquet = { version = "60", default-features = false, features = ["snap", "lz4",
 arrow-array = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
 bytes = "1"
-flatgeobuf = { version = "6.1", default-features = false }
+flatgeobuf = { version = "7.1", default-features = false }
 geozero = { version = "0.15", default-features = false, features = ["with-wkb"] }
-rusqlite = { version = "0.43", features = ["bundled", "functions", "hooks"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions", "hooks", "limits"] }
 # PostgreSQL/PostGIS, in pure Rust: the client, and TLS through rustls (ring, as ureq has it).
 postgres = { version = "0.19", default-features = false }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
@@ -123,6 +126,8 @@ mysql = { version = "28", default-features = false, features = ["minimal-rust", 
 tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls", "winauth", "sql-browser-tokio"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
+# The trait tiberius hands out rows through, to read them one at a time (in the build through it).
+futures-core = { version = "0.3", default-features = false }
 webpki-roots = "1"
 # Excel and OpenDocument spreadsheets, in pure Rust (the browser too).
 calamine = { version = "0.40", default-features = false }
@@ -191,7 +196,8 @@ lto = "thin"
 codegen-units = 16
 
 # The web app's build (Trunk, `data-cargo-profile` in apps/rustgis-web/index.html), as native
-# releases are built: thin LTO. Whole-program LTO in one codegen unit made the download about 5–8%
-# smaller, but took 15.5 GB at its peak (2.7 GB this way) and lost CI's 16 GB runners partway.
+# releases are built: thin LTO. Whole-program LTO in one codegen unit makes the download a little
+# smaller, but needs several times the memory to build, more than CI's runners have (#3590 has
+# the measurements).
 [profile.web]
 inherits = "release"

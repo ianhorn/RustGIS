@@ -1,4 +1,5 @@
-//! Every control on a surface can be reached: none lies on another, none is cut off where
+//! Every control on a surface can be reached: none lies on another drawn on the same layer (a menu
+//! or dialog is a layer of its own, drawn over the window on purpose), none is cut off where
 //! scrolling doesn't bring it into view, and no text is painted on other text; the same for each
 //! menu on it, opened in turn. Drawn in a stand-in for a long language ([`crate::i18n::pseudo`]).
 //!
@@ -432,8 +433,14 @@ fn menus(h: &mut dyn Window, surface: &str, whole_window: bool, bare: &Bare) -> 
     for c in openers {
         let popup = c.id.with("popup");
         egui::Popup::open_id(h.ctx(), popup);
+        // A popup no control showed is forgotten at the end of the second frame, and stays so:
+        // most controls open none, so they are told apart then, not after four frames.
+        h.run_steps(2);
+        if !egui::Popup::is_id_open(h.ctx(), popup) {
+            continue;
+        }
         // Opened, a long menu takes a few frames to settle: its first is laid out to measure it.
-        h.run_steps(4);
+        h.run_steps(2);
         if !egui::Popup::is_id_open(h.ctx(), popup) {
             continue;
         }
@@ -594,6 +601,9 @@ pub fn run(window: &mut dyn Window, suite: &Suite, surfaces: Vec<Surface>) {
         assert!(opened.is_ok(), "{opened:?}");
         let name = &surface.name;
         for (size, bare) in suite.sizes.iter().zip(&bare) {
+            // A surface that downloads as it is laid out at another size fails as one that
+            // downloads as it opens does.
+            let downloads = DOWNLOADS.get();
             h.set_size(*size);
             h.run_steps(3);
             let ctx = h.ctx().clone();
@@ -603,6 +613,7 @@ pub fn run(window: &mut dyn Window, suite: &Suite, surfaces: Vec<Surface>) {
             assert!(own, "{name} at {}: shows no control of its own", size.x);
             read += all.len();
             found.extend(problems(h, name, surface.whole, bare));
+            assert!(DOWNLOADS.get() == downloads, "{name} at {}: it downloads as it is laid out", size.x);
             found.extend(menus(h, name, surface.whole, bare));
         }
         tested.insert(name.clone());

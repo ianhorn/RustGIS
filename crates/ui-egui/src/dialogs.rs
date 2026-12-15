@@ -684,7 +684,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "defineProjection" => {
-                ui.label(egui::RichText::new(&app.dialogs.layer).strong());
+                ui.label(egui::RichText::new(crate::i18n::shaped(&app.dialogs.layer)).strong());
                 ui.label(tl!("Interpret the layer's native coordinates in this coordinate system. This changes where it draws; the source file is unchanged."));
                 let input_label = ui.label(tl!("Source coordinate system"));
                 let recent = app.ui.recent_crs.clone();
@@ -722,7 +722,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "projectProperties" => {
-                ui.label(egui::RichText::new(&app.session.project.name).strong());
+                ui.label(egui::RichText::new(crate::i18n::shaped(&app.session.project.name)).strong());
                 ui.label(tl!("New maps are drawn in the project's coordinate system, and new empty layers hold their coordinates in it. Maps and layers already in the project keep theirs."));
                 let input_label = ui.label(tl!("Coordinate system"));
                 let recent = app.ui.recent_crs.clone();
@@ -1190,7 +1190,7 @@ fn table_label(tables: &[Table], id: u32) -> String {
         Some(k) if same.len() > 1 => {
             crate::i18n::fmt("{name} ({k} of {n})", &[("name", name), ("k", &(k + 1).to_string()), ("n", &same.len().to_string())])
         }
-        _ => name.to_string(),
+        _ => crate::i18n::shaped(name),
     }
 }
 
@@ -1204,7 +1204,7 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
             export_table_choice(app, ui);
         } else {
             ui.label(tl!("Layer"));
-            ui.label(&app.dialogs.layer);
+            ui.label(crate::i18n::shaped(&app.dialogs.layer));
         }
         ui.end_row();
         let geometry = !table
@@ -2808,7 +2808,7 @@ fn source_layer_edits(app: &mut RustGisApp, ui: &mut egui::Ui, prefix: &'static 
         let selected = layers
             .iter()
             .find(|(id, instance, _)| Some(*id) == app.dialogs.source_layer && Some(*instance) == app.dialogs.source_instance)
-            .map(|(id, _, name)| format!("{name} (#{id})"))
+            .map(|(id, _, name)| crate::i18n::shaped(&format!("{name} (#{id})")))
             .unwrap_or_else(|| tl!("Choose a layer").to_string());
         let previous = app.dialogs.source_layer.zip(app.dialogs.source_instance);
         let mut selected_instance = previous;
@@ -2817,7 +2817,7 @@ fn source_layer_edits(app: &mut RustGisApp, ui: &mut egui::Ui, prefix: &'static 
             .width(260.0)
             .show_ui(ui, |ui| {
                 for (id, instance, name) in &layers {
-                    ui.selectable_value(&mut selected_instance, Some((*id, *instance)), format!("{name} (#{id})"));
+                    ui.selectable_value(&mut selected_instance, Some((*id, *instance)), crate::i18n::shaped(&format!("{name} (#{id})")));
                 }
             })
             .response
@@ -2990,6 +2990,10 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         ui.add(egui::TextEdit::singleline(&mut app.dialogs.b).hint_text("© OpenStreetMap contributors").desired_width(400.0))
             .labelled_by(input_label.id);
         ui.end_row();
+        // Not drawn zoomed out past it, such as a city's basemap from zoom 12 up (#4088).
+        let input_label = ui.label(tl!("Minimum zoom"));
+        ui.add(egui::TextEdit::singleline(&mut app.dialogs.d).hint_text("0").desired_width(60.0)).labelled_by(input_label.id);
+        ui.end_row();
         let input_label = ui.label(tl!("Maximum zoom"));
         ui.add(egui::TextEdit::singleline(&mut app.dialogs.c).hint_text(tl!("from the service")).desired_width(60.0))
             .labelled_by(input_label.id);
@@ -3009,8 +3013,19 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                 p[key] = json!(v.trim());
             }
         }
-        if let Some(z) = parse_number_field(&app.dialogs.c, "Maximum zoom")? {
-            p["maxZoom"] = json!(z);
+        // What is typed is refused unless it's a zoom level, rather than fitted to one as
+        // map.addTiles fits a QGIS project's or a service's (#4088).
+        for (key, text, what) in [("minZoom", &app.dialogs.d, "Minimum zoom"), ("maxZoom", &app.dialogs.c, "Maximum zoom")] {
+            if let Some(z) = parse_number_field(text, what)? {
+                let max = f64::from(rustgis_engine::map::tiles::MAX_ZOOM);
+                if z.fract() != 0.0 || !(0.0..=max).contains(&z) {
+                    return Err(crate::i18n::fmt(
+                        "{what} is a whole number from 0 to {max}",
+                        &[("what", tl_raw!(what)), ("max", &max.to_string())],
+                    ));
+                }
+                p[key] = json!(z);
+            }
         }
         app.run("map.addTiles", p).map(|_| ())
     })
@@ -3188,11 +3203,11 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
     egui::Grid::new("sba").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let input_label = ui.label(tl!("Input Rows"));
         egui::ComboBox::from_id_salt("sba_layer")
-            .selected_text(app.dialogs.layer.clone())
+            .selected_text(crate::i18n::shaped(&app.dialogs.layer))
             .width(260.0)
             .show_ui(ui, |ui| {
                 for l in &layers {
-                    ui.selectable_value(&mut app.dialogs.layer, l.clone(), l);
+                    ui.selectable_value(&mut app.dialogs.layer, l.clone(), crate::i18n::shaped(l));
                 }
             })
             .response
@@ -6008,6 +6023,38 @@ mod tests {
                 h.state().dialogs.error
             );
             assert!(h.state().session.map().tiles.is_empty(), "{bad_zoom}: invalid maxZoom must not add tiles");
+        }
+    }
+
+    /// Add Tile Layer's Minimum zoom reaches the layer, and one that isn't a number is said (#4088).
+    #[test]
+    fn add_tiles_takes_a_minimum_zoom() {
+        use egui_kittest::kittest::Queryable;
+
+        // Typed, a value that isn't a zoom level is refused (map.addTiles would fit it).
+        const FROM_0_TO_24: &str = "Minimum zoom is a whole number from 0 to 24";
+        for (min, error) in
+            [("12", None), ("twelve", Some("Minimum zoom must be a number")), ("12.5", Some(FROM_0_TO_24)), ("25", Some(FROM_0_TO_24))]
+        {
+            let mut app = RustGisApp::with_sample();
+            app.run("project.new", json!({})).unwrap();
+            app.run("ui.dialog", json!({"name": "addTiles"})).unwrap();
+            app.dialogs.text = "https://example.com/{z}/{x}/{y}.png".into();
+            app.dialogs.d = min.into();
+            app.dialogs.c = "16".into();
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            h.get_by_label("Add").click();
+            h.run_steps(3);
+            let ranges: Vec<_> = h.state().session.map().tiles.iter().map(|t| (t.min_zoom, t.max_zoom)).collect();
+            match error {
+                None => assert_eq!(ranges, [(12, 16)]),
+                Some(expected) => {
+                    assert!(ranges.is_empty(), "{min}: {ranges:?}");
+                    let shown = h.state().dialogs.error.clone().unwrap_or_default();
+                    assert!(shown.contains(expected), "{min}: {shown}");
+                }
+            }
         }
     }
 

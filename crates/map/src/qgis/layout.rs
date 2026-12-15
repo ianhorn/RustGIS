@@ -147,6 +147,8 @@ pub(super) struct Tally {
     oversized: usize,
     polygon_fills: usize,
     joined_lines: usize,
+    /// Lines with an arrow line, drawn as their symbol's top layer.
+    arrow_lines: usize,
     unplaced: usize,
     over: usize,
     pixels: usize,
@@ -162,6 +164,7 @@ pub(super) struct Tally {
     own_crs: usize,
     turned_backgrounds: usize,
     cut_names: usize,
+    renamed: usize,
     date_formats: usize,
     /// Dates, times and map scales printed in RustGIS's format.
     formats: usize,
@@ -773,6 +776,8 @@ fn read_item(
     let given = item.attribute("id").map(str::trim).filter(|i| !i.is_empty());
     let id_cut = given.is_some_and(|i| i.chars().nth(MAX_ELEMENT_NAME).is_some());
     let id = given.map(|i| i.chars().take(MAX_ELEMENT_NAME).collect::<String>());
+    // `Layout::add` numbers it: said, as it is the user's own name that changes.
+    let id_taken = id.as_deref().is_some_and(|i| target.layout.named(i).next().is_some());
     match kind {
         MAP => map_item(item, &place, id, target, tally),
         LABEL => label_item(item, &place, (id, &pages.name), fade, target, tally),
@@ -812,6 +817,7 @@ fn read_item(
         (opacity < 1.0 && (kind == MAP || picture), &mut counted.translucent, "translucent pictures, drawn opaque"),
         (shown && !exported, &mut counted.not_exported, "pictures left out of exports, kept hidden"),
     ];
+    tally.renamed += usize::from(added && id_taken);
     for (set, count, picture_note) in counts {
         if !(added && set) {
             continue;
@@ -942,6 +948,7 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
         scale: 1.0,
         shape: Default::default(),
         grid,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of: None,
         extent_color: INDICATOR_COLOR,
@@ -950,8 +957,10 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
         border_width,
         bearing,
         pitch: 0.0,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
     };
     // Its background shows only where the map draws nothing: a frame draws its map's own.
     let white = Rgba::rgb(255, 255, 255);
@@ -1330,7 +1339,7 @@ pub fn picture_named(file: &str) -> String {
 fn fill_of(item: Node, fade: &impl Fn(Rgba) -> Rgba, notes: &mut Report) -> (Rgba, Rgba, f64, Option<crate::symbology::Dash>) {
     match item.children().find(|c| c.has_tag_name("symbol")) {
         Some(s) => {
-            let c = symbol::read(s, None, false, false, "", notes);
+            let c = symbol::read_alone(s, "", notes);
             let dash = c.strokes.first().and_then(|st| st.dash);
             (fade(c.symbol.fill), fade(c.symbol.stroke), f64::from(c.symbol.stroke_width), dash)
         }
@@ -1379,8 +1388,11 @@ fn line_item(
     let (color, width, dash) = if kind == POLYLINE {
         match item.children().find(|c| c.has_tag_name("symbol")) {
             Some(s) => {
-                let c = symbol::read(s, None, false, false, "", &mut tally.notes);
-                let dash = c.strokes.first().and_then(|st| st.dash);
+                let c = symbol::read_alone(s, "", &mut tally.notes);
+                // The top layer's, as its colour and width are.
+                let dash = c.strokes.last().and_then(|st| st.dash);
+                // (A line is drawn as its symbol's top layer, an arrow as its body: said once.)
+                tally.arrow_lines += usize::from(c.strokes.iter().any(|st| st.arrow.is_some()));
                 (fade(c.symbol.stroke), f64::from(c.symbol.stroke_width), dash)
             }
             None => (fade(Rgba::rgb(0, 0, 0)), 0.3 * crate::layout::PT_PER_MM, None),
@@ -1572,6 +1584,17 @@ impl Tally {
                 report.lost("", NoteKind::Skipped, code, format!("its print layouts' {what} ({n})"));
             }
         }
+        if self.arrow_lines > 0 {
+            report.lost(
+                "",
+                NoteKind::Approximated,
+                LossCode::ApproximatedArrowLine,
+                format!(
+                    "its print layouts' lines with an arrow line, drawn as one line in their top layer's colour, width and dashes (an arrow as wide as its body), without heads, outline, offset, markers or the layers under it ({})",
+                    self.arrow_lines
+                ),
+            );
+        }
         for (n, what) in skipped {
             if n > 0 {
                 report.skipped("", format!("its print layouts' {what} ({n})"));
@@ -1590,6 +1613,7 @@ impl Tally {
             );
         }
         let approximated = [
+            (self.renamed, "items whose id another element's name had, numbered"),
             (self.groups, "item groups, their items kept on their own"),
             (self.north_arrows, "north arrows (pictures turned with a map), drawn as RustGIS's arrow"),
             (self.true_north, "north arrows to true north or offset from the map's, pointing to the map's north"),

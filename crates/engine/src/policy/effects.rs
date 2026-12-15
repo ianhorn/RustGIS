@@ -159,6 +159,10 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
             }
         }
     }
+    // Identify reads an in-place raster's pixel at full resolution. In `selectable` mode it does
+    // so only when the click finds no feature, which the policy can't know before the hit test,
+    // so the raster's reach is declared whenever one is among the inputs: a click on a feature
+    // may ask approval for a read it doesn't make, never the other way round.
     if spec.id == "identify"
         && params.get("defer").and_then(crate::cmd::bool_value) != Some(true)
         && !(params.get("mode").and_then(Value::as_str).and_then(rustgis_map::PopupMode::from_code).unwrap_or(s.map().popup_mode)
@@ -198,6 +202,13 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
         && let Some(source) = layer.and_then(|layer| layer.source.as_ref())
     {
         effects = effects.union(source_reach(source));
+    }
+    // A zoom to a layer read in place asks its database for the extent of the features its query
+    // shows (#4301).
+    if crate::cmd::shown::COMMANDS.contains(&spec.id) {
+        for source in crate::cmd::shown::sources(s, spec.id, params) {
+            effects = effects.union(source_reach(source));
+        }
     }
     for source in crate::cmd::whole::layers_read_whole(s, spec.id, params).into_iter().filter_map(|l| l.source.as_ref()) {
         effects = effects.union(source_reach(source));

@@ -54,7 +54,7 @@ pub fn commands() -> Vec<C> {
         C::new("map.exportOrbit", "Export Orbit", "View › Scene", |s, p| super::exports::write_here(s, p, "map.exportOrbit")).inputs(orbit_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Orbit", orbit_work)
             .view()
-            .params(r#"{"path": "*.gif" | "*.zip" (PNG frames), "frames"?: 1 to 2000 (default 60), "turn"?: degrees the bearing turns by over the frames (default 360, once round; negative turns the other way), "width"?, "height"?: points, 64 to 4096 (default 640 × 400), "dpi"?: 48 to 600 (default 96), "speed"?: milliseconds a GIF frame shows for (default 50; a GIF keeps it to the hundredth of a second)}"#),
+            .params(r#"{"path": "*.gif" | "*.zip" (PNG frames), "frames"?: 1 to 2000 (default 60), "turn"?: degrees the bearing turns by over the frames (default 360, once round; negative turns the other way), "width"?, "height"?: points (pixels at 96 dpi), 64 to 4096 (default 640 × 400), "dpi"?: 48 to 600 (default 96), "speed"?: milliseconds a GIF frame shows for (default 50; a GIF keeps it to the hundredth of a second)}"#),
         C::new("map.exportBlock", "Export Block", "View › Scene", |s, p| super::exports::write_here(s, p, "map.exportBlock")).inputs(orbit_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Block", super::block_model::export_work)
             .view()
@@ -543,30 +543,9 @@ fn block_polygons(s: &Session, o: &serde_json::Map<String, Value>) -> Result<rus
 /// What simplifying a polygon block's outline lost: rings narrower than the spacing, and corners
 /// past a third of the finest mesh cell or its smallest rings, to stay under 65 535 sides (said
 /// when it is set and when a project opens), and holes left out as they lay outside their own
-/// polygon.
-pub(crate) fn outline_simplified(layer: &str, o: &rustgis_render::terrain::Outline) -> Option<String> {
-    let (spacing, coarsened) = o.spacing();
-    // Rings narrower than the spacing, with no area left once thinned (#2318), and the holes of
-    // those outer rings, which go with them: counted together.
-    let narrow = (o.narrow() > 0).then(|| {
-        format!(
-            "{} ring(s) of '{layer}' were left out of the block: those narrower than {spacing:.0} m and the holes of outer rings left out",
-            o.narrow()
-        )
-    });
-    let stray = (o.stray() > 0)
-        .then(|| format!("{} hole(s) of '{layer}' lying outside their own polygon's outer ring were left out (not cut)", o.stray()));
-    let merged = match o.dropped() {
-        0 if !coarsened => None,
-        n => {
-            let left = if n == 0 { String::new() } else { format!(", and its {n} smallest ring(s) were left out") };
-            Some(format!(
-                "the outline of '{layer}' the block is cut to has too many corners: corners up to {spacing:.0} m apart were merged (less in smaller rings){left}, to stay under 65535 sides"
-            ))
-        }
-    };
-    let said: Vec<String> = [merged, narrow, stray].into_iter().flatten().collect();
-    (!said.is_empty()).then(|| said.join("; "))
+/// polygon. `cut` is what the outline cuts: a block, or a map frame shaped by it (#3457).
+pub(crate) fn outline_simplified(layer: &str, o: &rustgis_render::terrain::Outline, cut: &str) -> Option<String> {
+    o.simplified(layer, cut)
 }
 
 /// The name of the polygon layer `name` for `what` (water, a block's walls), checked: a polygon
@@ -647,11 +626,16 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Object(w)) => Some(Some(terrain_water(s, w)?)),
         Some(_) => return Err(format!("water is an object ({}), or false to take it off", WATER_KEYS.join(", "))),
     };
-    let exaggeration = match p.get("exaggeration").filter(|v| !v.is_null()) {
+    let (exaggeration, clamped_exaggeration) = match p.get("exaggeration").filter(|v| !v.is_null()) {
         Some(_) => {
-            Some(f(p, "exaggeration").filter(|v| v.is_finite()).ok_or("exaggeration must be a number")?.clamp(0.0, MAX_EXAGGERATION))
+            let given = f(p, "exaggeration").filter(|v| v.is_finite()).ok_or("exaggeration must be a number")?;
+            let clamped = given.clamp(0.0, MAX_EXAGGERATION);
+            // Stores +0.0 for a given -0.0. They compare equal, so the notice check below ignores the sign.
+            let kept = if clamped == 0.0 { 0.0 } else { clamped };
+            let clamped_note = (kept != given).then_some((given, kept));
+            (Some(kept), clamped_note)
         }
-        None => None,
+        None => (None, None),
     };
     let source = match (super::given_layer_name(s.map(), p, "layer")?, ps(p, "tiles")) {
         (Some(_), Some(_)) => return Err("give a layer or tiles, not both".into()),
@@ -969,9 +953,23 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
     let water_layer = t.water.as_ref().filter(|_| water.is_some()).map(|w| w.layer.clone());
     let t_bed = t.block.as_ref().and_then(|b| b.water.as_ref()).and_then(|w| w.bed.clone());
     m.view.terrain = Some(t);
+    if let Some((asked, drawn)) = clamped_exaggeration {
+        let key = if asked > MAX_EXAGGERATION {
+            "Terrain: exaggeration {asked} is above the most the terrain takes (0 to {max}): drawn at {drawn}"
+        } else {
+            "Terrain: exaggeration {asked} is below the least the terrain takes (0 to {max}): drawn at {drawn}"
+        };
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                key,
+                [("asked", asked.to_string().into()), ("max", MAX_EXAGGERATION.to_string().into()), ("drawn", drawn.to_string().into())],
+            ),
+            false,
+        );
+    }
     // A polygon block's outline simplified past a third of the finest mesh cell, or short of its
     // smallest rings, to stay under 65 535 sides: said, with how far.
-    for said in outline.iter().flat_map(|(layer, o)| outline_simplified(layer, o)) {
+    for said in outline.iter().flat_map(|(layer, o)| outline_simplified(layer, o, "block")) {
         s.notify(format!("Terrain: {said}"), false);
     }
     if block_cut {

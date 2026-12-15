@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The most grids a map frame takes by command and draws (#4019); a file's further ones are
+/// saved again but not drawn.
+pub const MAX_GRIDS: usize = 4;
+
 /// What an element is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ElementKind {
@@ -15,6 +19,10 @@ pub enum ElementKind {
         shape: FrameShape,
         #[serde(default)]
         grid: Option<Grid>,
+        /// The grids drawn over `grid`, in order (#4019). Left out with none, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        grids: Vec<Grid>,
         /// The section lines drawn over the frame (#2863). Left out with none, so layouts saved
         /// before keep their bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -27,6 +35,11 @@ pub enum ElementKind {
         extent_color: Rgba,
         #[serde(default = "indicator_width", skip_serializing_if = "is_indicator_width")]
         extent_width: f64,
+        /// The first extent indicator's fill (#4019), as [`ExtentIndicator::fill`]: read and set
+        /// with [`ElementKind::extent_indicators`] and [`ElementKind::set_extent_indicators`].
+        /// Left out when none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extent_fill: Option<Rgba>,
         /// The further frames it outlines (#3394), after `extent_of`'s: read and set the whole
         /// list with [`ElementKind::extent_indicators`] and
         /// [`ElementKind::set_extent_indicators`]. The first stays in the fields above, and this
@@ -37,6 +50,10 @@ pub enum ElementKind {
         /// Left out when not, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extent_numbers: bool,
+        /// Whether the frame leaves out its map's own graticule (#3261), the map view keeping it.
+        /// Left out when not, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hide_graticule: bool,
         /// The outline drawn round the frame, along its shape: its colour and width (points), 0
         /// for none (#2557). Dark grey and 0.8 unless set, and left out then, so layouts saved
         /// before keep their bytes.
@@ -71,6 +88,10 @@ pub enum ElementKind {
         /// keep their bytes.
         #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
         halo: TextHalo,
+        /// The user's own SVG (its text) drawn in place of the arrow and the `N`, turned with the
+        /// map (#4308); left out when there is none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        svg: Option<std::sync::Arc<str>>,
     },
     ScaleBar {
         frame: u32,
@@ -183,8 +204,9 @@ pub enum ElementKind {
         /// when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<Rgba>,
-        /// The size of its layers' names and its classes' labels, in points, within
-        /// [`LAYOUT_TEXT_SIZE`] (#2581): its title, rows, swatches and gaps follow in proportion,
+        /// The size of its layers' names, in points, within [`LAYOUT_TEXT_SIZE`] (#2581); its
+        /// classes' labels and subtitle are drawn at 17/18 of it (#4210). Its title, rows, swatches
+        /// and gaps follow in proportion,
         /// a point symbol keeping the size the map draws it at. [`LEGEND_TEXT_PT`] unless set,
         /// and left out then, so layouts saved before keep their bytes.
         #[serde(default = "legend_text_pt", skip_serializing_if = "is_legend_text_pt")]
@@ -341,6 +363,14 @@ pub enum ElementKind {
         /// before keep their bytes.
         #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
         halo: TextHalo,
+        /// The line along its letters' edges (#3459); left out when none, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, deserialize_with = "de_text_outline", skip_serializing_if = "Option::is_none")]
+        outline: Option<TextOutline>,
+        /// What fills its letters (#3459); left out when solid, so layouts saved before keep their
+        /// bytes.
+        #[serde(default, skip_serializing_if = "is_solid_fill")]
+        fill: TextFill,
     },
     Picture {
         /// Base64 PNG or JPEG.
@@ -384,6 +414,10 @@ pub enum ElementKind {
         /// Only the layer's selected features: with none selected, no rows.
         #[serde(default, skip_serializing_if = "is_false")]
         selected_only: bool,
+        /// Only the features the frame shows: those inside it that its filters draw, whether or
+        /// not the layer is turned on.
+        #[serde(default, skip_serializing_if = "is_false")]
+        in_frame_only: bool,
     },
     /// A bar chart of a numeric field of a layer in a frame's map: one bar per feature, or one
     /// per value of a `group` field ([`ElementKind::chart_data_of`], #2487).
@@ -540,6 +574,9 @@ pub struct TableRows<'a> {
     pub descending: bool,
     /// Only the layer's selected features.
     pub selected_only: bool,
+    /// Only these rows, a flag per row: those the table's frame shows, its filters applied. None,
+    /// every row the definition query keeps.
+    pub shown: Option<&'a [bool]>,
 }
 
 /// Whether a definition query's answer `kept` ([`crate::Layer::query_rows_with`]) keeps `row`; none
@@ -568,7 +605,8 @@ pub struct TableListing<'a> {
 /// query that doesn't read keeps every row, as the map draws it; `layer.definitionQuery` refuses to
 /// set one.
 pub fn table_listing<'a>(layer: &'a crate::Layer, look: TableRows<'a>, env: &rustgis_data::query::Env) -> TableListing<'a> {
-    let kept = layer.query_rows_with(&layer.dataset, env);
+    // The frame's rows have passed the definition query already.
+    let kept = look.shown.map(<[bool]>::to_vec).or_else(|| layer.query_rows_with(&layer.dataset, env));
     let selected = look.selected_only.then(|| {
         let listed = |r: &usize| *r < layer.dataset.features.len() && is_kept(kept.as_deref(), *r);
         let mut rows: Vec<usize> = layer.selection.iter().copied().filter(listed).collect();
@@ -739,6 +777,8 @@ impl ElementKind {
             line_spacing: LINE_SPACING,
             case: TextCase::None,
             halo: TextHalo::default(),
+            outline: None,
+            fill: TextFill::Solid,
         }
     }
 
@@ -752,6 +792,7 @@ impl ElementKind {
             font: FontFamily::Sans,
             font_name: None,
             halo: TextHalo::default(),
+            svg: None,
         }
     }
 
@@ -926,6 +967,12 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. })
     }
 
+    /// Whether an element of this kind draws the soft shadow it is given (#3458): a rectangle and an
+    /// ellipse so far, which cast the shadow of their fill and outline.
+    pub fn casts_shadow(&self) -> bool {
+        matches!(self, ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. })
+    }
+
     /// Whether an element of this kind turns about its centre: all but a map frame, which has its
     /// map's bearing, and a line, which has its angle.
     pub fn takes_rotation(&self) -> bool {
@@ -958,7 +1005,8 @@ impl ElementKind {
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
     /// scale bar's `unitLabel` (its unit's abbreviation) and `divisionValue` (the fit, #3741), a
     /// text's, north arrow's, scale bar's or legend's `haloColor` (automatic) and `haloWidth`, a
-    /// table's `sort` (none), and a profile's
+    /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), a north arrow's `svg` (its
+    /// own drawing, the built-in arrow back), and a profile's
     /// `fill` (none), `min` and `max` (its samples' own), and the weight, colour and size of each of
     /// a legend's levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {
@@ -973,7 +1021,9 @@ impl ElementKind {
                 self,
                 ElementKind::Text { .. } | ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. } | ElementKind::Legend { .. }
             ) && matches!(key, "haloColor" | "haloWidth"))
+            || (matches!(self, ElementKind::Text { .. }) && matches!(key, "outline" | "fill"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
+            || (matches!(self, ElementKind::NorthArrow { .. }) && key == "svg")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
             || (matches!(self, ElementKind::Legend { .. })
                 && matches!(
@@ -1020,7 +1070,7 @@ impl ElementKind {
         match self {
             ElementKind::Legend { text_size, .. } => !is_legend_text_pt(text_size),
             ElementKind::ScaleBar { text_size, .. } => !is_scale_bar_text_pt(text_size),
-            ElementKind::MapFrame { grid: Some(g), .. } => !is_grid_label_pt(&g.label_size),
+            ElementKind::MapFrame { .. } => self.grid_list().any(|g| !is_grid_label_pt(&g.label_size)),
             _ => false,
         }
     }
@@ -1033,27 +1083,42 @@ impl ElementKind {
 
     /// The frames a map frame outlines, in order; none for another kind.
     pub fn extent_indicators(&self) -> Vec<ExtentIndicator> {
-        let ElementKind::MapFrame { extent_of, extent_color, extent_width, more_extents, .. } = self else { return Vec::new() };
-        let first = extent_of.map(|of| ExtentIndicator { of, color: *extent_color, width: *extent_width });
+        let ElementKind::MapFrame { extent_of, extent_color, extent_width, extent_fill, more_extents, .. } = self else {
+            return Vec::new();
+        };
+        let first = extent_of.map(|of| ExtentIndicator { of, color: *extent_color, width: *extent_width, fill: *extent_fill });
         first.into_iter().chain(more_extents.iter().copied()).collect()
     }
 
-    /// Sets the frames a map frame outlines. Emptied, the first one's look is kept for the next
-    /// one added.
+    /// Sets the frames a map frame outlines. Emptied, the first one's colour and width are kept
+    /// for the next one added, and its fill is not: a file saves no fill the project doesn't
+    /// require a reader to know (#4019).
     pub fn set_extent_indicators(&mut self, indicators: Vec<ExtentIndicator>) {
-        let ElementKind::MapFrame { extent_of, extent_color, extent_width, more_extents, .. } = self else { return };
+        let ElementKind::MapFrame { extent_of, extent_color, extent_width, extent_fill, more_extents, .. } = self else { return };
         let mut rest = indicators.into_iter();
         let first = rest.next();
         *extent_of = first.map(|i| i.of);
+        *extent_fill = first.and_then(|i| i.fill);
         if let Some(i) = first {
             (*extent_color, *extent_width) = (i.color, i.width);
         }
         *more_extents = rest.collect();
     }
 
+    /// Whether it is a map frame holding an extent indicator's fill (#4019), which an older
+    /// reader would drop on saving. A file can hold the first one's with no frame outlined.
+    pub fn has_extent_fill(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { extent_fill: Some(_), .. }) || self.extent_indicators().iter().any(|i| i.fill.is_some())
+    }
+
     /// Whether it is a map frame that outlines more than one other frame (#3394).
     pub fn has_more_extents(&self) -> bool {
         matches!(self, ElementKind::MapFrame { more_extents, .. } if !more_extents.is_empty())
+    }
+
+    /// Whether a map frame leaves out its map's own graticule (#3261).
+    pub fn hides_graticule(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { hide_graticule: true, .. })
     }
 
     /// Whether it is a map frame that numbers its extent indicators (#3394).
@@ -1091,6 +1156,18 @@ impl ElementKind {
         matches!(self, ElementKind::Text { halo, .. } if halo.on)
     }
 
+    /// Whether this is a text with an outline or without a fill (#3459): an older reader would
+    /// draw it solid and save it again so.
+    pub fn text_uses_outline(&self) -> bool {
+        matches!(self, ElementKind::Text { outline, fill, .. } if outline.is_some() || *fill == TextFill::None)
+    }
+
+    /// Whether this is a text whose letters are hatched (#3459): an older reader would draw them
+    /// solid and save them again so.
+    pub fn text_uses_hatch(&self) -> bool {
+        matches!(self, ElementKind::Text { fill: TextFill::Hatch(_), .. })
+    }
+
     /// Its halo to change, when it is of a kind that takes one.
     pub(super) fn halo_mut(&mut self) -> Option<&mut TextHalo> {
         match self {
@@ -1098,27 +1175,44 @@ impl ElementKind {
             | ElementKind::ScaleBar { halo, .. }
             | ElementKind::NorthArrow { halo, .. }
             | ElementKind::Legend { halo, .. } => Some(halo),
-            ElementKind::MapFrame { grid: Some(g), .. } => Some(&mut g.halo),
             _ => None,
+        }
+    }
+
+    /// A map frame's grids, in drawing order; none for another kind.
+    pub fn grid_list(&self) -> impl Iterator<Item = &Grid> {
+        let (grid, rest) = match self {
+            ElementKind::MapFrame { grid, grids, .. } => (grid.as_ref(), grids.as_slice()),
+            _ => (None, &[][..]),
+        };
+        grid.into_iter().chain(rest)
+    }
+
+    /// Sets a map frame's grids: the first in `grid`, the others in `grids`.
+    pub fn set_grid_list(&mut self, list: Vec<Grid>) {
+        if let ElementKind::MapFrame { grid, grids, .. } = self {
+            let mut list = list.into_iter();
+            *grid = list.next();
+            *grids = list.collect();
         }
     }
 
     /// Whether this is a frame whose grid's halo isn't [`GRID_HALO`]: an older reader would
     /// draw its usual white border and save it again without.
     pub fn grid_uses_halo(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
+        self.grid_list().any(Grid::has_own_halo)
     }
 
     /// Whether this is a frame whose grid has a step across of its own (#4019): an older reader
     /// would draw one step both ways and save the grid again without it.
     pub fn grid_has_step_y(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.step_y.is_some())
+        self.grid_list().any(|g| g.step_y.is_some())
     }
 
     /// Whether this is a frame whose grid's labels are set outside it, drawn or off (#3847): an
     /// older reader would draw them inside and save it again without.
     pub fn grid_has_outside_position(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.label_position == LabelPosition::Outside)
+        self.grid_list().any(|g| g.label_position == LabelPosition::Outside)
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it
@@ -1131,6 +1225,12 @@ impl ElementKind {
     /// without and save it again without.
     pub fn north_arrow_uses_halo(&self) -> bool {
         matches!(self, ElementKind::NorthArrow { halo, .. } if halo.on)
+    }
+
+    /// Whether this is a north arrow drawn from an SVG (#4308): an older reader would draw the
+    /// arrow and save it again without the SVG.
+    pub fn north_arrow_uses_svg(&self) -> bool {
+        matches!(self, ElementKind::NorthArrow { svg: Some(_), .. })
     }
 
     /// Whether this is a scale bar with its halo on (#3633): an older reader would draw it
@@ -1157,6 +1257,12 @@ impl ElementKind {
     pub fn table_uses_rows(&self) -> bool {
         matches!(self, ElementKind::Table { sort, descending, selected_only, .. }
             if sort.is_some() || *descending || *selected_only)
+    }
+
+    /// Whether this is a table listing only what its frame shows (#3409): an older reader would
+    /// list every row and save it again without.
+    pub fn table_uses_in_frame(&self) -> bool {
+        matches!(self, ElementKind::Table { in_frame_only: true, .. })
     }
 
     /// Whether this is a colorbar with its labels sized or their decimals chosen (#3437): an
@@ -1232,7 +1338,9 @@ impl ElementKind {
     /// It holds a value and an index per feature with a number (16 bytes) ungrouped. Grouped, it
     /// holds a 48-byte tally and an index per value, with the value's name once: at most the
     /// group field's own text again when every feature has a value of its own; a number or a
-    /// yes/no value also has its key and index. Labels are read only for the bars drawn, except
+    /// yes/no value also has its key and index. That is bounded (#4191): past [`tally_limit`] bytes
+    /// for its values, their names, its stack's values and their pairs it reads no bars and says
+    /// [`ChartData::too_many_values`]. Labels are read only for the bars drawn, except
     /// sorted by label: then, while it sorts, a label and its lowercase copy are held for every
     /// bar not yet cut to its limit (every feature with a number, ungrouped), about the label
     /// field's own text twice over.
@@ -1283,6 +1391,27 @@ impl ElementKind {
         kept: Option<&[bool]>,
         colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
     ) -> Option<ChartData> {
+        self.chart_data_within(ds, kept, colour, None)
+    }
+
+    /// [`ElementKind::chart_data_with`] with the tally held to `tally_cap` bytes (#4191); `None` holds it
+    /// to [`tally_limit`], asked only once the tally passes [`TALLY_FLOOR`], so an ordinary chart,
+    /// drawn on every frame, never asks the system for its free memory. Grouped, past the cap the
+    /// read stops with no bars and [`ChartData::too_many_values`], rather than hold a tally in step
+    /// with the rows: the group values, the stack values and their pairs are measured as each row is
+    /// read, so it holds at most one row's more than the cap.
+    pub(super) fn chart_data_within(
+        &self,
+        ds: &rustgis_data::Dataset,
+        kept: Option<&[bool]>,
+        colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
+        tally_cap: Option<usize>,
+    ) -> Option<ChartData> {
+        let planned = std::cell::OnceCell::new();
+        let too_big = |bytes: usize| match tally_cap {
+            Some(cap) => bytes > cap,
+            None => bytes > TALLY_FLOOR && bytes > *planned.get_or_init(tally_limit),
+        };
         let ElementKind::Chart { field, label, group, statistic, order, bars, other, .. } = self else { return None };
         let fi = ds.field_index(field)?;
         let gi = match group {
@@ -1360,6 +1489,10 @@ impl ElementKind {
                         if let Some(shade) = shades.get_mut(at).filter(|s| !matches!(s, Shade::Mixed)) {
                             shade.add(colour(row));
                         }
+                    }
+                    // Past what memory gives the tally, no bars: the chart says so, never a cut tally.
+                    if too_big(tally_bytes(&index, &stacks, cells.len())) {
+                        return Some(ChartData { too_many_values: true, ..ChartData::default() });
                     }
                 }
                 if let Some((pair, cell)) = run.take() {
@@ -1520,6 +1653,7 @@ impl ElementKind {
             left_out,
             out_of_range,
             no_number,
+            too_many_values: false,
             title,
             colors,
             mixed,
