@@ -105,6 +105,10 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
 /// The point count in a tile's header.
 fn count_of(path: &Path) -> Result<u64> {
     crate::open_guard::check(path)?;
+    // Before the open: opening a named pipe waits for a writer, and Cancel can't end that.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(DataError::Format("not a file".into()));
+    }
     let mut head = Vec::with_capacity(375);
     std::fs::File::open(path)?.take(375).read_to_end(&mut head)?;
     Ok(crate::lidar::header(&head)?.count)
@@ -383,6 +387,16 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             assert!(read(&path, "bad", None).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_tile_that_isnt_a_regular_file_is_not_opened() {
+        let dir = Dir::new("not-a-file");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        std::fs::create_dir(dir.0.join("tiles").join("folder.las")).unwrap();
+        let cloud = read(&dir.list(&["../tiles/a.las", "../tiles/folder.las"]), "area", None).unwrap();
+        let said = losses(&cloud);
+        assert!(said.len() == 1 && said[0].1.contains("folder.las (not a file)"), "{said:?}");
     }
 
     #[test]
