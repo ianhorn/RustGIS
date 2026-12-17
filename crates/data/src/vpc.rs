@@ -117,7 +117,7 @@ fn header_of(path: &Path) -> Result<(u64, bool)> {
     let mut head = Vec::with_capacity(375);
     std::fs::File::open(path)?.take(375).read_to_end(&mut head)?;
     let h = crate::lidar::header(&head)?;
-    Ok((h.count, matches!(h.format, 2 | 3 | 5 | 7 | 8 | 10)))
+    Ok((h.count, crate::lidar::has_colour(h.format)))
 }
 
 /// One kind of notice the tiles gave: the first tile's, and how many tiles gave it.
@@ -193,6 +193,9 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
     let mut first: Option<(String, Option<Crs>)> = None;
     let mut held = None;
     let (mut counted, mut read_tiles, mut sampled) = (0u64, 0usize, false);
+    // The brightest colour value over every tile read: whether the list's colours are 8-bit is
+    // decided once, so one tile isn't scaled differently from the others.
+    let mut brightest = 0u16;
     let tile_count = readable.len();
     crate::progress::begin(tile_count);
     for (tile, count) in readable {
@@ -231,6 +234,7 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
         counted = counted.saturating_add(cloud.count);
         read_tiles += 1;
         sampled |= cloud.count > cap as u64;
+        brightest = brightest.max(cloud.brightest);
         report.skipped += cloud.report.skipped;
         for note in cloud.report.messages {
             keep(&mut said, &tile.name, note);
@@ -260,6 +264,22 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
     if read_tiles == 0 {
         let why = left.first().map_or_else(|| "it lists no tiles".to_string(), |l| format!("{}: {}", l.name, l.why));
         return Err(bad(name, format!("none of its tiles can be read ({why})")));
+    }
+
+    // LAS colours are 16-bit by the standard, but some writers store 8-bit values: as for one
+    // file, a list whose colours never pass 255 is taken as 8-bit.
+    if has_rgb && brightest > 255 {
+        let first = width - 3;
+        for row in 0..shown {
+            if row.is_multiple_of(4096) {
+                crate::progress::check()?;
+            }
+            for field in first..width {
+                if let Value::Int(v) = *ds.features.value(row, field) {
+                    ds.features.set_value(row, field, Value::Int(v >> 8));
+                }
+            }
+        }
     }
 
     if let Some((crs, held_in)) = held {
@@ -293,7 +313,7 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
     }
     // The tiles left out count too, so a partial cloud is never taken as read whole.
     let count = left.iter().fold(counted, |sum, l| sum.saturating_add(l.points));
-    Ok(Cloud { ds, report, count, places, stated: first.and_then(|(_, stated)| stated) })
+    Ok(Cloud { ds, report, count, places, stated: first.and_then(|(_, stated)| stated), brightest })
 }
 
 #[cfg(test)]
@@ -430,6 +450,31 @@ mod tests {
         // Without the tiles' folder protected, the same run reads them.
         let open = crate::open_guard::Guard::new(vec![dir.0.join("elsewhere")], std::slice::from_ref(&list), "run it yourself");
         assert!(crate::open_guard::with_guard(Some(open), || read(&list, "area", None)).is_ok());
+    }
+
+    /// Whether colours are 8-bit is decided once for the list: a dark tile beside a 16-bit one is
+    /// scaled as that one is, not taken as 8-bit on its own; and a tile without colours has none.
+    #[test]
+    fn colours_are_scaled_once_for_the_whole_list() {
+        let dir = Dir::new("colours");
+        // 16-bit colours (65280, 32768, 0) as the test writer gives them.
+        dir.tile("bright.las", &[(1.0, 2.0, 3.0, 2)], 2);
+        // Colours that never pass 255, in the same format.
+        let mut dark = las(2, 2, &[(4.0, 5.0, 6.0, 2)], None);
+        dark[227 + 20..227 + 26].copy_from_slice(&[200, 0, 100, 0, 50, 0]);
+        std::fs::write(dir.0.join("tiles").join("dark.las"), dark).unwrap();
+        dir.tile("plain.las", &[(7.0, 8.0, 9.0, 2)], 0);
+        let colours = |cloud: &Cloud, row: usize| {
+            let at = cloud.ds.field_index("red").unwrap();
+            (at..at + 3).map(|f| cloud.ds.features.value(row, f).clone()).collect::<Vec<_>>()
+        };
+        let both = read(&dir.list(&["../tiles/bright.las", "../tiles/dark.las", "../tiles/plain.las"]), "area", None).unwrap();
+        assert_eq!(colours(&both, 0), [Value::Int(255), Value::Int(128), Value::Int(0)]);
+        assert_eq!(colours(&both, 1), [Value::Int(0), Value::Int(0), Value::Int(0)]);
+        assert_eq!(colours(&both, 2), [Value::Null, Value::Null, Value::Null]);
+        // By itself the dark tile's colours are 8-bit, kept as they are.
+        let alone = read(&dir.list(&["../tiles/dark.las"]), "area", None).unwrap();
+        assert_eq!(colours(&alone, 0), [Value::Int(200), Value::Int(100), Value::Int(50)]);
     }
 
     #[test]

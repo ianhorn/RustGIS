@@ -28,6 +28,11 @@ pub fn is_lidar_name(name: &str) -> bool {
     l.ends_with(".las") || l.ends_with(".laz")
 }
 
+/// Whether a point format's records hold colours.
+pub(crate) fn has_colour(format: u8) -> bool {
+    matches!(format, 2 | 3 | 5 | 7 | 8 | 10)
+}
+
 /// Whether bytes start a LAS or LAZ file.
 pub fn looks_like_las(bytes: &[u8]) -> bool {
     bytes.starts_with(b"LASF")
@@ -237,7 +242,7 @@ fn point(h: &Header, rec: &[u8]) -> Option<Point> {
 /// in longitude/latitude are kept too, and said. Refuses files over [`MAX_POINTS`] or missing
 /// records; points with a coordinate that isn't a number are counted skips.
 pub fn read<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>) -> Result<(Dataset, ReadReport)> {
-    let Cloud { ds, report, count, .. } = read_points(r, name, crs, false, MAX_POINTS, true)?;
+    let Cloud { ds, report, count, .. } = read_points(r, name, crs, false, MAX_POINTS, false)?;
     let read = (ds.features.len() as u64).saturating_add(report.skipped as u64);
     if read < count {
         return Err(DataError::Format(format!(
@@ -258,27 +263,32 @@ pub(crate) struct Cloud {
     pub(crate) places: Option<Vec<Coord>>,
     /// The coordinate system the file gave, or the override: what a list of tiles compares.
     pub(crate) stated: Option<Crs>,
+    /// The brightest colour value read (0 without colours). A tile of a list keeps its colours as
+    /// the file holds them, and the list decides from every tile's whether they are 8-bit.
+    pub(crate) brightest: u16,
 }
 
 /// Reads a display sample, retaining the header's original point count for whole-read checks.
 pub(crate) fn read_sample<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>) -> Result<Cloud> {
-    read_points(r, name, crs, true, MAX_POINTS, true)
+    read_points(r, name, crs, true, MAX_POINTS, false)
 }
 
 /// A display sample of one tile of a list: at most `cap` points, with no notice of the sampling,
-/// which the list says once for all its tiles.
+/// which the list says once for all its tiles, and its colours as the file holds them, which the
+/// list scales once for all its tiles ([`Cloud::brightest`]).
 pub(crate) fn read_tile<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>, cap: usize) -> Result<Cloud> {
-    read_points(r, name, crs, true, cap.clamp(1, MAX_POINTS), false)
+    read_points(r, name, crs, true, cap.clamp(1, MAX_POINTS), true)
 }
 
-/// Shared decoder; only a display read may sample an oversized cloud.
+/// Shared decoder; only a display read may sample an oversized cloud. A tile of a list
+/// (`of_a_list`) doesn't say its sampling or scale its colours: the list does both once.
 fn read_points<R: Read + Seek + Send + Sync>(
     mut r: R,
     name: &str,
     crs: Option<Crs>,
     sample: bool,
     cap: usize,
-    say_sample: bool,
+    of_a_list: bool,
 ) -> Result<Cloud> {
     let mut head = vec![0u8; 375];
     r.seek(SeekFrom::Start(0))?;
@@ -346,7 +356,7 @@ fn read_points<R: Read + Seek + Send + Sync>(
         ));
     }
 
-    let has_rgb = matches!(h.format, 2 | 3 | 5 | 7 | 8 | 10);
+    let has_rgb = has_colour(h.format);
     let mut fields = vec![
         Field::new("z", FieldType::Double),
         Field::new("intensity", FieldType::Integer),
@@ -365,7 +375,7 @@ fn read_points<R: Read + Seek + Send + Sync>(
         ds.held_in = crs.unwrap_or(Crs::LonLat);
     }
     if total == 0 {
-        return Ok(Cloud { ds, report, count: total, places: None, stated: crs });
+        return Ok(Cloud { ds, report, count: total, places: None, stated: crs, brightest: 0 });
     }
     // A LAZ file is decompressed point by point: past MAX_DECOMPRESSED only its first points are
     // read (and sampled), with a notice.
@@ -430,7 +440,7 @@ fn read_points<R: Read + Seek + Send + Sync>(
             i += stride;
         }
     }
-    if stride > 1 && say_sample {
+    if stride > 1 && !of_a_list {
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedOverLimit,
             format!("{name}: {} of its {total} points are shown, evenly spread", points.len()),
@@ -438,8 +448,8 @@ fn read_points<R: Read + Seek + Send + Sync>(
     }
     // LAS colours are 16-bit by the standard, but some writers store 8-bit values: a file whose
     // colours never pass 255 (over every point read) is taken as 8-bit. A 16-bit file that dark
-    // throughout can't be told apart, and shows dark either way.
-    let wide = brightest > 255;
+    // throughout can't be told apart, and shows dark either way. A list's tiles are scaled together.
+    let wide = !of_a_list && brightest > 255;
     // Kept as the file holds them, held in its system when RustGIS converts it (#2032 C2f-4b).
     // Each point is converted once to be checked: one with no place in longitude/latitude is
     // kept too and counted, and a sample keeps the places for its reads to test.
@@ -495,7 +505,7 @@ fn read_points<R: Read + Seek + Send + Sync>(
             .messages
             .extend(notes.chain(crate::io::beyond_lonlat_note(what, beyond, c).map(crate::loss::Note::from)).map(|m| m.prefixed(name)));
     }
-    Ok(Cloud { ds, report, count: total, places, stated: crs })
+    Ok(Cloud { ds, report, count: total, places, stated: crs, brightest })
 }
 
 fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
