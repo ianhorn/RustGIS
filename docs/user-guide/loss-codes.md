@@ -120,6 +120,14 @@ Cells of a raster inside the area asked for were left out, because they could no
 
 **What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For an interpolation, give a cell size that divides the latitudes asked for, or, near a pole, a `crs` that holds it, such as a polar stereographic one.
 
+### `dropped.overlap` { #dropped.overlap }
+
+Tiles of a raster mosaic overlap and hold different values there. The mosaic shows the first tile listed, so the later tiles' values in those cells were left out.
+
+**Where you see it:** Add Raster Mosaic (`stac.addMosaic`), and **Download as mosaic** in the STAC Search pane. The notice gives how many values differed, at the detail the mosaic was read at.
+
+**What to do:** Put the tile to show first in the list, or clip the tiles so they don't overlap.
+
 ### `dropped.outside-input` { #dropped.outside-input }
 
 Cells of a raster were left without a value in a result because they lie outside another raster the result combines them with, so there was nothing to combine them with there.
@@ -130,11 +138,11 @@ Cells of a raster were left without a value in a result because they lie outside
 
 ### `dropped.calculation-result` { #dropped.calculation-result }
 
-A calculation gave no result for some rows, so the field was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.
+A calculation gave no result for some rows, or for some points of an elevation profile, so the field or the elevation was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a profile's point may be off its raster or on no-data.
 
-**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Dissolve on lines, for repeated pieces it can't measure; Profile Along Selected Lines; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
+**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Dissolve on lines, for repeated pieces it can't measure; an elevation profile (`profile.*`) with points off the raster or on no-data, which its minimum, maximum, gain and loss leave out; Profile Along Selected Lines, for lines it can't place; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
 
-**What to do:** Check the rows the notice names (or its expression, for a calculated field).
+**What to do:** Check the rows the notice names (or its expression, for a calculated field). For an elevation profile, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data).
 
 ### `dropped.zm` { #dropped.zm }
 
@@ -162,6 +170,14 @@ A coordinate system's name or definition could not be written with the data, so 
 
 A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: its coordinates are already longitude/latitude, and it is placed right. Leave it in WGS 84 rather than use Define Projection, which would read those degrees as the asked system's units and move it. To have it in another system RustGIS knows, export it with `share.exportLayer` and that `crs`, to a format that keeps a system (GeoPackage, Shapefile), which converts it.
 
+### `dropped.vertical-crs` { #dropped.vertical-crs }
+
+A coordinate system gives a vertical system for heights that RustGIS does not keep, so heights are read as they are, without it.
+
+**Where you see it:** reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, without a compound system around the two; publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced. An edit published in the file's own system keeps its `.prj` as it is.
+
+**What to do:** Nothing changes in x and y. Where heights matter, note the vertical system the file names, and compare heights only with data in the same one.
+
 ### `dropped.epoch` { #dropped.epoch }
 
 The date the coordinates are valid at (the coordinate epoch) was not kept, so positions are read as if the coordinate system did not change over time.
@@ -174,7 +190,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON `"features"` member.
 
-**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
+**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -182,7 +198,7 @@ Whole features, rows or items were left out because they could not be read, are 
 
 A feature's geometry could not be read or written, or its place can't be given in longitude and latitude. The feature was kept without its place, the place was left out, or the place was kept as the file holds it and doesn't draw.
 
-**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging or Kernel Density; reading data in a coordinate system that cannot give some of its places in longitude and latitude (a File Geodatabase, GML, DXF, LandXML, MapInfo, Shapefile, GeoJSON, LiDAR, CityGML, CityJSON or feature service layer, or any other layer read whole), or Reproject Vector's output.
+**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; reading a GeoParquet with a feature of several parts, of which only those that can be read, of one type (points, lines or polygons), are kept; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging or Kernel Density; reading data in a coordinate system that cannot give some of its places in longitude and latitude (a File Geodatabase, GML, DXF, LandXML, MapInfo, Shapefile, GeoJSON, LiDAR, CityGML, CityJSON or feature service layer, or any other layer read whole), or Reproject Vector's output.
 
 **What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
 
@@ -202,6 +218,14 @@ A raster's colour table was not kept: its colour indexes were resampled as grey 
 raster with a colour table, held or read in place from its file.
 
 **What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.
+
+### `dropped.class-names` { #dropped.class-names }
+
+A raster's class names were not kept because resampling can mix the values they describe.
+
+**Where you see it:** georeferencing or projecting a raster with bilinear, cubic or average resampling.
+
+**What to do:** Use nearest-neighbour or mode resampling to keep class names, or set the class names again on the resampled values.
 
 ### `dropped.transparency-mask` { #dropped.transparency-mask }
 
@@ -229,6 +253,11 @@ Opening a project or importing a map, layer, group or style also reports line st
 16 held in each stack, including class-specific stacks.
 
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
+
+For a label expression dropped while opening a project, or importing a map, layer or style file, shorten it to
+10,000 characters or fewer, or cut its list to at most four entries. One way is to split it across label classes
+whose clauses take different features; hide the Default class or give it a clause too, since it otherwise takes
+every feature.
 
 ### `dropped.glyph` { #dropped.glyph }
 
@@ -495,6 +524,14 @@ text expression) while a class's line fields can't be read.
 **What to do:** Convert the layer again in a coordinate system that can give longitude and
 latitude, or draw the line yourself; for a saved setting, convert the layer's labels again.
 
+### `dropped.label-priority` { #dropped.label-priority }
+
+A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but can give labels no number: its fields are gone or hold dates when a project is opened, labels are turned on or the layer's source gives other fields, or a refreshed service gives text in them. Labels it gives no number come after any it gives one.
+
+**Where you see it:** deleting a field (`edit.deleteField`) that a label class's priority reads; or applying a saved style (`style.apply`) or pasting symbology onto a layer that can't rank by its priority (with the copied labels on, a paste whose priority doesn't read there is refused instead). Opening a project, importing maps or adding a layer file whose layer lacks the priority's field keeps the priority and says so, as do turning labels on, refreshing a service, replacing a GeoPackage table's contents, and reading a source that gives dates in what was a text field: it ranks again when the field gives numbers again.
+
+**What to do:** Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.
+
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
 Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped: No Fill was turned off by a change that gives the layer new fills or symbols (a new symbology, a style applied, symbology pasted, or the fills edited), so what it hid no longer matches.
@@ -532,6 +569,14 @@ RustGIS reads, such as a fitness device's heart rate and cadence in `extensions`
 with details of their own (a route is read as a line, without its points' names or times).
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
+
+### `dropped.elevation-tiles` { #dropped.elevation-tiles }
+
+Elevation tiles that were asked for couldn't be read or were not heights, or held pixels that were not opaque, so their cells have no value in the elevation raster made from them.
+
+**Where you see it:** Elevation From Tiles (`raster.elevationFromTiles`), when a tile of the box fails (a server that errors or has none there), doesn't arrive within two minutes, isn't a square image of 16 to 1,024 cells a side matching the first valid tile, or holds pixels that are not opaque. One notice carries the tile count, the non-opaque cell count, or both, and the affected cells have no value. The command checks dimensions and opacity only (not whether an opaque tile's colours encode elevation), so check the tiles address and encoding. Where no tile can be read, or no output cell holds a height, the command stops with an error instead.
+
+**What to do:** Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles.
 
 ## Changed
 
@@ -664,6 +709,14 @@ Positions were moved to fit the coordinate system they were written in, for exam
 
 **What to do:** Export in a coordinate system that holds the positions, such as WGS 84.
 
+### `changed.elevation-box` { #changed.elevation-box }
+
+The box asked for reached past the area elevation tiles cover (longitudes within 180 degrees, latitudes within 85.05 degrees), so the elevation raster was made for the part of it inside that area.
+
+**Where you see it:** Elevation From Tiles (`raster.elevationFromTiles`), when the box (or the view, by default) reaches past 85.05 degrees north or south, or past 180 degrees east or west. The notice says the box was cut there.
+
+**What to do:** Ask for a box inside the area the tiles cover; elevation tiles have none beyond it.
+
 ### `changed.label-field` { #changed.label-field }
 
 A label class of a saved style applied to a layer named a field the layer doesn't have, so it labels another of the layer's fields: the Default class keeps the layer's own label field, and another class takes the Default class's field (or the first field that looks like a name).
@@ -686,7 +739,7 @@ Approximated means data was kept as a close stand-in for the original.
 
 A datum RustGIS does not shift was treated as WGS 84, so places may be a little off.
 
-**Where you see it:** reading DTED rasters; exporting a layer that is not in WGS 84 to a format that holds only longitude and latitude.
+**Where you see it:** reading DTED rasters; exporting a layer that is not in WGS 84 to a format that holds only longitude and latitude; running GeoLibre's Reproject Vector on a file named by its path, where the runner leaves the datum shift out, or another of its tools on a file whose system has no EPSG code and that RustGIS can't read from it (run it on the file's map layer instead).
 
 **What to do:** On reading, give the coordinate system with a known transformation to WGS 84; on export, export in the layer's own coordinate system.
 
@@ -716,11 +769,11 @@ A multipatch was drawn flat instead of as its 3D faces: as its footprint, with i
 
 ### `approximated.overview` { #approximated.overview }
 
-A raster's overview values were used instead of full-resolution samples.
+A raster's overview values were used instead of full-resolution samples, including for a georeference or projection warp.
 
-**Where you see it:** reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview; an elevation profile (`profile.*`) of a raster read in place, read in the app's window from the overview the layer holds; a line of sight (`analysis.lineOfSight`) of a raster read in place, where the app couldn't read its file first (a desktop script's line, the Assistant, or an agent attached to the app); either one where the raster's file isn't there now, or where the line crosses 180° or lies at or past a world raster's edge, read from the overview the layer holds, or read from a coarser level of the file when the part under the line is more than a run holds. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
+**Where you see it:** georeferencing or projecting a raster from a held overview; reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview; an elevation profile (`profile.*`) of a raster read in place, read in the app's window from the overview the layer holds; a line of sight (`analysis.lineOfSight`) of a raster read in place, where the app couldn't read its file first (a desktop script's line, the Assistant, or an agent attached to the app); either one where the raster's file isn't there now, or where the line crosses 180° or lies at or past a world raster's edge, read from the overview the layer holds, or read from a coarser level of the file when the part under the line is more than a run holds. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
 
-**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter. To read the raster's file, run a profile through `rustgis-cli mcp` (not attached to the app) or a script outside the app, and a line of sight there or from the Workflows pane. A profile over a part too large can be read as shorter lines. A line of sight can't be split, which moves its observer or target; a viewshed from the same observer (`analysis.viewshed`) can check a target on the ground, but it can read a coarser level of a large file too, where it can miss ground narrower than a cell of that level, and it doesn't cross the east–west edge of a raster round the whole Earth.
+**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter. Before georeferencing or projecting, load the full-resolution raster when full-resolution values matter. To read the raster's file, run a profile through `rustgis-cli mcp` (not attached to the app) or a script outside the app, and a line of sight there or from the Workflows pane. A profile over a part too large can be read as shorter lines. A line of sight can't be split, which moves its observer or target; a viewshed from the same observer (`analysis.viewshed`) can check a target on the ground, but it can read a coarser level of a large file too, where it can miss ground narrower than a cell of that level, and it doesn't cross the east–west edge of a raster round the whole Earth.
 
 ### `approximated.feature-sample` { #approximated.feature-sample }
 
@@ -742,13 +795,21 @@ Symbol levels were drawn less strictly than set: part of a layer was drawn a fea
 
 **What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest; for a symbol's outlines left out, draw them as a line layer of the polygons' outlines.
 
+### `approximated.polygons-inverted` { #approximated.polygons-inverted }
+
+A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying. An imported style's inverted polygon renderer was left out where the layer can't take it: on a layer of lines or points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.
+
+**Where you see it:** drawing a map or exporting it with **Fill outside** on (`layer.invertPolygons`) for a layer read in place from its file, styled feature by feature, extruded or with too many vertices in view, or on the globe. Also importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`) whose inverted polygon renderer the layer can't draw so.
+
+**What to do:** Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features. Apply a style with an inverted polygon renderer to a polygon layer, with a renderer inside it.
+
 ### `approximated.merged-features` { #approximated.merged-features }
 
-A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging.
+A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging. An imported style's merged feature renderer was left out where the layer can't take it: on a layer of points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.
 
-**Where you see it:** drawing a map or exporting it with **Merge features** on (`layer.mergeFeatures`) for a layer read in place from its file, styled feature by feature, extruded or too large to merge, or on the globe.
+**Where you see it:** drawing a map or exporting it with **Merge features** on (`layer.mergeFeatures`) for a layer read in place from its file, styled feature by feature, extruded or too large to merge, or on the globe. Also importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`) whose merged feature renderer the layer can't draw so.
 
-**What to do:** Load the whole layer (Load All Features, `layer.loadAll`) to merge its features; on the globe, switch to a flat map to see them merged; style the layer by class, not feature by feature, and without extrusion; filter or clip a layer too large to merge to fewer features.
+**What to do:** Load the whole layer (Load All Features, `layer.loadAll`) to merge its features; on the globe, switch to a flat map to see them merged; style the layer by class, not feature by feature, and without extrusion; filter or clip a layer too large to merge to fewer features. Apply a style with a merged feature renderer to a line or polygon layer, with a renderer inside it.
 
 ### `approximated.style-effect` { #approximated.style-effect }
 
@@ -792,11 +853,11 @@ A page was drawn at a lower resolution than asked, because a page holds at most 
 
 ### `approximated.sight-line` { #approximated.sight-line }
 
-A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.
+A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed; or it found no ground under part of the line, off the elevation raster or on no-data, and counted it as hidden.
 
-**Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid as its points run, or one on a grid whose scale changes so much along it (Web Mercator toward a pole) that its 10,000 points are more than a cell apart where its cells are smallest, or one part of which has no place in the raster's coordinate system (read as hidden, the points along it unmeasured). The notice gives the line's length for each point read; for a grid whose scale changes along the line, how many cells apart the points are at most; or, for a line partly outside the raster's coordinate system, how many points were read.
+**Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid as its points run, or one on a grid whose scale changes so much along it (Web Mercator toward a pole) that its 10,000 points are more than a cell apart where its cells are smallest, or one part of which has no place in the raster's coordinate system (read as hidden, the points along it unmeasured), or one part of which is off the raster or on no-data (read as hidden). The notice gives the line's length for each point read; for a grid whose scale changes along the line, how many cells apart the points are at most; for a line partly outside the raster's coordinate system, how many points were read and how many of them have no ground; or, for one partly off the raster or on no-data, how many of its points have no ground.
 
-**What to do:** For a target on the ground (`targetHeight` 0), check it with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray; a viewshed sees only the ground, so it can't check a raised target. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line.
+**What to do:** For a target on the ground (`targetHeight` 0), check it with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray; a viewshed sees only the ground, so it can't check a raised target. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, or is off the raster or on no-data, use an elevation raster whose coordinate system, extent and data cover the whole line.
 
 ### `approximated.overlay-share` { #approximated.overlay-share }
 
@@ -826,9 +887,17 @@ A terrain result measured a Mercator elevation model's cells as they are stored,
 
 A raster on another grid or coordinate system was resampled onto the output grid so its cells could be combined with the primary raster.
 
-**Where you see it:** Band Math (`raster.function` with `"function": "bandMath"`) when an expression quotes another raster layer (`'cover'`, `'cover'.b2`) whose grid or coordinate system differs from the primary `layer`. One notice names each resampled layer, the primary raster and the resampling method used (`nearest` by default for integer rasters, `bilinear` otherwise, or the explicit `resampling` parameter). Layers already on the same grid get no notice. Change Detection (`raster.change`) says it when the second raster (`after`) is on another grid than the first (`before`); it takes each cell's nearest cell and has no `resampling` parameter, so project the second raster onto the first one's grid (`raster.project` with `grid`) to choose the method. A whole-number raster with no no-data value gets 0, a value, in the cells of that grid it doesn't cover, and Change Detection then compares those zeros without counting them as outside it: clip the first raster to the area both cover instead.
+**Where you see it:** Band Math (`raster.function` with `"function": "bandMath"`, or a `bandMath` step in `raster.functionChain`) when an expression quotes another raster layer or earlier step `id` (`'cover'`, `'cover'.b2`) whose grid or coordinate system differs from the step's input grid. One notice names each resampled raster, the target grid and the resampling method used (`nearest` by default for integer rasters, `bilinear` otherwise, or the explicit `resampling` parameter). Inputs already on the same grid get no notice. Change Detection (`raster.change`) says it when the second raster (`after`) is on another grid than the first (`before`); it takes each cell's nearest cell and has no `resampling` parameter, so project the second raster onto the first one's grid (`raster.project` with `grid`) to choose the method. A whole-number raster with no no-data value gets 0, a value, in the cells of that grid it doesn't cover, and Change Detection then compares those zeros without counting them as outside it: clip the first raster to the area both cover instead.
 
 **What to do:** Project the raster onto the output grid beforehand (`raster.project` with `grid`), or pass `resampling` to choose how it is sampled.
+
+### `approximated.map-projection` { #approximated.map-projection }
+
+The map couldn't take a coordinate system as its projection, such as a QGIS project's custom system that no EPSG or ESRI code names or a geographic system on another datum or prime meridian, so it is drawn in Web Mercator or in Equirectangular (plate carrée) on WGS 84 instead; the layers keep their own systems.
+
+**Where you see it:** Import QGIS Project (`project.importQgis`) when the project's coordinate system is a custom definition (a `USER:…` code with embedded WKT or PROJ) that no EPSG or ESRI code names, one RustGIS can't read or draw a map in, or a geographic system on a datum other than WGS 84 or a prime meridian other than Greenwich (drawn in Equirectangular on WGS 84, with longitudes taken as from Greenwich when the meridian differs). Layers whose files have no coordinate system of their own still take the definition embedded for them.
+
+**What to do:** Set the map's projection yourself (map.projection) to an EPSG or ESRI code for the system, or for one near it.
 
 ### `approximated.staging-scale` { #approximated.staging-scale }
 
@@ -840,9 +909,9 @@ A GeoLibre tool's vector layers were staged in one UTM zone though they reach fa
 
 ### `approximated.style` { #approximated.style }
 
-A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.
+A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style, or labels whose priority the style leaves out.
 
-**Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values.
+**Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values; or one whose label classes have a priority field, which the style doesn't hold.
 
 **What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
 
@@ -890,7 +959,8 @@ such pages are.
 
 Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows. Or crowded names were left out before every way to break them into lines was tried, as that took more work than one drawing allows.
 
-**Where you see it:** a drawing or export of a map whose label class has `repel` set. One notice
+**Where you see it:** a drawing or export of a map whose label class has `repel` set (Labeling pane ›
+Position › **Move crowded labels apart**). One notice
 names each layer whose labels along a line, turned, curved, moved by hand, all shown or with
 duplicates removed weren't moved apart; another counts the crowded labels past the first 300 of a
 drawing; a third counts the crowded labels left when moving them apart took more work than one
@@ -921,7 +991,9 @@ data.
 
 The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).
 
-**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, PostGIS or SQL Server data, Zarr stores, GrADS grids and point-cloud files.
+The output of a GeoLibre tool is taken to be in the coordinate system of the tool's input instead, where that is known.
+
+**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, the output of a GeoLibre tool, PostGIS or SQL Server data, Zarr stores, GrADS grids and point-cloud files.
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
 

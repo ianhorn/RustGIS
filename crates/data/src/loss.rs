@@ -149,6 +149,12 @@ loss_codes! {
         "Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.",
         "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster."
     ),
+    DroppedOverlap => (
+        "dropped.overlap",
+        Dropped,
+        "Tiles of a raster mosaic overlap and hold different values there. The mosaic shows the first tile listed, so the later tiles' values in those cells were left out.",
+        "Put the tile to show first in the list, or clip the tiles so they don't overlap."
+    ),
     DroppedOutsideInput => (
         "dropped.outside-input",
         Dropped,
@@ -158,8 +164,8 @@ loss_codes! {
     DroppedCalculationResult => (
         "dropped.calculation-result",
         Dropped,
-        "A calculation gave no result for some rows, so the field was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.",
-        "Check the rows the notice names (or its expression, for a calculated field)."
+        "A calculation gave no result for some rows, or for some points of an elevation profile, so the field or the elevation was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a profile's point may be off its raster or on no-data.",
+        "Check the rows the notice names (or its expression, for a calculated field). For an elevation profile, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data)."
     ),
     DroppedZm => (
         "dropped.zm",
@@ -178,6 +184,12 @@ loss_codes! {
         Dropped,
         "A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.",
         "On reading, give the coordinate system in a form RustGIS reads (\"crs\" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name."
+    ),
+    DroppedVerticalCrs => (
+        "dropped.vertical-crs",
+        Dropped,
+        "A coordinate system gives a vertical system for heights that RustGIS does not keep, so heights are read as they are, without it.",
+        "Nothing changes in x and y. Where heights matter, note the vertical system the file names, and compare heights only with data in the same one."
     ),
     ChangedStaleSidecar => (
         "changed.stale-sidecar",
@@ -341,6 +353,12 @@ loss_codes! {
         "A callout's line back to its feature was left out: Convert To Annotation could not give the feature's point in longitude and latitude, a saved callout line setting of a label class did not read when a project was opened, the fields its lines start at were deleted or are missing from the layer a style was put on, or a layer no longer gives them as numbers (a service refreshed, a source replaced, a project opened or a layer file added). The label is drawn without that line.",
         "Convert the layer again in a coordinate system that can give longitude and latitude, or draw the line yourself; for a saved setting, convert the layer's labels again.",
     ),
+    DroppedLabelPriority => (
+        "dropped.label-priority",
+        Dropped,
+        "A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but can give labels no number: its fields are gone or hold dates when a project is opened, labels are turned on or the layer's source gives other fields, or a refreshed service gives text in them. Labels it gives no number come after any it gives one.",
+        "Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.",
+    ),
     DroppedHiddenFill => (
         "dropped.hidden-fill",
         Dropped,
@@ -364,6 +382,18 @@ loss_codes! {
         Dropped,
         "A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.",
         "Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.",
+    ),
+    DroppedClassNames => (
+        "dropped.class-names",
+        Dropped,
+        "A raster's class names were not kept because resampling can mix the values they describe.",
+        "Use nearest-neighbour or mode resampling to keep class names, or set the class names again on the resampled values.",
+    ),
+    DroppedElevationTiles => (
+        "dropped.elevation-tiles",
+        Dropped,
+        "Elevation tiles that were asked for couldn't be read or were not heights, or held pixels that were not opaque, so their cells have no value in the elevation raster made from them.",
+        "Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles."
     ),
     ChangedRepaired => (
         "changed.repaired",
@@ -449,6 +479,12 @@ loss_codes! {
         "Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.",
         "Export in a coordinate system that holds the positions, such as WGS 84."
     ),
+    ChangedElevationBox => (
+        "changed.elevation-box",
+        Changed,
+        "The box asked for reached past the area elevation tiles cover (longitudes within 180 degrees, latitudes within 85.05 degrees), so the elevation raster was made for the part of it inside that area.",
+        "Ask for a box inside the area the tiles cover; elevation tiles have none beyond it."
+    ),
     ChangedLabelField => (
         "changed.label-field",
         Changed,
@@ -500,8 +536,8 @@ loss_codes! {
     ApproximatedOverview => (
         "approximated.overview",
         Approximated,
-        "A raster's overview values were used instead of full-resolution samples.",
-        "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter."
+        "A raster's overview values were used instead of full-resolution samples, including for a georeference or projection warp.",
+        "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter. Before georeferencing or projecting, load the full-resolution raster when full-resolution values matter."
     ),
     ApproximatedFeatureSample => (
         "approximated.feature-sample",
@@ -521,11 +557,17 @@ loss_codes! {
         "Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, a symbol's polygon outlines at different levels drawn as its last one, at its level, the ones under it left out, outlines at different levels among a renderer's classes drawn at one, a lone marker drawn at level 0, a saved fill or outline level that isn't a whole number from 0 to 255 read as the nearest one, or as none: a fill at its place in the stack, an outline with its feature's top fill), so where features overlap, one feature's lower marks, strokes or fills may cover another's upper ones.",
         "Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest; for a symbol's outlines left out, draw them as a line layer of the polygons' outlines."
     ),
+    ApproximatedPolygonsInverted => (
+        "approximated.polygons-inverted",
+        Approximated,
+        "A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying. An imported style's inverted polygon renderer was left out where the layer can't take it: on a layer of lines or points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.",
+        "Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features. Apply a style with an inverted polygon renderer to a polygon layer, with a renderer inside it.",
+    ),
     ApproximatedMergedFeatures => (
         "approximated.merged-features",
         Approximated,
-        "A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging.",
-        "Load the whole layer (Load All Features, `layer.loadAll`) to merge its features; on the globe, switch to a flat map to see them merged; style the layer by class, not feature by feature, and without extrusion; filter or clip a layer too large to merge to fewer features.",
+        "A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging. An imported style's merged feature renderer was left out where the layer can't take it: on a layer of points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.",
+        "Load the whole layer (Load All Features, `layer.loadAll`) to merge its features; on the globe, switch to a flat map to see them merged; style the layer by class, not feature by feature, and without extrusion; filter or clip a layer too large to merge to fewer features. Apply a style with a merged feature renderer to a line or polygon layer, with a renderer inside it.",
     ),
     ApproximatedStyleEffect => (
         "approximated.style-effect",
@@ -560,8 +602,8 @@ loss_codes! {
     ApproximatedSightLine => (
         "approximated.sight-line",
         Approximated,
-        "A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.",
-        "For a target on the ground (`targetHeight` 0), check it with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray; a viewshed sees only the ground, so it can't check a raised target. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line."
+        "A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed; or it found no ground under part of the line, off the elevation raster or on no-data, and counted it as hidden.",
+        "For a target on the ground (`targetHeight` 0), check it with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray; a viewshed sees only the ground, so it can't check a raised target. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, or is off the raster or on no-data, use an elevation raster whose coordinate system, extent and data cover the whole line."
     ),
     ApproximatedLineOverlap => (
         "approximated.line-overlap",
@@ -580,6 +622,12 @@ loss_codes! {
         Approximated,
         "A raster on another grid or coordinate system was resampled onto the output grid so its cells could be combined with the primary raster.",
         "Project the raster onto the output grid beforehand (`raster.project` with `grid`), or pass `resampling` to choose how it is sampled."
+    ),
+    ApproximatedMapProjection => (
+        "approximated.map-projection",
+        Approximated,
+        "The map couldn't take a coordinate system as its projection, such as a QGIS project's custom system that no EPSG or ESRI code names or a geographic system on another datum or prime meridian, so it is drawn in Web Mercator or in Equirectangular (plate carrée) on WGS 84 instead; the layers keep their own systems.",
+        "Set the map's projection yourself (map.projection) to an EPSG or ESRI code for the system, or for one near it."
     ),
     ApproximatedStagingScale => (
         "approximated.staging-scale",
@@ -644,7 +692,7 @@ loss_codes! {
     ApproximatedStyle => (
         "approximated.style",
         Approximated,
-        "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.",
+        "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style, or labels whose priority the style leaves out.",
         "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
     ),
     ApproximatedServiceStyle => (

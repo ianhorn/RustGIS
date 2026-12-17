@@ -1796,7 +1796,7 @@ The suite is an optional download, so RustGIS itself stays small: the **GeoLibre
 single `geolibre` program (about 20 MB to download). In the Tools pane, click
 **Install Whitebox and GeoLibre tools** under *Whitebox and GeoLibre tools*: RustGIS downloads the runner for your
 platform from the geolibre-rust release it was built and tested with
-([1.8.3](https://github.com/opengeos/geolibre-rust/releases/tag/v1.8.3), the same runner the browser
+([1.10.1](https://github.com/opengeos/geolibre-rust/releases/tag/v1.10.1), the same runner the browser
 uses), checks it against its published SHA-256 checksum (which catches a corrupted download; the
 release itself is trusted as when you download it by hand), checks that it starts and reports a
 version RustGIS works with, and only then installs it in its data folder
@@ -1907,13 +1907,21 @@ needs different list syntax, and check the tool's own help for what a weight fie
   projected system that suits the whole area, such as an equal-area one for areas
   (`share.exportLayer` with a `crs`), and run the tool on the exported files by their paths: a
   file named by its path is passed as it is, in its own system.
-- The runner writes vector outputs as GeoJSON, usually in WGS 84 longitude/latitude.
-  **Reproject Vector**'s output is then held in the system you asked for (its EPSG code, or an ESRI
-  code EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
+- A vector output is a layer in WGS 84 longitude/latitude when the inputs went in longitude/latitude
+  or in a WGS 84 UTM zone, as layers do with no raster input. With inputs in any other system (a
+  raster in SAD69, ED50, SIRGAS 2000 or a national grid, or a file named by its path), it is in the
+  system the tool worked in, usually the inputs' own, with its coordinates as the tool wrote them:
+  for many older datums the runner writes its longitude/latitude without the datum shift, tens of
+  metres away.
+- **Reproject Vector**'s output is held in the system you asked for (its EPSG code, or an ESRI code
+  EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
   default, with a `.prj` that says it. Where RustGIS doesn't know the code, or a place can't be
   held in it (Web Mercator past 85.05°), the layer stays in longitude/latitude, and a
   [`dropped.crs-name`](loss-codes.md#dropped.crs-name) notice says so; export it with a `crs` to
-  write it in another system.
+  write it in another system. Run it on a map layer rather than on a file's path when the file is on
+  another datum than WGS 84: for many of them the runner leaves the datum shift out of a file it
+  reads itself, and then an [`approximated.datum`](loss-codes.md#approximated.datum) notice says
+  about how far off that is.
 - **Assign Projection Vector** is refused on a map layer: the layer reaches it in the working
   system above, not in its own coordinates, so it would label the wrong numbers and move the
   layer. Use [Define Projection](data-formats.md#define-projection) (`layer.defineProjection`),
@@ -1965,12 +1973,12 @@ click them on the map:
 | Workflow | What it does |
 | --- | --- |
 | Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (functions, conditions and other raster layers, e.g. `con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)`), remapping, thresholds, resampling |
-| Function Editor | Chains raster functions, each on the previous output |
+| Function Editor | Chains raster functions in order on a raster, each step feeding the next; named outputs (`id`) and explicit inputs (`input`) require `raster.functionChain` command parameters |
 | Process | Clips a raster to the view or to a polygon layer, or resamples it ([below](#zonal-statistics-and-polygon-clipping)) |
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
 | Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is the cell each point falls in by default; `heights: "bilinear"` (**Ground heights › Between cells (bilinear)** in the Workflows pane) reads it between the cells' centres instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
-| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing. On a raster read in place from a file on this computer, the part of the file under the line is read, at full resolution when it fits what a run holds, in the app on a thread of its own before the line is drawn; read from a coarser level of the file, or from the overview the layer holds where the app couldn't read it first (a desktop script's line, the Assistant, or an agent attached to the app), a notice ([`approximated.overview`](loss-codes.md#approximated.overview)) says which level, its size and the raster's |
+| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing. Points off the raster or on no-data count as hidden and hide nothing behind them, and a notice under the same code says how many. On a raster read in place from a file on this computer, the part of the file under the line is read, at full resolution when it fits what a run holds, in the app on a thread of its own before the line is drawn; read from a coarser level of the file, or from the overview the layer holds where the line crosses 180° or the edge of a raster round the world, or runs on from it, or where the app couldn't read it first (a desktop script's line, the Assistant, or an agent attached to the app), a notice ([`approximated.overview`](loss-codes.md#approximated.overview)) says which level, its size and the raster's |
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
 | Neighborhood Explorer | What lies within a distance of a point, with sums of numeric fields |
@@ -2092,6 +2100,38 @@ on the primary raster (`layer`), whose grid sets the output grid:
   layer (for example, `"cover resampled onto dem's grid, nearest"`). Cells outside a resampled
   layer are NoData. Resampled bands and the output must fit within this computer's `rasterSamples`
   memory budget, and a `layer` too large to read whole at its full size is refused: clip it first.
+
+**Function Chains** (`raster.functionChain`) run 1 to 20 raster function steps in order. By default,
+step 1 reads `layer` and each later step reads the previous step's output. Each step also accepts
+two optional fields:
+
+- `"id"`: a non-empty, unique name for this step's output within the chain.
+- `"input"`: an earlier step's `id`, or a raster layer's name or id in the map. Earlier step `id`s
+  win over map layers of the same name. Forward or unknown references are refused. Reading a layer
+  on another grid switches the current grid from that step on without resampling.
+
+A `bandMath` step inside a chain resolves quoted names (`'name'`, `'name'.b2`) to earlier step
+`id`s first, then to raster layers, using the same grid-matching, resampling (`resampling` override
+and [`approximated.resampled`](loss-codes.md#approximated.resampled) notice) and memory rules as
+standalone Band Math. In a chain that uses neither `id` nor `input`, quoting `layer` (or its
+underlying raster name after a layer rename) in a later step refers to the previous step's output;
+once any step sets `id` or `input`, quoting `layer` reads the original map layer instead (unless a
+step declares that same `id`, since step `id`s take precedence over map layers of the same name). Step
+outputs are dropped as soon as no later step references them. Whole-read chains that use `id`,
+`input`, or `bandMath` references to other layers or earlier steps check peak memory across
+whole-read layers, kept outputs, resampled bands and the current output against `rasterSamples`
+before running; chains without those features keep per-step admission, and chains that read in
+blocks stream and skip that aggregate check. Chains
+with a step `input` other than the immediately preceding step's `id`, or a `bandMath` reference
+beyond the step's current input (another raster layer, or an earlier step output other than the
+immediately preceding step's `id`; quoting `layer` in a chain without `id` or `input` stays on the
+current input), read whole rasters rather than streaming in blocks, refusing files or held overviews
+too large to read whole with advice to clip first. For example, combining slope from `dem` with a
+land-cover layer `cover` in one chain:
+
+```json
+{"layer":"dem","steps":[{"function":"slope","id":"s"},{"function":"bandMath","input":"dem","expression":"con('s' > 10 and 'cover' == 2, 1, 0)"}],"name":"steep_forest"}
+```
 
 Network routing solves each edge length on WGS 84 and reuses the most recent network graph
 across repeated routes, including command, model and script loops. Editing the network, changing
@@ -2484,7 +2524,11 @@ commands described here aren't on the tab or part of the extension, and run whet
   than EPSG:4326 is refused.
 - **Georeference** places a raster from control points (column, row, longitude, latitude) or
   stretches it over the map view (**Fit To Map View**, `"extent": "view"`). Those only shift and
-  scale a north-up grid, as RustGIS's geotransform has no rotation. Fitted to the view, the raster
+  scale a north-up grid, as RustGIS's geotransform has no rotation. **Pick on Map** adds a
+  control point from two clicks, on the image and then where it belongs on the map (column and
+  row are the pixels of the file, also for a raster shown reduced), and stays on
+  for the next one; hide or fade the image if it covers the place. After **Check Fit** the table
+  shows each point's residual in pixels. Fitted to the view, the raster
   is placed in the map's own system on a flat map of the Earth (Web Mercator's EPSG:3857, the map's
   EPSG or ESRI code, or a preset's definition), so it fills the view as drawn; on the globe and
   another body's map, over the longitude and latitude box the view shows. A turned or tilted map
@@ -2516,9 +2560,9 @@ commands described here aren't on the tab or part of the extension, and run whet
   file. A raster opened from an overview is warped at that reduced resolution, and the result says
   so. Class names are kept with `nearest`; under `bilinear` or `cubic` they are removed with a
   notice naming the affected bands, because the values can be mixed. Palette images use `nearest`.
-  In the pane the control points are a table: **Add Point** adds a row (its box switches the point
+  In the pane the control points are a table: **Add Row** adds a row (its box switches the point
   in use or out, a point out is left out of every fit), and each row is the column and row in the
-  raster and the longitude and latitude, in WGS 84 whatever the map uses, where it belongs. A point
+  raster's file and the longitude and latitude, in WGS 84 whatever the map uses, where it belongs. A point
   is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
   (another value is refused), and more than 1000 points are refused, with or without `transform`. The
   **Transformation** list picks the fit (*Shift and scale only*, the default, places the layer itself;

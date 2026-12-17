@@ -66,6 +66,7 @@ fn bare(layer: &Layer) -> Layer {
         aggregation,
         extrusion,
         merged,
+        inverted,
         line_strokes,
         fill_layers,
         no_fill,
@@ -151,6 +152,7 @@ fn bare(layer: &Layer) -> Layer {
         aggregation: aggregation.clone(),
         extrusion: extrusion.clone(),
         merged: *merged,
+        inverted: *inverted,
         line_strokes: line_strokes.clone(),
         fill_layers: fill_layers.clone(),
         no_fill: *no_fill,
@@ -267,6 +269,7 @@ impl LayerLook {
             aggregation,
             extrusion,
             merged,
+            inverted,
             line_strokes,
             fill_layers,
             no_fill,
@@ -344,6 +347,7 @@ impl LayerLook {
             && *aggregation == layer.aggregation
             && *extrusion == layer.extrusion
             && *merged == layer.merged
+            && *inverted == layer.inverted
             && *line_strokes == layer.line_strokes
             && *fill_layers == layer.fill_layers
             && *no_fill == layer.no_fill
@@ -476,6 +480,7 @@ impl MapLook {
             body,
             next_layer_id,
             instance_id,
+            reads_left: _,
         } = map;
         MapLook {
             map: Map {
@@ -508,6 +513,7 @@ impl MapLook {
                 body: body.clone(),
                 next_layer_id: *next_layer_id,
                 instance_id: *instance_id,
+                reads_left: false,
             },
         }
     }
@@ -549,6 +555,7 @@ impl MapLook {
             body,
             next_layer_id: _,
             instance_id,
+            reads_left: _,
         } = &self.map;
         *name == map.name
             && groups.len() == map.groups.len()
