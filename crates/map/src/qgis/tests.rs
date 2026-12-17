@@ -1449,6 +1449,7 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
         }
     );
     assert!(report.notes.iter().any(|n| n.text.contains("saturation")));
@@ -1458,6 +1459,59 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
     for bad in [r#"<rasterrenderer type="singlebandgray" grayBand="0"/>"#, r#"<rasterrenderer type="paletted" band="99999999999"/>"#] {
         let (s, report) = read(bad, "");
         assert!(s.raster.is_none() && report.notes.iter().any(|n| n.text.contains("couldn't read")), "{bad}: {report:?}");
+    }
+}
+
+/// A raster's brightness, contrast, gamma, cumulative cut or deviations past what RustGIS takes is
+/// drawn as the nearest it does, and noted with both values and a loss code, as a file's are; at
+/// the ends of the ranges nothing is.
+#[test]
+fn raster_settings_past_rustgis_ranges_are_noted() {
+    use crate::raster::Stretch;
+    let read = |origin: &str, pipe: &str| {
+        let gray = format!(
+            r#"<rasterrenderer type="singlebandgray" grayBand="1"><minMaxOrigin><extent>UpdatedCanvas</extent>{origin}</minMaxOrigin>
+              <contrastEnhancement><minValue>10</minValue><maxValue>200</maxValue><algorithm>StretchToMinimumMaximum</algorithm></contrastEnhancement></rasterrenderer>"#
+        );
+        let mut report = Report::default();
+        let s = read_style(&raster_qml(&gray, pipe), "R", &mut report).unwrap().raster.unwrap();
+        let notes: Vec<_> = report.notes.into_iter().map(|n| (n.kind, n.loss, n.text)).collect();
+        (s, notes)
+    };
+    let cut = |lower: &str, upper: &str| {
+        format!(
+            "<limits>CumulativeCut</limits><cumulativeCutLower>{lower}</cumulativeCutLower><cumulativeCutUpper>{upper}</cumulativeCutUpper>"
+        )
+    };
+    let deviations = |n: &str| format!("<limits>StdDev</limits><stdDevFactor>{n}</stdDevFactor>");
+    let enhanced = |b: &str, c: &str, g: &str| format!(r#"<brightnesscontrast brightness="{b}" contrast="{c}" gamma="{g}"/>"#);
+    let noted =
+        |texts: &[&str]| texts.iter().map(|t| (NoteKind::Approximated, Some(LossCode::ChangedRepaired), t.to_string())).collect::<Vec<_>>();
+
+    let (s, notes) = read(&cut("0.6", "0.98"), &enhanced("300", "-101", "20"));
+    assert_eq!((s.brightness, s.contrast, s.gamma), (100.0, -100.0, 10.0));
+    assert!(matches!(s.stretch, Stretch::PercentClip { low: 49.0, high } if (high - 2.0).abs() < 1e-9), "{:?}", s.stretch);
+    assert_eq!(
+        notes,
+        noted(&[
+            "its raster brightness of 300, drawn as 255",
+            "its raster contrast of -101, drawn as -100",
+            "its raster gamma of 20, drawn as 10",
+            "its raster cumulative cut from 0.6 to 0.98, drawn from 0.49 to 0.98",
+        ])
+    );
+    let (s, notes) = read(&deviations("12"), "");
+    assert_eq!(s.stretch, Stretch::StandardDeviation { n: 10.0 });
+    assert_eq!(notes, noted(&["its raster stretch of 12 standard deviations, drawn as 10"]));
+    for (origin, pipe) in [
+        (cut("0", "1"), enhanced("255", "100", "10")),
+        (cut("0.49", "0.51"), enhanced("-255", "-100", "0.1")),
+        (deviations("0.1"), String::new()),
+        (deviations("10"), String::new()),
+    ] {
+        let (mut s, notes) = read(&origin, &pipe);
+        assert_eq!(notes, [], "{origin} {pipe}");
+        assert_eq!(s.bring_into_range(), [], "{origin} {pipe}: it opens again as it is");
     }
 }
 
@@ -1843,7 +1897,7 @@ fn every_corpus_file_reads() {
     };
     // Pin the corpus sizes so a regeneration cannot silently drop fixtures.
     let styles = files("generated/qml", &["qml"]);
-    assert_eq!(styles.len(), 137, "style corpus changed: {styles:?}");
+    assert_eq!(styles.len(), 143, "style corpus changed: {styles:?}");
     // Raster image markers' files are found from the style's folder and the project's.
     let mut read = |source: &str, _: Option<&SvgColours>| {
         use base64::Engine;
@@ -6272,6 +6326,66 @@ fn a_file_that_is_not_qgis_says_its_root_whole() {
     }
 }
 
+/// Issue #3527: `projectCrs` and `maplayer/srs` resolve embedded `<wkt>` (preferred) or `<proj4>`
+/// when `<authid>` is QGIS-local (`USER:…`), blank, or unknown, and report parser errors when
+/// neither works.
+#[test]
+fn embedded_crs_prefers_wkt_falls_back_to_proj4_and_reports_errors() {
+    const WKT: &str = r#"PROJCS["Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+    const PROJ: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +units=m +no_defs";
+    const REORDERED_PROJ: &str = "+lat_0=0 +lon_0=39 +proj=tmerc +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +units=m +no_defs";
+    const UNSHIFTED_PROJ: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +units=m +no_defs";
+
+    let qgs = format!(
+        r#"<qgis>
+        <projectCrs><spatialrefsys><authid>USER:100001</authid><wkt>{WKT}</wkt><proj4>{PROJ}</proj4></spatialrefsys></projectCrs>
+        <projectlayers>
+          <maplayer type="raster"><id>l1</id><layername>ProjOnly</layername><provider>gdal</provider><datasource>a.asc</datasource>
+            <srs><spatialrefsys><authid></authid><wkt></wkt><proj4>{REORDERED_PROJ}</proj4></spatialrefsys></srs>
+          </maplayer>
+          <maplayer type="raster"><id>l2</id><layername>BadWktGoodProj</layername><provider>gdal</provider><datasource>b.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100002</authid><wkt>garbage</wkt><proj4>{PROJ}</proj4></spatialrefsys></srs>
+          </maplayer>
+          <maplayer type="raster"><id>l3</id><layername>Unusable</layername><provider>gdal</provider><datasource>c.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100003</authid><wkt>bad wkt</wkt><proj4>bad proj</proj4></spatialrefsys></srs>
+          </maplayer>
+          <maplayer type="raster"><id>l4</id><layername>Unshifted</layername><provider>gdal</provider><datasource>d.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100004</authid><proj4>{UNSHIFTED_PROJ}</proj4></spatialrefsys></srs>
+          </maplayer>
+        </projectlayers></qgis>"#
+    );
+    let mut report = Report::default();
+    let project = read_project(&qgs, "", &mut report).unwrap();
+    // Map prefers WKT over PROJ4 and retains authid for notes.
+    assert!(project.crs.as_deref().is_some_and(|c| c.contains("PROJCS[\"Custom GK7\"")), "{:?}", project.crs);
+    assert_eq!(project.crs_authid.as_deref(), Some("USER:100001"));
+    assert_eq!(project.crs_error, None);
+    assert_eq!(project.crs_note, None);
+
+    // Blank authid + reordered PROJ4 resolves cleanly.
+    let l1 = &project.layers[0];
+    assert!(l1.crs.as_deref().is_some_and(|c| c.starts_with("+proj=tmerc")));
+    assert_eq!(l1.crs_authid, None);
+    assert_eq!(l1.crs_error, None);
+    assert_eq!(l1.crs_note, None);
+
+    // Garbage WKT falls back to valid PROJ4.
+    let l2 = &project.layers[1];
+    assert!(l2.crs.as_deref().is_some_and(|c| c.starts_with("+proj=tmerc")));
+    assert_eq!(l2.crs_error, None);
+
+    // Garbage WKT + garbage PROJ4 reports both definition kinds and parser errors.
+    let l3 = &project.layers[2];
+    assert_eq!(l3.crs, None);
+    let err = l3.crs_error.as_deref().expect("error reported");
+    assert!(err.contains("WKT:") && err.contains("PROJ:"), "{err}");
+
+    // Unshifted non-WGS84 ellipsoid carries LossCode::ApproximatedDatum.
+    let l4 = &project.layers[3];
+    assert!(l4.crs.is_some());
+    assert_eq!(l4.crs_note.as_ref().and_then(|n| n.loss), Some(LossCode::ApproximatedDatum));
+}
+
 #[test]
 fn rule_values_past_the_classes_kept_are_noted() {
     // 3,000 rules of two values each: 6,000 values, past the 4,096 classes kept.
@@ -6467,4 +6581,170 @@ fn a_shadow_left_out_is_said_only_to_be_left_out() {
         "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them".to_string(),
     );
     assert_eq!(read("", &no_source).1, [without]);
+}
+
+/// QGIS's inverted polygon and merged feature renderers (written by QGIS 4.4.0) become Fill
+/// outside and Merge features, drawn by the renderer inside them; "Merge polygons before
+/// rendering" merges too, a merged feature renderer around an inverted one fills outside the
+/// merged polygons, and an inverted one around a merged one draws nothing, as QGIS draws them. A
+/// layer that can't take them draws with the renderer inside, said.
+#[test]
+fn inverted_polygon_and_merged_feature_renderers_fill_outside_and_merge() {
+    use rustgis_data::GeometryType as G;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml");
+    let read = |name: &str, layer: &str| {
+        let mut report = Report::default();
+        let s = read_style(&std::fs::read_to_string(dir.join(format!("renderer-{name}.qml"))).unwrap(), layer, &mut report).unwrap();
+        (s, report)
+    };
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    use rustgis_data::loss::LossCode::{ApproximatedMergedFeatures as Merged, ApproximatedPolygonsInverted as Inverted};
+    let codes = |r: &Report| r.notes.iter().map(|n| n.loss).collect::<Vec<_>>();
+    let layer_of = |kind: G| crate::Layer::new(1, rustgis_data::Dataset::new("p", kind, Vec::new()));
+    for (name, merged, inverted) in [
+        ("invertedPolygonRenderer", false, true),
+        ("invertedPolygonRenderer-merged-first", false, true),
+        ("invertedPolygonRenderer-categorizedSymbol", false, true),
+        ("mergedFeatureRenderer", true, false),
+        ("mergedFeatureRenderer-categorizedSymbol", true, false),
+        ("mergedFeatureRenderer-invertedPolygonRenderer", true, true),
+    ] {
+        let (s, report) = read(name, "polygons");
+        assert_eq!((s.merged, s.inverted), (merged, inverted), "{name}");
+        assert!(report.notes.is_empty(), "{name}: {:?}", report.notes);
+        assert_eq!(s.merged_first, name.ends_with("merged-first"), "{name}");
+        let mut l = layer_of(G::Polygon);
+        s.apply(&mut l);
+        assert_eq!((l.merged, l.inverted), (merged || s.merged_first, inverted), "{name}");
+        let classes = matches!(s.renderer, Some(crate::Renderer::Unique { .. }));
+        assert_eq!(classes, name.ends_with("categorizedSymbol"), "{name}: {:?}", s.renderer);
+        let mut report = Report::default();
+        s.check_merged(&l, "polygons", &mut report);
+        assert!(report.notes.is_empty(), "{name}: {:?}", report.notes);
+    }
+
+    // Lines merge, and aren't filled outside: said.
+    let (s, report) = read("mergedFeatureRenderer-lines", "lines");
+    assert!(s.merged && !s.inverted && report.notes.is_empty(), "{:?}", report.notes);
+    let mut lines = layer_of(G::Polyline);
+    s.apply(&mut lines);
+    assert!(lines.merged);
+    let (s, _) = read("invertedPolygonRenderer-merged-first", "lines");
+    let mut lines = layer_of(G::Polyline);
+    s.apply(&mut lines);
+    assert!(!lines.inverted && !lines.merged, "its merge goes with the fill");
+    let mut report = Report::default();
+    s.check_merged(&lines, "lines", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its inverted polygon renderer (its polygons merged first), which fills only around polygons: drawn by the renderer inside it"]
+    );
+    assert_eq!(codes(&report), [Some(Inverted)]);
+    // Points merge nothing.
+    let (s, _) = read("mergedFeatureRenderer", "points");
+    let mut points = layer_of(G::Point);
+    s.apply(&mut points);
+    assert!(!points.merged);
+    let mut report = Report::default();
+    s.check_merged(&points, "points", &mut report);
+    assert_eq!(texts(&report), ["its merged feature renderer, which merges only lines and polygons: drawn by the renderer inside it"]);
+    assert_eq!(codes(&report), [Some(Merged)]);
+    // A graphics layer takes neither.
+    let (s, _) = read("mergedFeatureRenderer-invertedPolygonRenderer", "polygons");
+    let mut graphics = layer_of(G::Polygon);
+    graphics.graphics = true;
+    s.apply(&mut graphics);
+    assert!(!graphics.merged && !graphics.inverted);
+    let mut report = Report::default();
+    s.check_merged(&graphics, "graphics", &mut report);
+    assert_eq!(codes(&report), [Some(Inverted), Some(Merged)], "{:?}", report.notes);
+    assert!(report.notes.iter().all(|n| n.text.ends_with(": each graphic keeps its own symbol")), "{:?}", report.notes);
+
+    // Kept on a layer styled feature by feature, drawn apart: said with its loss code.
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    l.extrusion = Some(crate::effects::Extrusion { height: 8.0, ..Default::default() });
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert!(l.merged && l.inverted);
+    assert_eq!(codes(&report), [Some(Inverted), Some(Merged)]);
+    assert!(report.notes.iter().all(|n| n.text.contains("an extruded layer stands each feature up")), "{:?}", report.notes);
+    assert!(report.notes[1].text.starts_with("its merged feature renderer, kept, its features drawn apart"), "{:?}", report.notes);
+    // Merged by "Merge polygons before rendering" alone: said as that, not as a merged feature renderer.
+    let (s, _) = read("invertedPolygonRenderer-merged-first", "polygons");
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    l.extrusion = Some(crate::effects::Extrusion { height: 8.0, ..Default::default() });
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert_eq!(codes(&report), [Some(Inverted), Some(Merged)]);
+    assert!(
+        report.notes[1].text.starts_with("its inverted polygon renderer's Merge polygons before rendering, kept, its polygons drawn apart"),
+        "{:?}",
+        report.notes
+    );
+
+    // An inverted polygon renderer around a merged feature renderer draws nothing, as in QGIS.
+    let (s, report) = read("invertedPolygonRenderer-mergedFeatureRenderer", "polygons");
+    assert!(s.draws_nothing && !s.merged && !s.inverted && !s.merged_first);
+    assert!(report.notes.is_empty(), "said where applied: {:?}", report.notes);
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: nor does RustGIS"]
+    );
+    // The layer's own expressions don't paint it either.
+    assert_eq!(s.symbol_by, Some(crate::symbol_by::SymbolBy::default()));
+    // A graphics layer keeps drawing each graphic's own symbol: said so.
+    let mut graphics = layer_of(G::Polygon);
+    graphics.graphics = true;
+    s.apply(&mut graphics);
+    let mut report = Report::default();
+    s.check_merged(&graphics, "graphics", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: each graphic keeps its own symbol"]
+    );
+    assert_eq!(codes(&report), [Some(Inverted)]);
+
+    // A style without either replaces a layer's merge and fill, as QGIS's renderer replaces them.
+    let (s, _) = read("singleSymbol", "polygons");
+    let mut l = layer_of(G::Polygon);
+    (l.merged, l.inverted) = (true, true);
+    s.apply(&mut l);
+    assert!(!l.merged && !l.inverted);
+    assert_eq!(
+        s.own_merge_replaced((true, true), &l).as_deref(),
+        Some("the layer's Merge features and Fill outside, turned off: the style's renderer has neither")
+    );
+    assert_eq!(s.own_merge_replaced((false, false), &l), None);
+
+    // A wrapper with no renderer inside it draws as the layer did, said.
+    let mut report = Report::default();
+    let s = read_style(r#"<qgis><renderer-v2 type="invertedPolygonRenderer" preprocessing="0"/></qgis>"#, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none() && !s.inverted);
+    assert_eq!(texts(&report), ["its inverted polygon renderer, which has no renderer inside it to draw with"]);
+    assert_eq!(codes(&report), [Some(Inverted)]);
+    let mut report = Report::default();
+    let s = read_style(r#"<qgis><renderer-v2 type="mergedFeatureRenderer"/></qgis>"#, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none() && !s.merged);
+    assert_eq!(texts(&report), ["its merged feature renderer, which has no renderer inside it to draw with"]);
+    assert_eq!(codes(&report), [Some(Merged)]);
+    // One whose renderer inside reads as none (a single symbol without its symbol): said too.
+    let mut report = Report::default();
+    let xml = r#"<qgis><renderer-v2 type="invertedPolygonRenderer"><renderer-v2 type="singleSymbol"/></renderer-v2></qgis>"#;
+    let s = read_style(xml, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none());
+    assert_eq!(texts(&report), ["its inverted polygon renderer, whose renderer inside it has nothing to draw with"]);
+    assert_eq!(codes(&report), [Some(Inverted)]);
+    // Around a heat map, the heat map is drawn: said as that.
+    let mut report = Report::default();
+    let xml = r#"<qgis><renderer-v2 type="mergedFeatureRenderer"><renderer-v2 type="heatmapRenderer" radius="10"/></renderer-v2></qgis>"#;
+    let s = read_style(xml, "points", &mut report).unwrap();
+    assert!(s.heat.is_some(), "{:?}", report.notes);
+    let said = texts(&report);
+    assert!(said.iter().any(|t| t == "its merged feature renderer, around a heat map renderer: the heat map drawn without it"), "{said:?}");
 }

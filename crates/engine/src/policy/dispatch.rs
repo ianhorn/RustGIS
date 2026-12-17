@@ -387,12 +387,7 @@ impl Session {
     /// Preserves ordinary command conditions for the admitted read's layer or table selector.
     fn check_read_command(&mut self, op: &Authorized<CommandOp>) -> Result<(), String> {
         let CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered read command".into()) };
-        // The first of a list of layers (Zoom To Layer's, pinned as it was asked), as ordinary
-        // dispatch checks it.
-        let named = match params.get("layer") {
-            Some(Value::Array(list)) => list.first().and_then(|v| self.layer_id(&json!({"layer": v})).ok()),
-            _ => self.layer_id(params).ok(),
-        };
+        let named = self.named_condition_layer(spec, params);
         let active = self.active_layer;
         if named.is_some() {
             self.active_layer = named;
@@ -404,8 +399,7 @@ impl Session {
         }
         let target = match crate::cmd::surface::prepared_target(self.read_ahead.as_ref())? {
             Some(target) => target,
-            None if spec.id == "edit.addPoint" => crate::cmd::edit::point_target(self, params)?,
-            None => named.or(active),
+            None => self.edit_preflight_target(spec, params, named, active, table)?,
         };
         if let Some(why) = self.streamed_edit(spec.id, spec.mutates, spec.label, if table.is_some() { None } else { target }) {
             return Err(why);
@@ -1457,6 +1451,25 @@ impl Session {
             return Err("this host request needs approval".into());
         }
         Ok(())
+    }
+    /// Layer bindings recorded for the currently executing `raster.functionChain` or
+    /// `raster.function` node when running under an approved plan (`policy.cursor`):
+    /// `Some((bound_ids, made_names))` for the active map, or `None` for direct / unbound calls.
+    pub(crate) fn bound_chain_targets(&self) -> Option<(Vec<(u32, u64)>, Vec<String>)> {
+        self.policy.cursor.as_ref()?;
+        let node = self.policy.nodes.last().filter(|n| matches!(n.id(), "raster.functionChain" | "raster.function"))?;
+        let map = self.map().instance_id();
+        let mut ids = Vec::new();
+        let mut made = Vec::new();
+        for target in &node.targets {
+            match target {
+                Target::LayerInMap { map: m, id, instance, .. } if *m == map => ids.push((*id, *instance)),
+                Target::Layer { key, .. } if key.map == map => ids.push((key.id, key.instance)),
+                Target::MadeLayer { map: m, name } if *m == map => made.push(name.clone()),
+                _ => {}
+            }
+        }
+        Some((ids, made))
     }
     /// Captures restricted authority only while an admitted operation is executing.
     pub(crate) fn continuation(&self) -> Result<Continuation, String> {

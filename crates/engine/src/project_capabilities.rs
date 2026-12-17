@@ -63,6 +63,9 @@ impl Project {
         if !required.contains(&super::NATIVE_COORDINATES) && self.tables.iter().any(|t| held_natively(&t.dataset)) {
             required.push(super::NATIVE_COORDINATES);
         }
+        if !required.contains(&super::CRS_BLOCK) && self.tables.iter().any(|t| has_crs_block(&t.dataset)) {
+            required.push(super::CRS_BLOCK);
+        }
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
@@ -214,8 +217,15 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.overrun.is_some()), "label-overrun"),
         // And repel (#4528).
         (labels().any(|c| c.repel.is_some()), "label-repel"),
+        // And its `breaks`, whatever it is: a reader with repel alone would save the class without it,
+        // and a later one would read the default.
+        (labels().any(|c| c.repel.is_some()), "label-repel-breaks"),
         // And a callout line starting at fields (#4558).
         (labels().any(|c| c.callout_from.is_some()), "label-callout-from"),
+        // And a priority (#4826).
+        (labels().any(ranks_labels), "label-priority"),
+        // And how a callout's line is drawn (#4825).
+        (labels().any(draws_callouts_anew), "label-callout-line"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -557,6 +567,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-map-graticule", command_hides_graticule),
     ("layout-extent-fill", command_fills_extents),
     ("layout-frame-layer-shape", command_shapes_frames_by_layer),
+    ("layout-frame-shape-buffer", command_buffers_frame_shapes),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-legend-one-row", command_uses_legend_one_row),
@@ -570,6 +581,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-obstacles", command_sets_obstacles),
     (super::HEAT_MAP, command_draws_heat_map),
     (super::POINT_CLUSTERS, command_draws_clusters),
+    (super::FEATURES_MERGED, command_merges_features),
+    (super::POLYGONS_INVERTED, command_inverts_polygons),
     (super::POINT_DISPLACEMENT, command_displaces),
     (super::DISPLACEMENT_CENTRE_OUTLINE, command_outlines_centre),
     ("label-clearance", command_clears_labels),
@@ -577,6 +590,10 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-stack", command_stacks_labels),
     ("label-shrink", command_shrinks_labels),
     ("label-overrun", command_overruns_labels),
+    ("label-repel", command_repels_labels),
+    ("label-repel-breaks", command_repels_labels),
+    ("label-priority", command_ranks_labels),
+    ("label-callout-line", command_underlines_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
     (super::FILL_LEVELS, command_sets_fill_levels),
@@ -601,6 +618,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-light-color", command_colours_light),
     ("raster-tone-curve", command_sets_tone_curve),
     ("shaded-relief-adapt", command_sets_adapt),
+    ("shaded-relief-z-scaling", command_sets_z_adjust),
     ("raster-relief-preset", command_uses_relief_preset),
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
@@ -720,6 +738,21 @@ fn command_sets_adapt(id: &str, params: &Value) -> bool {
             .and_then(|s| crate::cmd::f(s, "adapt"))
             .is_some_and(|v| crate::cmd::raster::relief_adapt(Some(v)).is_ok_and(|a| a > 0.0)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_adapt)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.symbology` that adjusts a Shaded Relief's Z factor to the scale (#4000): an
+/// older reader runs it without the key, saying nothing, so the relief would flatten as the map
+/// zooms out. Read as the command reads it (`"zScaling": "adjusted"`, in any case); `null`, `"none"`
+/// and a refused value ask for none, which an older reader draws. A recorded `raster.reliefPreset`
+/// step's settings are read the same way.
+fn command_sets_z_adjust(id: &str, params: &Value) -> bool {
+    let adjusted = |p: &Value| p.get("zScaling").and_then(Value::as_str).is_some_and(|t| t.trim().eq_ignore_ascii_case("adjusted"));
+    match id {
+        "raster.symbology" => crate::cmd::raster::symbology_is_relief(params) && adjusted(params),
+        "raster.reliefPreset" => params.get("settings").is_some_and(adjusted),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_z_adjust)),
         _ => false,
     }
 }
@@ -976,6 +1009,39 @@ fn command_stacks_labels(id: &str, params: &Value) -> bool {
     match id {
         "labels.placement" => params.get("stack").and_then(Value::as_bool) == Some(true),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_stacks_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that moves a class's crowded labels apart (#4528): an older reader
+/// runs it without the key, and places them one at a time, or without its `breaks`.
+fn command_repels_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => params.get("repel").is_some_and(|r| r.is_object() || r.as_bool() == Some(true)),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_repels_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that underlines the names with a line back to their feature (#4825): an
+/// older reader runs it without the key, and draws their lines to the letters.
+fn command_underlines_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => params.get("lineStyle").and_then(Value::as_str) == Some("underline"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_underlines_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that ranks a class's labels by a field or an expression, or turns the
+/// order round (#4826): an older reader runs it without the key, and places them in the rows' order.
+fn command_ranks_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => {
+            params.get("priorityField").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())
+                || params.get("priorityReversed").and_then(Value::as_bool) == Some(true)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_ranks_labels)),
         _ => false,
     }
 }
@@ -1539,6 +1605,29 @@ fn command_shapes_frames_by_layer(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a map frame shaped by a layer's polygons.
 fn frame_layer_shape_features(e: &rustgis_map::layout::Element) -> bool {
     matches!(e.kind, rustgis_map::layout::ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { .. }, .. })
+}
+
+/// A layout command that shapes a map frame by a layer's polygons with a buffer round them (#3457):
+/// a reader that takes the shape but not its `buffer` ignores it, in the command and in a frame
+/// saved with it, drawing the polygons' own outline. None, or one the command refuses, leaves
+/// nothing to ignore. A layout is read through for its shape's `"Layer"`, as a shape's values can be
+/// given in order, without the key `buffer`.
+fn command_buffers_frame_shapes(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addFrame" | "layout.update" => crate::cmd::layout::frame_shape(params).is_ok_and(|shape| buffered_shape(&shape)),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Layer\""], frame_shape_buffer_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_buffers_frame_shapes)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame shaped by a layer's polygons with a buffer round them.
+fn frame_shape_buffer_features(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::MapFrame { shape, .. } if buffered_shape(shape))
+}
+
+fn buffered_shape(shape: &rustgis_map::layout::FrameShape) -> bool {
+    matches!(shape, rustgis_map::layout::FrameShape::Layer { buffer, .. } if *buffer != 0.0)
 }
 
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
@@ -2931,6 +3020,12 @@ fn sets_adapt(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { adapt, .. } if *adapt != 0.0))
 }
 
+/// Whether a layer adjusts its Shaded Relief's Z factor to the scale (#4000): an older reader would
+/// light it with the one Z factor and save the layer again without the setting.
+fn sets_z_adjust(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { z_adjust: Some(_), .. }))
+}
+
 /// Whether a layer generalises its Shaded Relief (#3145): an older reader would light every
 /// landform and save the layer again without the setting.
 fn sets_generalize(layer: &Layer) -> bool {
@@ -2988,6 +3083,12 @@ fn held_natively(ds: &rustgis_data::Dataset) -> bool {
     !ds.windowed && ds.coord_crs() != rustgis_data::raster::Crs::LonLat
 }
 
+/// Whether a dataset is saved with a coordinate system block (`Dataset::crs_block`), a window
+/// onto a source too, which an older reader would save again without.
+fn has_crs_block(ds: &rustgis_data::Dataset) -> bool {
+    ds.crs_block.is_some()
+}
+
 /// Whether a layer's labels follow a guide line layer (#2262): an older reader would drop the
 /// guide, and place and save them as without it.
 fn label_guide(layer: &Layer) -> bool {
@@ -3025,9 +3126,22 @@ fn stacks_labels(layer: &Layer) -> bool {
 }
 
 /// Whether a layer's label classes move their crowded labels apart (#4528): an older reader would
-/// drop the setting, and place them one at a time.
+/// drop the setting, and place them one at a time. One with repel but not its `breaks` would drop
+/// that, whatever it is, and a later one would read the default in the file it saves.
 fn repels_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.repel.is_some())
+}
+
+/// Whether a label class underlines the names with a line back to their feature, or starts its
+/// annotations' lines at a dot (#4825): an older reader would draw and save them without.
+fn draws_callouts_anew(class: &rustgis_map::LabelClass) -> bool {
+    !class.line_style.is_simple() || class.callout_dot
+}
+
+/// Whether a label class ranks its own labels (#4826): an older reader would drop the setting, and
+/// place and save them in the rows' order.
+fn ranks_labels(class: &rustgis_map::LabelClass) -> bool {
+    class.priority.is_some()
 }
 
 /// Whether a layer's label classes have an overrun (#4442).
@@ -3065,6 +3179,25 @@ fn shares_embedded_files(map: &Map) -> bool {
 
 fn has_dbf_encoding(layer: &Layer) -> bool {
     layer.dataset.dbf_encoding.is_some() || layer.source.as_ref().is_some_and(|s| s.dbf_encoding.is_some())
+}
+
+/// A `layer.invertPolygons` that fills outside a layer's polygons (#882 piece 8d), in a model or
+/// script too.
+fn command_inverts_polygons(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.invertPolygons" => params.get("on").and_then(Value::as_bool) != Some(false),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_inverts_polygons)),
+        _ => false,
+    }
+}
+
+/// A `layer.mergeFeatures` that merges a layer's features (#882 piece 8d), in a model or script too.
+fn command_merges_features(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.mergeFeatures" => params.get("on").and_then(Value::as_bool) != Some(false),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_merges_features)),
+        _ => false,
+    }
 }
 
 /// A saved `layer.aggregation` that draws clusters (#882 piece 8c): an older reader refuses the
@@ -3170,11 +3303,14 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (colours_light(layer), "shaded-relief-light-color"),
         (sets_tone_curve(layer), "raster-tone-curve"),
         (sets_adapt(layer), "shaded-relief-adapt"),
+        (sets_z_adjust(layer), "shaded-relief-z-scaling"),
         (sets_texture(layer), "shaded-relief-texture"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (heat_map(layer), super::HEAT_MAP),
         (clusters(layer), super::POINT_CLUSTERS),
+        (layer.merged, super::FEATURES_MERGED),
+        (layer.inverted, super::POLYGONS_INVERTED),
         (displaced(layer), super::POINT_DISPLACEMENT),
         (outlines_centre(layer), super::DISPLACEMENT_CENTRE_OUTLINE),
         (layer.has_picture_markers(), "picture-markers"),
@@ -3204,8 +3340,12 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (shrinks_labels(layer), "label-shrink"),
         (overruns_labels(layer), "label-overrun"),
         (repels_labels(layer), "label-repel"),
+        (repels_labels(layer), "label-repel-breaks"),
         (callouts_from_fields(layer), "label-callout-from"),
+        (layer.labels.in_order().any(ranks_labels), "label-priority"),
+        (layer.labels.in_order().any(draws_callouts_anew), "label-callout-line"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
+        (has_crs_block(&layer.dataset), super::CRS_BLOCK),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
         (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
         (has_parquet_columns(layer), super::PARQUET_COLUMNS),
@@ -3250,7 +3390,10 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut overrunning = false;
     let mut repelling = false;
     let mut callouts_from = false;
+    let mut ranked = false;
+    let mut callout_lines = false;
     let mut dbf_encoding = false;
+    let mut crs_block = false;
     let mut lidar_crs = false;
     let mut parquet_columns = false;
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
@@ -3262,8 +3405,11 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut widths = false;
     let mut tone_curve = false;
     let mut adapt = false;
+    let mut z_scaling = false;
     let mut heat = false;
     let mut clustered = false;
+    let mut merged = false;
+    let mut inverted = false;
     let mut displacing = false;
     let mut texture = false;
     let mut raster_class_style = false;
@@ -3286,6 +3432,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         overrunning |= map.layers.iter().any(overruns_labels);
         repelling |= map.layers.iter().any(repels_labels);
         callouts_from |= map.layers.iter().any(callouts_from_fields);
+        ranked |= map.layers.iter().any(|l| l.labels.in_order().any(ranks_labels));
+        callout_lines |= map.layers.iter().any(|l| l.labels.in_order().any(draws_callouts_anew));
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         parquet_columns |= map.layers.iter().any(has_parquet_columns);
@@ -3328,11 +3476,14 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         light_color |= map.layers.iter().any(colours_light);
         tone_curve |= map.layers.iter().any(sets_tone_curve);
         adapt |= map.layers.iter().any(sets_adapt);
+        z_scaling |= map.layers.iter().any(sets_z_adjust);
         texture |= map.layers.iter().any(sets_texture);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
         heat |= map.layers.iter().any(heat_map);
         clustered |= map.layers.iter().any(clusters);
+        merged |= map.layers.iter().any(|l| l.merged);
+        inverted |= map.layers.iter().any(|l| l.inverted);
         displacing |= map.layers.iter().any(displaced);
         centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -3340,6 +3491,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         zarr |= map.layers.iter().any(zarr_window);
         rows |= map.layers.iter().any(grib_rows);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
+        crs_block |= map.layers.iter().any(|layer| has_crs_block(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
@@ -3375,12 +3527,15 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (light_color, "shaded-relief-light-color"),
         (tone_curve, "raster-tone-curve"),
         (adapt, "shaded-relief-adapt"),
+        (z_scaling, "shaded-relief-z-scaling"),
         (texture, "shaded-relief-texture"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
         (heat, super::HEAT_MAP),
         (clustered, super::POINT_CLUSTERS),
+        (merged, super::FEATURES_MERGED),
+        (inverted, super::POLYGONS_INVERTED),
         (displacing, super::POINT_DISPLACEMENT),
         (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),
@@ -3405,12 +3560,16 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (shrunk, "label-shrink"),
         (overrunning, "label-overrun"),
         (repelling, "label-repel"),
+        (repelling, "label-repel-breaks"),
         (callouts_from, "label-callout-from"),
+        (ranked, "label-priority"),
+        (callout_lines, "label-callout-line"),
         (crisp, "tile-resampling"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
         (paper, "blank-paper"),
         (native, super::NATIVE_COORDINATES),
+        (crs_block, super::CRS_BLOCK),
         (dbf_encoding, super::DBF_ENCODING),
         (lidar_crs, super::LIDAR_CRS_OVERRIDE),
         (parquet_columns, super::PARQUET_COLUMNS),
@@ -3441,6 +3600,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         removed_shared_keys: _,
         read_notices: _,
         styles_unread: _,
+        unread_rasters: _,
         halos_unread: _,
         turns_dropped: _,
         format: _,
@@ -3605,6 +3765,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(hide_graticule_features), "layout-map-graticule"),
         (elements().any(extent_fill_features), "layout-extent-fill"),
         (elements().any(frame_layer_shape_features), "layout-frame-layer-shape"),
+        (elements().any(frame_shape_buffer_features), "layout-frame-shape-buffer"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(legend_in_one_row), "layout-legend-one-row"),
@@ -4205,6 +4366,9 @@ mod tests {
             "shaded-relief-adapt" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap()
             }
+            "shaded-relief-z-scaling" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_z_scaling.rgis")).unwrap()
+            }
             _ => Project::default(),
         };
         let mut s = crate::Session::new(base);
@@ -4314,6 +4478,7 @@ mod tests {
             "raster-tone-curve",
             "raster-class-style",
             "shaded-relief-adapt",
+            "shaded-relief-z-scaling",
             "layout-legend-patch-size",
             "layout-legend-patch-shape",
             "layout-legend-wrap",
@@ -5055,6 +5220,20 @@ mod tests {
             (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area"}})),
             (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "where": "n = 1"}})),
             (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": "circle"})),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-buffer"],
+                "layout.addFrame",
+                json!({"shape": {"layer": "Area", "buffer": 2}}),
+            ),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-buffer"],
+                "layout.update",
+                json!({"element": 1, "shape": {"layer": "Area", "buffer": -0.5}}),
+            ),
+            // No buffer, or one the command refuses, gives an older reader nothing to drop.
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": 0}})),
+            (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "buffer": null}})),
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": "2"}})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
@@ -5081,6 +5260,10 @@ mod tests {
             (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
             (&[crate::project::HEAT_MAP], "layer.aggregation", json!({"shape": "heatmap"})),
             (&[crate::project::POINT_CLUSTERS], "layer.aggregation", json!({"shape": "cluster"})),
+            (&[crate::project::FEATURES_MERGED], "layer.mergeFeatures", json!({"layer": "Countries", "on": true})),
+            (&[], "layer.mergeFeatures", json!({"layer": "Countries", "on": false})),
+            (&[crate::project::POLYGONS_INVERTED], "layer.invertPolygons", json!({"layer": "Countries", "on": true})),
+            (&[], "layer.invertPolygons", json!({"layer": "Countries", "on": false})),
             (&[crate::project::POINT_DISPLACEMENT], "layer.aggregation", json!({"shape": "displacement"})),
             (
                 &[crate::project::POINT_DISPLACEMENT, crate::project::DISPLACEMENT_CENTRE_OUTLINE],
@@ -5093,6 +5276,18 @@ mod tests {
             (&["label-stack"], "labels.placement", json!({"stack": true})),
             (&["label-shrink"], "labels.placement", json!({"minSize": 6})),
             (&["label-overrun"], "labels.placement", json!({"overrun": 0})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": true})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"direction": "y"}})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 2}})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 1}})),
+            (&[], "labels.placement", json!({"repel": false})),
+            (&["label-priority"], "labels.placement", json!({"priorityField": "pop_max"})),
+            (&["label-priority"], "labels.placement", json!({"priorityReversed": true})),
+            (&[], "labels.placement", json!({"priorityField": null, "priorityReversed": false})),
+            (&[], "labels.placement", json!({"priorityField": " "})),
+            (&["label-callout-line"], "labels.placement", json!({"lineStyle": "underline"})),
+            (&[], "labels.placement", json!({"lineStyle": "simple"})),
+            (&[], "labels.placement", json!({"lineStyle": null})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["raster-scaled"], "map.setTiles", json!({"index": 0, "scaled": true})),
             (&["raster-scaled"], "layer.addUrl", json!({"url": "https://x.org/b.tif", "cube": true, "scaled": true})),
@@ -5258,6 +5453,18 @@ mod tests {
             // An arrow on a line stroke (#882 piece 9b); a null one draws the line as before.
             (&["line-arrows"], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": {"heads": "both"}}]})),
             (&[], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": null}]})),
+            // A Z factor adjusted to the scale (#4000): only "adjusted", on a Shaded Relief, in a
+            // step or a recorded preset; none, null and another renderer are what an older reader runs.
+            (&["shaded-relief-z-scaling"], "raster.symbology", json!({"type": "shadedRelief", "zScaling": "adjusted"})),
+            (&["shaded-relief-z-scaling"], "raster.symbology", json!({"type": "shadedRelief", "zScaling": " Adjusted "})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "zScaling": "none"})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "zScaling": null})),
+            (&[], "raster.symbology", json!({"type": "stretch", "zScaling": "adjusted"})),
+            (
+                &["shaded-relief-z-scaling", "raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"zScaling": "adjusted"}}),
+            ),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -5610,6 +5817,40 @@ mod tests {
             assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
             let line = format!("project.openText {}", json!({"text": text}));
             assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
+        }
+    }
+
+    /// A saved step that opens a project or imports a layout from its text requires
+    /// `layout-frame-shape-buffer` when a frame's polygons are buffered there, header or not, in a
+    /// script too, its key spelled with escapes or left out (a shape's values in order are read as
+    /// well); and only `layout-frame-layer-shape` when they aren't.
+    #[test]
+    fn a_step_whose_text_buffers_a_frames_shape_requires_it() {
+        let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/layout_frame_shape_buffer.rgis")).unwrap();
+        project.as_object_mut().unwrap().remove("requires");
+        let needs = |id: &str, params: Value| {
+            let found = model_capabilities(&[ModelStep { tool: id.into(), params }], None);
+            assert!(found.contains(&"layout-frame-layer-shape"), "{found:?}");
+            found.contains(&"layout-frame-shape-buffer")
+        };
+        for (shape, wanted) in [
+            (json!({"layer": "Massif", "buffer": 2.5}), true),
+            (json!({"layer": "Massif", "buffer": 0}), false),
+            (json!({"layer": "Massif"}), false),
+            (json!(["Massif", null, 2.5]), true),
+            (json!(["Massif", null, 0]), false),
+        ] {
+            project["layouts"][0]["elements"][0]["kind"]["MapFrame"]["shape"] = json!({"Layer": shape});
+            let (opened, layout) = (project.to_string(), project["layouts"][0].to_string());
+            for hide in [false, true] {
+                let spelled = |text: &str| if hide { text.replace("\"buffer\"", "\"b\\u0075ffer\"") } else { text.to_string() };
+                let (opened, layout) = (spelled(&opened), spelled(&layout));
+                assert_eq!(needs("project.openText", json!({"text": opened})), wanted, "{opened}");
+                assert_eq!(needs("layout.import", json!({"text": layout})), wanted, "{layout}");
+                assert_eq!(needs("report.existingTemplate", json!({"text": layout})), wanted, "{layout}");
+                let line = format!("project.openText {}", json!({"text": opened}));
+                assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {opened}");
+            }
         }
     }
 
@@ -8078,6 +8319,7 @@ mod tests {
             "flats",
             "generalize",
             "adapt",
+            "z_adjust",
             "texture",
             "sun_color",
             "shadow_color",
@@ -8086,6 +8328,7 @@ mod tests {
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
                 "rock" => serde_json::to_value(rustgis_map::raster::Rock::DEFAULT).unwrap(),
                 "flats" => json!({"amount": 0.0, "size": 6}),
+                "z_adjust" => json!({"power": 0.664, "factor": 0.024}),
                 "balanced" => json!(true),
                 "sun_color" | "shadow_color" => serde_json::to_value(rustgis_map::Rgba::rgb(0xFF, 0xFB, 0xF3)).unwrap(),
                 _ => json!(0.4),
@@ -8106,6 +8349,7 @@ mod tests {
                     "flats" => "shaded-relief-flats",
                     "generalize" => "shaded-relief-generalize",
                     "adapt" => "shaded-relief-adapt",
+                    "z_adjust" => "shaded-relief-z-scaling",
                     "texture" => "shaded-relief-texture",
                     "sun_color" | "shadow_color" => "shaded-relief-light-color",
                     _ => "shaded-relief-effects",

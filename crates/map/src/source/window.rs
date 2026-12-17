@@ -900,6 +900,29 @@ mod tests {
         }
     }
 
+    /// Each streamed layer added or taken away changes the others' shares: a window they still
+    /// hold whole, or one their own limit cut short, isn't read again.
+    #[test]
+    fn another_layer_added_or_removed_reads_no_window_again() {
+        let mut map = crate::Map::new("budget");
+        let whole = map.add_streamed("whole", super::super::SourceLayer::from_path("memory.fgb", None, source()));
+        let mut capped = super::super::SourceLayer::from_path("memory.fgb", None, source());
+        capped.limit = 100;
+        let capped = map.add_streamed("capped", capped);
+        let extent = Extent::new(-10.0, -10.0, 10.0, 10.0);
+        settle(&mut map, &extent);
+        let reads = |map: &crate::Map, id| map.layer(id).and_then(|l| l.source.as_ref()).map(|s| s.reads);
+        let window = |map: &crate::Map, id| map.layer(id).and_then(|l| l.source.as_ref()).and_then(|s| s.window().map(|w| w.complete));
+        assert_eq!((window(&map, whole), window(&map, capped)), (Some(true), Some(false)));
+        assert_eq!((reads(&map, whole), reads(&map, capped)), (Some(1), Some(1)));
+        let added = map.add_streamed("added", super::super::SourceLayer::from_path("memory.fgb", None, source()));
+        settle(&mut map, &extent);
+        assert_eq!((reads(&map, whole), reads(&map, capped), reads(&map, added)), (Some(1), Some(1), Some(1)));
+        map.layers.retain(|l| l.id != added);
+        settle(&mut map, &extent);
+        assert_eq!((reads(&map, whole), reads(&map, capped)), (Some(1), Some(1)));
+    }
+
     fn settle(map: &mut crate::Map, extent: &Extent) {
         map.sync_sources(extent, 1000.0, false);
         for layer in map.layers.iter_mut().filter(|l| l.visible) {
@@ -951,6 +974,45 @@ mod tests {
         assert!(base_bytes(&batch, &(!cache.own).then(|| cache.projected.to_vec())) <= bytes * 3 / 4);
         assert!(!batch.complete);
         assert!(read_with_fields(source.as_ref(), &Request::all(), bytes, &crate::Projection::WebMercator, 0, Some(usize::MAX)).is_err());
+    }
+
+    /// Reading the view again (a new definition query's) keeps the size of a row measured, and so how
+    /// many features a frame samples: the map drew the file again for the count alone. The read
+    /// itself still measures its rows within the budget, as the new query's may be far larger.
+    #[test]
+    fn reading_again_keeps_how_many_features_a_frame_samples_and_reads_within_the_budget() {
+        /// Counts the reads made without a budget.
+        struct Unbudgeted(Box<dyn FeatureSource>, Arc<std::sync::atomic::AtomicUsize>);
+        impl FeatureSource for Unbudgeted {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                self.0.info()
+            }
+            fn read(&self, req: &Request) -> Result<Batch> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.0.read(req)
+            }
+            fn read_budgeted(&self, req: &Request, bytes: usize) -> Result<Batch> {
+                self.0.read_budgeted(req, bytes)
+            }
+        }
+        let unbudgeted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = || unbudgeted.load(std::sync::atomic::Ordering::SeqCst);
+        let mut src = super::super::SourceLayer::from_path("memory.fgb", None, Box::new(Unbudgeted(source(), unbudgeted.clone())));
+        src.byte_budget = 64 * 1024;
+        let unmeasured = src.draw_limit();
+        src.projection = Some(crate::Projection::WebMercator);
+        let mut layer = crate::Layer::new_streamed(1, src);
+        assert!(!layer.sync_source(&Extent::new(-10.0, -10.0, 10.0, 10.0), true));
+        let src = layer.source.as_mut().unwrap();
+        let measured = src.draw_limit();
+        assert!(measured < unmeasured, "{measured}");
+        src.reread();
+        assert_eq!(src.draw_limit(), measured);
+        assert!(!layer.sync_source(&Extent::new(-10.0, -10.0, 10.0, 10.0), true));
+        assert_eq!((layer.dataset.features.is_empty(), reads()), (false, 0), "read again, within the budget");
+        // Another part of the same rows: their size is known.
+        assert!(!layer.sync_source(&Extent::new(0.0, 0.0, 0.5, 0.5), true));
+        assert_eq!(reads(), 1);
     }
 
     #[test]

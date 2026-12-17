@@ -207,6 +207,17 @@ isn't itself an entry in the log, as a saved file is). **Clear Log** empties it 
   larger folder, a header that couldn't be read, a data file elsewhere or missing, a linked ER Mapper
   dataset), a fingerprint of that path carries `incomplete`, saying why, and has no size, time or
   digest; these marks are kept when an entry's list is cut to 100.
+  The desktop and the phone show a project before its plain local raster files are read, so
+  its `project.open` entry (and that of `project.openText` or a project made from a template)
+  names each such file with `incomplete` set to `read after the project showed: not listed`
+  until the read lands; the entry then lists the file as any input. A read that fails, is
+  cancelled, is reloaded first or is stopped by another project opening keeps the mark and gives
+  why in parentheses. A file that two layers read keeps its mark until both reads have landed, and
+  for good, with why, if either failed; what each read saw is listed. A layer removed while its file
+  is read never lands, so its file's mark stays. An entry cleared from the log before the read lands
+  is not brought back, and one left with logging turned off keeps its mark as it was. Files
+  landing past the 100-fingerprint limit are counted in `inputs_omitted` and in the entry's one
+  omission notice, which is updated as more land.
   Older exported entries lack these optional fields, so their version and inputs are unknown.
 - **For the session only:** the log is kept in memory, across the projects opened or made in the
   session, until RustGIS closes or the log is cleared. A saved project, its recovery copy, a
@@ -330,7 +341,17 @@ opacity, the opacity applied to each of its layers. Web tile layers (XYZ, and WM
 outside it. The layers draw in the layer tree's order, also when the project sets an order of
 its own (noted). The map takes the project's
 coordinate system and its saved view (or its layers' extent, when that view shows none of them),
-with no basemap and no graticule, as QGIS draws it. A project in degrees (EPSG:4326 and other supported
+with no basemap and no graticule, as QGIS draws it. When the project's or a layer's authority
+code is QGIS-local (`USER:…`), blank, or unknown, RustGIS builds the coordinate system from its
+embedded WKT (preferred) or PROJ definition, keeping its datum transformation (`TOWGS84` /
+`+towgs84`) when present and noting any datum approximation or unusable definition. The map takes
+such a system as its projection only when an EPSG or ESRI code names it; a custom one leaves the
+map in Web Mercator, with an
+[`approximated.map-projection`](loss-codes.md#approximated.map-projection) notice. For sources
+without a coordinate system of their own (such as an ASCII grid or Shapefile without a `.prj`
+file, or a DXF), the layer's embedded definition supplies the source coordinate system without
+overriding a standalone `.prj` on an ASCII grid or Shapefile (the DXF reader never reads a `.prj`
+sidecar, so DXF always takes the layer's definition). A project in degrees (EPSG:4326 and other supported
 longitude/latitude systems) opens in the Equirectangular projection, the plate carrée QGIS draws
 it in; a map QGIS turned keeps its rotation. The project's bookmarks come in at their places (from
 the coordinate system each was saved in), turned as QGIS turns them; their groups are noted. Its
@@ -367,8 +388,16 @@ Each layer keeps its look:
   or there are more than 200 rules, or they are too long for one expression, every feature is
   drawn with the first rule's symbol, noted; when no rule draws (each switched off, or none with
   a symbol), nothing is drawn, as with QGIS's null renderer (an extrusion the layer had is taken
-  off). The inverted polygon and merged feature renderers
-  are drawn by the renderer inside them, noted. The point cluster renderer becomes
+  off). The inverted polygon renderer becomes
+  [Fill outside](cartography.md#fill-outside) and the merged feature renderer
+  [Merge features](cartography.md#merge-features), each drawn with the renderer inside it; the
+  inverted polygon renderer's "Merge polygons before rendering", or a merged feature renderer
+  around it, turns on both. As in QGIS, Fill outside goes only on a polygon layer and Merge
+  features on a polygon or line layer (on another, the renderer inside draws it, noted), and an
+  inverted polygon renderer around a merged feature renderer draws nothing, noted. Where the
+  layer draws its features apart (styled feature by feature, extruded, or read in place from its
+  file), the setting is kept and the notes say why. A style without either turns off the layer's
+  own Merge features and Fill outside, as QGIS's renderer replaces the one it had, noted. The point cluster renderer becomes
   [clusters](cartography.md#layer-effects) on a point layer and the point displacement renderer
   [displacement](cartography.md#layer-effects), each drawing its points with the renderer inside
   it (around a renderer that draws nothing, nothing is grouped): its distance in millimetres, points, pixels or inches as points, held to 1 to 200 (one in
@@ -496,7 +525,9 @@ Each layer keeps its look:
   paletted as Unique Values, multiband colour as RGB and hillshade as Shaded Relief; with the
   contrast enhancement's bounds as the stretch (following the view when QGIS works them out from
   the canvas), brightness, contrast and gamma, bilinear resampling, and the values its
-  transparency, clipping and no-data settings hide as the raster's mask.
+  transparency, clipping and no-data settings hide as the raster's mask. One of these numbers past
+  what RustGIS takes is drawn as the nearest it does, noted with the loss code
+  [`changed.repaired`](loss-codes.md#changed.repaired).
 - **Labels**: simple and rule-based, each rule a label class whose SQL clause is its filter and
   its parents' (an else rule's: none of its siblings'), with the text's field, size, colour,
   bold, italic and letter spacing, its font family (drawn in it where it is installed, else in
@@ -762,7 +793,9 @@ Tab, Enter, Space and arrow key bindings can override their usual keyboard navig
 Click a displayed key to remove it, **Reset {key}** (for example, **Reset Ctrl+T**) to restore a default key, or **Reset All** to restore
 all defaults. These changes are saved as a user preference on this device. Copy, Cut and Paste stay
 fixed. While typing, shortcuts without Ctrl/⌘ are paused, including Shift and Alt combinations. During
-first-person navigation, unmodified shortcuts are paused except Escape, Home and Delete. Browsers may
+first-person navigation, unmodified shortcuts are paused, except Escape, Home and Delete, while the
+map has the keys, and W A S D Q E walk the map only then; in a layout, the attribute table and the
+Layers pane they work as usual. Browsers may
 reserve some shortcuts. In Command Search, right-click a command and choose **Keyboard Shortcuts**
 to open it in the editor. If saved preferences are unreadable or exceed the supported limits, the
 original value is preserved and edits apply only to the current session. **Reset All** explicitly
@@ -874,7 +907,8 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
           step replays on that layer whichever is selected then; where two layers share a name it
           replays on the first, so rename one first (the recording says so). A command holding a password, key or token (a database
           connection, a signed address) isn't recorded, nor is data added from a download, which is
-          kept for the session only. A plain `key` parameter that doesn't read as an access key (a
+          kept for the session only, nor are Paste Symbology and Paste Layers, which use what was
+          copied in the session. A plain `key` parameter that doesn't read as an access key (a
           field or a lookup key, say) is recorded, and the recording warns that it might be one:
           delete that step before sharing the task if it is.
     - **Edit Steps** gives each step ▲ ▼ to reorder it, **Edit** for its title and instructions, and
@@ -889,13 +923,17 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Thumbnails** for the project and for each map, from the view or an image.
 - **Animation**: add keyframes (views), play them, and export the moves as a zip of PNG frames
   on desktop (the path must end in `.zip`). Each frame is 640 × 400 pixels; `animation.export`'s `width` (64 to 1920) and
-  `height` (64 to 1080) each change one side, the other keeping its default. A frame shows the map
+  `height` (64 to 1080) each change one side, the other keeping its default, and `fps` (1 to 30, 10 by default) sets the frames a second. A value outside its range, or one that isn't a number, is refused, naming the range. A frame shows the map
   view at its current size, at each keyframe's centre, scale, bearing and pitch, fitted into the frame as an
   exported map is: a frame of another shape shows more ground on both sides of one axis, and a
   frame smaller than the view is drawn at a smaller scale, which layer and label scale ranges
   follow. That scale stops at the map's farthest and closest zooms: a frame far smaller than a
   view already zoomed out near the farthest shows only the middle of the view, cut on one side
-  or both, which the export says, and a frame larger than a view at the closest zoom shows more ground round it.
+  or both, which the export says (`dropped.view-extent`), as Export Map, Export Orbit and the time animation do for theirs, and a frame larger than a view at the closest zoom shows more ground round it. A frame whose centre the map's projection can't place, such as one on the way to a keyframe outside a UTM zone, ends the export with an error naming the keyframes it falls between; nothing is written.
+  The frames are drawn from a copy of the map made as the export starts. In the desktop app **Export** draws them
+  in the background, so the window stays free: the status bar shows the export, how far it has come
+  and **Cancel**, which stops it between frames and writes nothing, so a file already at that path
+  stays as it was. From a script or the command line the command runs to its end before it answers.
   Between two keyframes the view turns the short way round (from 350° to 10° it turns 20°
   through north) and tilts as smoothly as it moves. A keyframe added before RustGIS kept bearing
   and pitch follows the view's own as it is when the animation plays or is exported. A project
@@ -937,14 +975,21 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       back), `time.fields` (a layer's date fields) and `time.unbind`:
       `rustgis-cli run --cmd 'layer.addData={"path":"quakes.csv"}' --cmd 'time.bind={"layer":"quakes","unit":"year","show":"cumulative"}' --cmd 'time.goTo={"date":"2018"}'`.
     - **Export** on desktop writes the steps as an animated GIF (`time.export` also writes a zip of PNG
-      frames). The slider, its window and the bindings are saved with the project; the off button
-      turns it off and every feature shows again.
+      frames). Its `width` (64 to 1920, 640 by default), `height` (64 to 1080, 400 by default) and
+      `speed` (16 to 60000 milliseconds a frame, the slider's by default) are refused outside their
+      ranges, or when they aren't numbers. The slider, its window and the bindings are saved with
+      the project; the off button turns it off and every feature shows again.
 - **Time Series**: a Zarr variable's values through time at points clicked on the map, as lines on
   one chart; see [Zarr stores](data.md#zarr-stores).
 - **Profile**: elevation profiles along clicked points or selected lines, auto-completed to the
   raster's edge, or across a line (a cross section), with gain, loss and a chart. Move the pointer
   along the chart to read the distance and elevation there and see that place marked on the map; a
-  place with no elevation reads *no data*.
+  place with no elevation, off the raster or on no-data, reads *no data*, and a notice
+  ([`dropped.calculation-result`](loss-codes.md#dropped.calculation-result)) counts the points
+  without one. On a raster read in place from a file, the pane's profiles
+  read the overview the layer holds, and a notice
+  ([`approximated.overview`](loss-codes.md#approximated.overview)) says so; run through
+  `rustgis-cli mcp` (not attached to the app) or a script outside the app, `profile.*` reads the part of the file under the line.
 - **Infographics** (Home tab) summarise what's in view: counts, totals and top categories.
   **Chart this layer…** on a layer's card offers **Bar** and **Scatter**. For a scatter plot,
   choose numeric X and Y fields. Each feature with two finite values adds one point, including
