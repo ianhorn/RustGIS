@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::lidar::{Cloud, MAX_POINTS};
 use crate::loss::{LossCode, Note};
 use crate::raster::Crs;
-use crate::{DataError, Dataset, Feature, Field, FieldType, GeometryType, ReadReport, Result, Value};
+use crate::{DataError, Dataset, Field, FieldType, GeometryType, ReadReport, Result, Value};
 use rustgis_geom::Coord;
 
 /// What a `.vpc` given as bytes (an upload, a download) is told: its tiles aren't with it.
@@ -102,16 +102,22 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
     Ok((found, left))
 }
 
-/// The point count in a tile's header.
-fn count_of(path: &Path) -> Result<u64> {
-    crate::open_guard::check(path)?;
-    // Before the open: opening a named pipe waits for a writer, and Cancel can't end that.
+/// Refuses a path that isn't a regular file, before it is opened: opening a named pipe waits for a
+/// writer, and Cancel can't end that.
+fn regular(path: &Path) -> Result<()> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(DataError::Format("not a file".into()));
     }
+    Ok(())
+}
+
+/// A tile's header: its point count, and whether its points have colours.
+fn header_of(path: &Path) -> Result<(u64, bool)> {
+    regular(path)?;
     let mut head = Vec::with_capacity(375);
     std::fs::File::open(path)?.take(375).read_to_end(&mut head)?;
-    Ok(crate::lidar::header(&head)?.count)
+    let h = crate::lidar::header(&head)?;
+    Ok((h.count, matches!(h.format, 2 | 3 | 5 | 7 | 8 | 10)))
 }
 
 /// One kind of notice the tiles gave: the first tile's, and how many tiles gave it.
@@ -138,6 +144,7 @@ fn keep(said: &mut Vec<Said>, tile: &str, note: Note) {
 /// point counts. `crs` overrides every tile's own system. A tile that can't be read is said and
 /// left out; tiles in different systems are refused.
 pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
+    regular(path).map_err(|e| bad(name, e))?;
     let mut text = Vec::new();
     crate::provenance::open(path)?.take(MAX_VPC_BYTES + 1).read_to_end(&mut text)?;
     if text.len() as u64 > MAX_VPC_BYTES {
@@ -146,16 +153,38 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
     let (found, mut left) = tiles(&text, name, path.parent().unwrap_or(Path::new(".")))?;
     drop(text);
     let mut readable: Vec<(Tile, u64)> = Vec::with_capacity(found.len());
+    let mut has_rgb = false;
     for tile in found {
         crate::progress::check()?;
-        match count_of(&tile.path) {
-            Ok(count) => readable.push((tile, count)),
+        // A run kept out of RustGIS's own folders is kept out of them for the tiles too: the
+        // admission saw only the list. A refusal stops the read rather than leaving the tile out.
+        crate::open_guard::check_named_by(&tile.path, path)?;
+        match header_of(&tile.path) {
+            Ok((count, rgb)) => {
+                has_rgb |= rgb;
+                readable.push((tile, count));
+            }
             Err(e) => left.push(LeftOut { name: tile.name, why: e.to_string(), points: tile.listed.max(1) }),
         }
     }
     let total = readable.iter().fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
 
-    let mut features: Vec<Feature> = Vec::new();
+    // The fields are known from the headers, so each tile's rows go straight into the layer's
+    // columns: the sample isn't held twice.
+    let mut fields = vec![
+        Field::new("z", FieldType::Double),
+        Field::new("intensity", FieldType::Integer),
+        Field::new("classification", FieldType::Integer),
+        Field::new("return", FieldType::Integer),
+    ];
+    if has_rgb {
+        for c in ["red", "green", "blue"] {
+            fields.push(Field::new(c, FieldType::Integer));
+        }
+    }
+    let width = fields.len();
+    let mut ds = Dataset::new(name, GeometryType::Point, fields);
+    let mut shown = 0usize;
     let mut places: Option<Vec<Coord>> = None;
     let mut report = ReadReport::default();
     let mut said: Vec<Said> = Vec::new();
@@ -163,8 +192,7 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
     // whose dataset says how they are held.
     let mut first: Option<(String, Option<Crs>)> = None;
     let mut held = None;
-    let (mut counted, mut read_tiles, mut sampled, mut has_rgb) = (0u64, 0usize, false, false);
-    // The rows' values past the four every point has: red, green and blue, where the tile has them.
+    let (mut counted, mut read_tiles, mut sampled) = (0u64, 0usize, false);
     let tile_count = readable.len();
     crate::progress::begin(tile_count);
     for (tile, count) in readable {
@@ -207,8 +235,6 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
         for note in cloud.report.messages {
             keep(&mut said, &tile.name, note);
         }
-        let rgb = cloud.ds.field_index("red").is_some();
-        has_rgb |= rgb;
         if held.is_none() && !cloud.ds.features.is_empty() {
             held = Some((cloud.ds.crs, cloud.ds.held_in));
         }
@@ -217,15 +243,18 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
             (Some(all), Some(own)) => all.extend(own),
             (Some(all), None) => all.extend(std::iter::repeat_n(Coord::new(f64::NAN, f64::NAN), rows.len())),
             (None, Some(own)) => {
-                let mut all = vec![Coord::new(f64::NAN, f64::NAN); features.len()];
+                let mut all = vec![Coord::new(f64::NAN, f64::NAN); shown];
                 all.extend(own);
                 places = Some(all);
             }
             (None, None) => {}
         }
         for mut row in rows {
-            row.id = features.len() as u64;
-            features.push(row);
+            row.id = shown as u64;
+            // A tile without colours has none here, rather than black.
+            row.attrs.resize(width, Value::Null);
+            ds.features.push_row(row);
+            shown += 1;
         }
     }
     if read_tiles == 0 {
@@ -233,28 +262,9 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
         return Err(bad(name, format!("none of its tiles can be read ({why})")));
     }
 
-    let mut fields = vec![
-        Field::new("z", FieldType::Double),
-        Field::new("intensity", FieldType::Integer),
-        Field::new("classification", FieldType::Integer),
-        Field::new("return", FieldType::Integer),
-    ];
-    if has_rgb {
-        for c in ["red", "green", "blue"] {
-            fields.push(Field::new(c, FieldType::Integer));
-        }
-    }
-    let width = fields.len();
-    let mut ds = Dataset::new(name, GeometryType::Point, fields);
     if let Some((crs, held_in)) = held {
         ds.crs = crs;
         ds.held_in = held_in;
-    }
-    let shown = features.len();
-    for mut row in features {
-        // A tile without colours has none here, rather than black.
-        row.attrs.resize(width, Value::Null);
-        ds.features.push_row(row);
     }
 
     for s in said {
@@ -397,6 +407,29 @@ mod tests {
         let cloud = read(&dir.list(&["../tiles/a.las", "../tiles/folder.las"]), "area", None).unwrap();
         let said = losses(&cloud);
         assert!(said.len() == 1 && said[0].1.contains("folder.las (not a file)"), "{said:?}");
+    }
+
+    #[test]
+    fn a_list_that_isnt_a_regular_file_is_refused() {
+        let dir = Dir::new("list-not-a-file");
+        std::fs::create_dir(dir.0.join("lists").join("folder.vpc")).unwrap();
+        let why = read(&dir.0.join("lists").join("folder.vpc"), "folder", None).err().unwrap().to_string();
+        assert!(why.contains("not a file"), "{why}");
+    }
+
+    /// A guarded run that may read the list may not read, through it, a tile in a protected folder.
+    #[test]
+    fn a_tile_in_a_protected_folder_is_refused_under_a_guard() {
+        let dir = Dir::new("guarded");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let list = dir.list(&["../tiles/a.las"]);
+        let protected = std::fs::canonicalize(dir.0.join("tiles")).unwrap();
+        let guard = crate::open_guard::Guard::new(vec![protected], std::slice::from_ref(&list), "run it yourself");
+        let why = crate::open_guard::with_guard(Some(guard), || read(&list, "area", None)).err().unwrap().to_string();
+        assert!(why.contains("RustGIS's own settings"), "{why}");
+        // Without the tiles' folder protected, the same run reads them.
+        let open = crate::open_guard::Guard::new(vec![dir.0.join("elsewhere")], std::slice::from_ref(&list), "run it yourself");
+        assert!(crate::open_guard::with_guard(Some(open), || read(&list, "area", None)).is_ok());
     }
 
     #[test]
