@@ -314,7 +314,8 @@ mod parse {
 
     impl Keys for Assets {
         fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
-            let Some(href) = map.next_value::<Lenient<Asset>>()?.0.href else { return Ok(()) };
+            // An empty address is none, so another asset that is a LAS or LAZ file stands in.
+            let Some(href) = map.next_value::<Lenient<Asset>>()?.0.href.filter(|h| !h.is_empty()) else { return Ok(()) };
             if key == "data" {
                 self.data = Some(href);
             } else if self.lidar.is_none() && crate::lidar::is_lidar_name(&href) {
@@ -415,8 +416,13 @@ fn keep(said: &mut Vec<Said>, tile: &str, note: Note) {
 
 /// Reads the tiles a `.vpc` lists as one display cloud, sharing [`MAX_POINTS`] among them by their
 /// point counts. `crs` overrides every tile's own system. A tile that can't be read is said and
-/// left out; tiles in different systems are refused.
+/// left out, a tile named again is read once, and tiles in different systems are refused.
 pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
+    read_within(path, name, crs, MAX_POINTS)
+}
+
+/// [`read`], showing at most `max` points.
+fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<Cloud> {
     regular(path).map_err(|e| bad(name, e))?;
     let mut text = Vec::new();
     crate::provenance::open(path)?.take(MAX_VPC_BYTES + 1).read_to_end(&mut text)?;
@@ -427,8 +433,15 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
     drop(text);
     let mut readable: Vec<(Tile, u64)> = Vec::with_capacity(found.len());
     let mut has_rgb = false;
+    // A tile named twice is read once: its points would be shown, and counted, twice.
+    let mut seen = std::collections::HashSet::new();
+    let mut again: Vec<String> = Vec::new();
     for tile in found {
         crate::progress::check()?;
+        if !seen.insert(std::fs::canonicalize(&tile.path).unwrap_or_else(|_| tile.path.clone())) {
+            again.push(tile.name);
+            continue;
+        }
         // A run kept out of RustGIS's own folders is kept out of them for the tiles too: the
         // admission saw only the list. A refusal stops the read rather than leaving the tile out.
         crate::open_guard::check_named_by(&tile.path, path)?;
@@ -469,14 +482,16 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
     // The brightest colour value over every tile read: whether the list's colours are 8-bit is
     // decided once, so one tile isn't scaled differently from the others.
     let mut brightest = 0u16;
+    // Tiles with colours that never pass 255, which a brighter tile makes read as 16-bit.
+    let mut dim: Vec<String> = Vec::new();
     let tile_count = readable.len();
     crate::progress::begin(tile_count);
     for (tile, count) in readable {
         crate::progress::check()?;
-        let cap = if total <= MAX_POINTS as u64 {
-            MAX_POINTS
+        let cap = if total <= max as u64 {
+            max
         } else {
-            usize::try_from(u128::from(count).saturating_mul(MAX_POINTS as u128) / u128::from(total)).unwrap_or(MAX_POINTS).max(1)
+            usize::try_from(u128::from(count).saturating_mul(max as u128) / u128::from(total)).unwrap_or(max).max(1)
         };
         // The tile's own progress would restart the count: it still stops on Cancel.
         let read = crate::progress::without_counting(|| -> Result<Cloud> {
@@ -508,6 +523,9 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
         read_tiles += 1;
         sampled |= cloud.count > cap as u64;
         brightest = brightest.max(cloud.brightest);
+        if (1..=255).contains(&cloud.brightest) {
+            dim.push(tile.name.clone());
+        }
         report.skipped += cloud.report.skipped;
         for note in cloud.report.messages {
             keep(&mut said, &tile.name, note);
@@ -553,6 +571,20 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
                 }
             }
         }
+        // Alone, such a tile would be read as 8-bit: which it is can't be told, so it is said.
+        if let Some(one) = dim.first() {
+            let more = match dim.len() - 1 {
+                0 => String::new(),
+                1 => " (and 1 more tile)".to_string(),
+                n => format!(" (and {n} more tiles)"),
+            };
+            report.messages.push(Note::loss(
+                LossCode::AssumedColourDepth,
+                format!(
+                    "{name}: the colours of {one}{more} never pass 255 and are read as 16-bit, as its other tiles' are: if they are 8-bit, they show dark"
+                ),
+            ));
+        }
     }
 
     if let Some((crs, held_in)) = held {
@@ -583,6 +615,17 @@ pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
         report
             .messages
             .push(Note::loss(LossCode::DroppedFeature, format!("{name}: {} of its {listed} tiles are not shown: {which}", left.len())));
+    }
+    if let Some(one) = again.first() {
+        let more = match again.len() - 1 {
+            0 => String::new(),
+            1 => " (and 1 more)".to_string(),
+            n => format!(" (and {n} more)"),
+        };
+        report.messages.push(Note::loss(
+            LossCode::DroppedFeature,
+            format!("{name}: it names {one}{more} again, read once: the repeats are not shown"),
+        ));
     }
     // The tiles left out count too, so a partial cloud is never taken as read whole.
     let count = left.iter().fold(counted, |sum, l| sum.saturating_add(l.points));
@@ -745,9 +788,63 @@ mod tests {
         assert_eq!(colours(&both, 0), [Value::Int(255), Value::Int(128), Value::Int(0)]);
         assert_eq!(colours(&both, 1), [Value::Int(0), Value::Int(0), Value::Int(0)]);
         assert_eq!(colours(&both, 2), [Value::Null, Value::Null, Value::Null]);
-        // By itself the dark tile's colours are 8-bit, kept as they are.
+        // Which the dark tile's colours are can't be told, so reading them as 16-bit is said.
+        let said = losses(&both);
+        assert!(said.len() == 1 && said[0].0 == LossCode::AssumedColourDepth && said[0].1.contains("dark.las"), "{said:?}");
+        // By itself the dark tile's colours are 8-bit, kept as they are; nothing is assumed of a
+        // list of bright tiles.
         let alone = read(&dir.list(&["../tiles/dark.las"]), "area", None).unwrap();
         assert_eq!(colours(&alone, 0), [Value::Int(200), Value::Int(100), Value::Int(50)]);
+        assert!(losses(&alone).is_empty());
+        assert!(losses(&read(&dir.list(&["../tiles/bright.las", "../tiles/plain.las"]), "area", None).unwrap()).is_empty());
+    }
+
+    /// A tile named twice is read once, and said; its points count once.
+    #[test]
+    fn a_tile_named_twice_is_read_once() {
+        let dir = Dir::new("twice");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2), (1.5, 2.5, 3.5, 2)], 0);
+        let list = dir.list(&["../tiles/a.las", "./../tiles/a.las"]);
+        let cloud = read(&list, "area", None).unwrap();
+        assert_eq!((cloud.ds.features.len(), cloud.count), (2, 2));
+        let said = losses(&cloud);
+        assert!(said.len() == 1 && said[0].0 == LossCode::DroppedFeature && said[0].1.contains("names a.las again"), "{said:?}");
+        // The cloud is still read whole.
+        assert!(crate::source::materialize(&LidarSource::open_vpc(&list, "area", None).unwrap()).is_ok());
+    }
+
+    /// An empty `data` address is none: a LAS or LAZ asset beside it is read.
+    #[test]
+    fn an_empty_data_address_gives_way_to_a_las_asset() {
+        let dir = Dir::new("empty-data");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let path = dir.0.join("lists").join("area.vpc");
+        let feature = json!({"assets": {"data": {"href": " "}, "points": {"href": "../tiles/a.las"}}});
+        std::fs::write(&path, json!({"features": [feature]}).to_string()).unwrap();
+        let cloud = read(&path, "area", None).unwrap();
+        assert_eq!(cloud.ds.features.len(), 1);
+        assert!(losses(&cloud).is_empty(), "{:?}", losses(&cloud));
+    }
+
+    /// A list past its points to show is sampled across its tiles, and says so; one within them
+    /// doesn't.
+    #[test]
+    fn a_list_past_its_points_is_sampled_and_said() {
+        let dir = Dir::new("sampled");
+        let points = [(1.0, 2.0, 3.0, 2), (1.5, 2.5, 3.5, 2), (2.0, 3.0, 4.0, 2), (2.5, 3.5, 4.5, 2)];
+        dir.tile("a.las", &points, 0);
+        dir.tile("b.las", &points, 0);
+        let list = dir.list(&["../tiles/a.las", "../tiles/b.las"]);
+        let cloud = read_within(&list, "area", None, 4).unwrap();
+        assert_eq!((cloud.ds.features.len(), cloud.count), (4, 8));
+        let said = losses(&cloud);
+        assert!(
+            said.len() == 1 && said[0].0 == LossCode::DroppedOverLimit && said[0].1.contains("4 of the 8 points in its 2 tiles"),
+            "{said:?}"
+        );
+        let whole = read_within(&list, "area", None, 8).unwrap();
+        assert_eq!(whole.ds.features.len(), 8);
+        assert!(losses(&whole).is_empty(), "{:?}", losses(&whole));
     }
 
     /// A list past [`MAX_TILES`] is refused as it is parsed: its features aren't kept as a tree.
