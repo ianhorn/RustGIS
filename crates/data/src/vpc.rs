@@ -68,29 +68,302 @@ fn local(href: &str, folder: &Path) -> std::result::Result<PathBuf, &'static str
     Ok(folder.join(href.replace('\\', "/")))
 }
 
-/// The tiles a list names, and those it names that can't be opened.
+/// A list's features as they are parsed: only what [`tiles`] reads of each is kept, and no more
+/// than [`MAX_TILES`] of them, so a hostile list can't grow a tree of values far past its size.
+mod parse {
+    use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    /// What a JSON object gives, field by field; anything else is taken as an empty one.
+    pub(super) trait Keys: Default {
+        fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error>;
+    }
+
+    /// An object read through [`Keys`], or the default for a value that isn't one.
+    pub(super) struct Lenient<T>(pub(super) T);
+
+    /// A number, a string: `None` for a value of another kind.
+    pub(super) struct Num(pub(super) Option<u64>);
+    pub(super) struct Text(pub(super) Option<String>);
+
+    /// Reads past a value of another kind, keeping nothing.
+    macro_rules! other_kinds {
+        ($out:expr) => {
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok($out)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok($out)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok($out)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok($out)
+            }
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok($out)
+            }
+        };
+    }
+
+    struct ObjectOf<T>(PhantomData<T>);
+
+    impl<'de, T: Keys> Visitor<'de> for ObjectOf<T> {
+        type Value = Lenient<T>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a JSON value")
+        }
+        other_kinds!(Lenient(T::default()));
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Lenient(T::default()))
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Lenient(T::default()))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = T::default();
+            while let Some(key) = map.next_key::<String>()? {
+                out.take(&key, &mut map)?;
+            }
+            Ok(Lenient(out))
+        }
+    }
+
+    impl<'de, T: Keys> Deserialize<'de> for Lenient<T> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(ObjectOf(PhantomData))
+        }
+    }
+
+    struct NumVisitor;
+
+    impl<'de> Visitor<'de> for NumVisitor {
+        type Value = Num;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a JSON value")
+        }
+        other_kinds!(Num(None));
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Num(Some(v)))
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Num(None))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Num(None))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Num {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(NumVisitor)
+        }
+    }
+
+    struct TextVisitor;
+
+    impl<'de> Visitor<'de> for TextVisitor {
+        type Value = Text;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a JSON value")
+        }
+        other_kinds!(Text(None));
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Text(None))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Text(Some(v.trim().to_string())))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Text(None))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Text {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(TextVisitor)
+        }
+    }
+
+    /// The list: its features, if it has a list of them.
+    #[derive(Default)]
+    pub(super) struct Doc {
+        pub(super) features: Option<Features>,
+    }
+
+    impl Keys for Doc {
+        fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+            if key == "features" {
+                self.features = map.next_value::<Option<Features>>()?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    /// The first [`super::MAX_TILES`] features, and how many there are in all.
+    pub(super) struct Features {
+        pub(super) kept: Vec<Feature>,
+        pub(super) count: usize,
+    }
+
+    struct FeaturesVisitor;
+
+    impl<'de> Visitor<'de> for FeaturesVisitor {
+        type Value = Option<Features>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+            let mut kept = Vec::new();
+            while kept.len() < super::MAX_TILES {
+                match seq.next_element::<Lenient<Feature>>()? {
+                    Some(f) => kept.push(f.0),
+                    None => return Ok(Some(Features { count: kept.len(), kept })),
+                }
+            }
+            // Past the limit the rest are only counted, for the refusal.
+            let mut count = kept.len();
+            while seq.next_element::<IgnoredAny>()?.is_some() {
+                count = count.saturating_add(1);
+            }
+            Ok(Some(Features { kept, count }))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Features {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(FeaturesVisitor)?.ok_or_else(|| serde::de::Error::custom("not a list"))
+        }
+    }
+
+    /// Of one feature: the point count its properties give, and the address of its `data` asset
+    /// and of the first asset that is a LAS or LAZ file.
+    #[derive(Default)]
+    pub(super) struct Feature {
+        pub(super) listed: u64,
+        pub(super) data: Option<String>,
+        pub(super) lidar: Option<String>,
+    }
+
+    impl Keys for Feature {
+        fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+            match key {
+                "properties" => self.listed = map.next_value::<Lenient<Properties>>()?.0.listed,
+                "assets" => {
+                    let assets = map.next_value::<Lenient<Assets>>()?.0;
+                    (self.data, self.lidar) = (assets.data, assets.lidar);
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Properties {
+        listed: u64,
+    }
+
+    impl Keys for Properties {
+        fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+            if key == "pc:count" {
+                self.listed = map.next_value::<Num>()?.0.unwrap_or(0);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Assets {
+        data: Option<String>,
+        lidar: Option<String>,
+    }
+
+    impl Keys for Assets {
+        fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+            let Some(href) = map.next_value::<Lenient<Asset>>()?.0.href else { return Ok(()) };
+            if key == "data" {
+                self.data = Some(href);
+            } else if self.lidar.is_none() && crate::lidar::is_lidar_name(&href) {
+                self.lidar = Some(href);
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Asset {
+        href: Option<String>,
+    }
+
+    impl Keys for Asset {
+        fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+            if key == "href" {
+                self.href = map.next_value::<Text>()?.0;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A tile's name for notices: the last part of its address, without a web address's query or
+/// fragment (a presigned address's signature is in its query).
+fn short_name(href: &str) -> String {
+    let path = if href.contains("://") { href.split(['?', '#']).next().unwrap_or(href) } else { href };
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+/// The tiles a list names, and those it names that can't be opened. The list is parsed in one
+/// step (at most [`MAX_VPC_BYTES`]) that doesn't look at Cancel.
 fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftOut>)> {
-    let doc: serde_json::Value = serde_json::from_slice(text).map_err(|e| bad(name, format!("not a readable .vpc ({e})")))?;
-    let features = doc
-        .get("features")
-        .and_then(|f| f.as_array())
-        .ok_or_else(|| bad(name, "not a virtual point cloud (it has no list of features)"))?;
-    if features.len() > MAX_TILES {
-        return Err(bad(name, format!("it lists {} tiles, more than the {MAX_TILES} read at once", features.len())));
+    let doc: parse::Lenient<parse::Doc> = serde_json::from_slice(text).map_err(|e| bad(name, format!("not a readable .vpc ({e})")))?;
+    let features = doc.0.features.ok_or_else(|| bad(name, "not a virtual point cloud (it has no list of features)"))?;
+    if features.count > MAX_TILES {
+        return Err(bad(name, format!("it lists {} tiles, more than the {MAX_TILES} read at once", features.count)));
     }
     let (mut found, mut left) = (Vec::new(), Vec::new());
-    for (i, feature) in features.iter().enumerate() {
-        let listed = feature.pointer("/properties/pc:count").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        let href_of = |asset: &serde_json::Value| asset.get("href").and_then(|h| h.as_str()).map(str::trim).map(str::to_string);
-        let assets = feature.get("assets").and_then(|a| a.as_object());
-        let href = assets.and_then(|a| {
-            a.get("data").and_then(href_of).or_else(|| a.values().filter_map(href_of).find(|h| crate::lidar::is_lidar_name(h)))
-        });
-        let Some(href) = href.filter(|h| !h.is_empty()) else {
+    for (i, feature) in features.kept.into_iter().enumerate() {
+        let listed = feature.listed;
+        let Some(href) = feature.data.or(feature.lidar).filter(|h| !h.is_empty()) else {
             left.push(LeftOut { name: format!("tile {}", i + 1), why: "it names no file".into(), points: listed.max(1) });
             continue;
         };
-        let short = href.rsplit(['/', '\\']).next().unwrap_or(&href).to_string();
+        let short = short_name(&href);
         match local(&href, folder) {
             Ok(_) if !crate::lidar::is_lidar_name(&href) => {
                 left.push(LeftOut { name: short, why: "not a LAS or LAZ file".into(), points: listed.max(1) });
@@ -475,6 +748,54 @@ mod tests {
         // By itself the dark tile's colours are 8-bit, kept as they are.
         let alone = read(&dir.list(&["../tiles/dark.las"]), "area", None).unwrap();
         assert_eq!(colours(&alone, 0), [Value::Int(200), Value::Int(100), Value::Int(50)]);
+    }
+
+    /// A list past [`MAX_TILES`] is refused as it is parsed: its features aren't kept as a tree.
+    #[test]
+    fn a_list_of_too_many_tiles_is_refused() {
+        let dir = Dir::new("too-many");
+        let path = dir.0.join("lists").join("many.vpc");
+        let features = vec!["{}"; MAX_TILES + 1].join(",");
+        std::fs::write(&path, format!(r#"{{"type": "FeatureCollection", "features": [{features}]}}"#)).unwrap();
+        let why = read(&path, "many", None).err().unwrap().to_string();
+        assert!(why.contains(&format!("it lists {} tiles", MAX_TILES + 1)), "{why}");
+    }
+
+    /// Features of other shapes are tiles that name no file, not a refusal of the list; values of
+    /// other kinds are read past.
+    #[test]
+    fn features_of_other_shapes_are_left_out() {
+        let dir = Dir::new("shapes");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let path = dir.0.join("lists").join("shapes.vpc");
+        let text = r#"{"stac": [1, {"a": null}], "features": [
+            3, "x", null, [1, 2],
+            {"properties": "none", "assets": 7},
+            {"properties": {"pc:count": "5"}, "assets": {"data": {"href": 4}}},
+            {"properties": {"pc:count": 1, "other": {"deep": [true, 1.5, -2]}},
+             "assets": {"thumb": {"href": "../tiles/a.png"}, "copc": {"title": "t", "href": " ../tiles/a.las "}}}
+        ]}"#;
+        std::fs::write(&path, text).unwrap();
+        let cloud = read(&path, "shapes", None).unwrap();
+        assert_eq!(cloud.ds.features.len(), 1);
+        let said = losses(&cloud);
+        assert!(said.len() == 1 && said[0].1.contains("6 of its 7 tiles"), "{said:?}");
+        // A null list of features is no list.
+        std::fs::write(&path, r#"{"features": null}"#).unwrap();
+        assert!(read(&path, "shapes", None).err().unwrap().to_string().contains("no list of features"));
+    }
+
+    /// A web address's query, which holds a presigned address's signature, isn't in the notice.
+    #[test]
+    fn a_web_address_is_named_without_its_query() {
+        assert_eq!(short_name("https://example.com/a/web.las?X-Amz-Signature=secret#f"), "web.las");
+        // A file's name may hold either mark.
+        assert_eq!(short_name("../tiles/tile#1?.las"), "tile#1?.las");
+        let dir = Dir::new("query");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let cloud = read(&dir.list(&["../tiles/a.las", "https://example.com/web.las?X-Amz-Signature=secret"]), "area", None).unwrap();
+        let said = losses(&cloud);
+        assert!(said.len() == 1 && said[0].1.contains("web.las (a web address") && !said[0].1.contains("secret"), "{said:?}");
     }
 
     #[test]
