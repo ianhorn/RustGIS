@@ -316,10 +316,13 @@ mod parse {
         fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
             // An empty address is none, so another asset that is a LAS or LAZ file stands in.
             let Some(href) = map.next_value::<Lenient<Asset>>()?.0.href.filter(|h| !h.is_empty()) else { return Ok(()) };
+            // A LAS or LAZ asset is read before a `data` asset that isn't one (a web address, a
+            // .json): `data` first among them.
+            if crate::lidar::is_lidar_name(&href) && (key == "data" || self.lidar.is_none()) {
+                self.lidar = Some(href.clone());
+            }
             if key == "data" {
                 self.data = Some(href);
-            } else if self.lidar.is_none() && crate::lidar::is_lidar_name(&href) {
-                self.lidar = Some(href);
             }
             Ok(())
         }
@@ -360,7 +363,7 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
     let (mut found, mut left) = (Vec::new(), Vec::new());
     for (i, feature) in features.kept.into_iter().enumerate() {
         let listed = feature.listed;
-        let Some(href) = feature.data.or(feature.lidar).filter(|h| !h.is_empty()) else {
+        let Some(href) = feature.lidar.or(feature.data).filter(|h| !h.is_empty()) else {
             left.push(LeftOut { name: format!("tile {}", i + 1), why: "it names no file".into(), points: listed.max(1) });
             continue;
         };
@@ -627,6 +630,21 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
             format!("{name}: it names {one}{more} again, read once: the repeats are not shown"),
         ));
     }
+    // One notice for each kind of loss: the list's own and its tiles' of one code are said together.
+    let mut merged: Vec<Note> = Vec::new();
+    let prefix = format!("{name}: ");
+    for note in std::mem::take(&mut report.messages) {
+        match note.loss.and_then(|code| merged.iter_mut().find(|m| m.loss == Some(code))) {
+            Some(m) => {
+                m.text.push_str("; ");
+                m.text.push_str(note.text.strip_prefix(&prefix).unwrap_or(&note.text));
+            }
+            None => merged.push(note),
+        }
+    }
+    for note in merged {
+        report.messages.push(note);
+    }
     // The tiles left out count too, so a partial cloud is never taken as read whole.
     let count = left.iter().fold(counted, |sum, l| sum.saturating_add(l.points));
     Ok(Cloud { ds, report, count, places, stated: first.and_then(|(_, stated)| stated), brightest })
@@ -811,6 +829,36 @@ mod tests {
         assert!(said.len() == 1 && said[0].0 == LossCode::DroppedFeature && said[0].1.contains("names a.las again"), "{said:?}");
         // The cloud is still read whole.
         assert!(crate::source::materialize(&LidarSource::open_vpc(&list, "area", None).unwrap()).is_ok());
+    }
+
+    /// One notice for each kind of loss: tiles left out and a tile named again are said together.
+    #[test]
+    fn a_list_gives_one_notice_for_each_kind() {
+        let dir = Dir::new("one-notice");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let cloud = read(&dir.list(&["../tiles/a.las", "../tiles/gone.las", "../tiles/a.las"]), "area", None).unwrap();
+        let said = losses(&cloud);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].0 == LossCode::DroppedFeature && said[0].1.contains("gone.las") && said[0].1.contains("names a.las again"),
+            "{said:?}"
+        );
+        assert!(said[0].1.starts_with("area: ") && !said[0].1.contains("; area: "), "{said:?}");
+    }
+
+    /// A LAS or LAZ asset is read before a `data` asset that isn't one.
+    #[test]
+    fn a_las_asset_is_read_before_a_data_asset_that_isnt_one() {
+        let dir = Dir::new("data-not-las");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let path = dir.0.join("lists").join("area.vpc");
+        for data in ["../tiles/a.json", "https://example.com/tile"] {
+            let feature = json!({"assets": {"data": {"href": data}, "points": {"href": "../tiles/a.las"}}});
+            std::fs::write(&path, json!({"features": [feature]}).to_string()).unwrap();
+            let cloud = read(&path, "area", None).unwrap();
+            assert_eq!(cloud.ds.features.len(), 1, "{data}");
+            assert!(losses(&cloud).is_empty(), "{data}: {:?}", losses(&cloud));
+        }
     }
 
     /// An empty `data` address is none: a LAS or LAZ asset beside it is read.
