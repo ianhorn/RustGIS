@@ -69,7 +69,12 @@ impl Project {
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
-        if self.coordinate_system.is_some() || self.crs_from_first_layer {
+        if !required.contains(&super::TABLE_DEFINITION_QUERY)
+            && self.tables.iter().any(|t| t.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()))
+        {
+            required.push(super::TABLE_DEFINITION_QUERY);
+        }
+        if self.coordinate_system.is_some() {
             required.push(super::PROJECT_CRS);
         }
         if self.saved_open_layout().is_some() {
@@ -137,8 +142,14 @@ impl Project {
         // A coordinate system whose PROJ definition, which an older reader reads, doesn't place
         // points as its WKT does (angles in grads, a datum transformation the definition can't
         // hold).
-        if project_needs_wkt(self) && !required.contains(&"crs-wkt") {
+        if project_any_saved_crs(self, rustgis_data::raster::Crs::needs_wkt) && !required.contains(&"crs-wkt") {
             required.push("crs-wkt");
+        }
+        // A local engineering drawing (#1971), which an older reader would put on the globe.
+        let engineering = self.maps.iter().chain(self.offline_areas.iter().map(|a| &a.data)).any(uses_engineering)
+            || project_any_saved_crs(self, |c| c == rustgis_data::raster::Crs::Engineering);
+        if engineering && !required.contains(&super::ENGINEERING_CRS) {
+            required.push(super::ENGINEERING_CRS);
         }
         required
     }
@@ -341,7 +352,11 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
 /// neither. A damaged group file, which the commands refuse, requires nothing.
 fn layer_text_requires(text: &str) -> Option<Vec<&'static str>> {
     if crate::cmd::group_file::holds_group(text) {
-        return Some(crate::cmd::group_file::layers_in(text).map(|layers| group_file_requires(&layers)).unwrap_or_default());
+        return Some(
+            crate::cmd::group_file::groups_and_layers_in(text)
+                .map(|(groups, layers)| group_file_requires(&groups, &layers))
+                .unwrap_or_default(),
+        );
     }
     serde_json::from_str::<Layer>(text).ok().map(|layer| layer_file_requires(&layer))
 }
@@ -505,6 +520,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("ascii-grid-crs", command_uses_ascii_crs),
     ("geotiff-crs", command_gives_geotiff_crs),
     ("slope-percent", command_uses_percent_slope),
+    ("terrain-method", command_uses_terrain_method),
     ("layer-credit", command_sets_layer_credit),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
     ("tabulate-intersection-empty-zones", command_uses_tabulate_empty_zones),
@@ -626,7 +642,18 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("raster-classify-manual", command_classes_raster_by_hand),
     ("layout-element-shadow", command_shadows_element),
     ("layout-ellipse-shadow", command_shadows_ellipse),
+    (super::TABLE_DEFINITION_QUERY, command_sets_table_definition_query),
 ];
+
+/// A saved `layer.definitionQuery` targeting a standalone table via `"table"` (#4075): an older
+/// reader ignores `"table"` and applies the query to the active layer instead.
+fn command_sets_table_definition_query(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.definitionQuery" => params.get("table").is_some_and(|t| !t.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_table_definition_query)),
+        _ => false,
+    }
+}
 
 /// An older reader ignores an ASCII import's explicit system. An extensionless/unknown URL can
 /// serve an ASCII grid, so a saved URL import with a CRS needs support unless its format is known.
@@ -2724,6 +2751,23 @@ fn command_uses_percent_slope(id: &str, params: &serde_json::Value) -> bool {
     }
 }
 
+/// A saved `raster.function` or `raster.functionChain` terrain step with `"method": "ground"`
+/// (#4255): an older reader ignores `method` and computes planar cell sizes.
+fn command_uses_terrain_method(id: &str, params: &serde_json::Value) -> bool {
+    let ground = |p: &serde_json::Value| {
+        matches!(p.get("function").and_then(serde_json::Value::as_str), Some("slope" | "aspect" | "hillshade"))
+            && p.get("method").and_then(serde_json::Value::as_str).is_some_and(|m| m.eq_ignore_ascii_case("ground"))
+    };
+    match id {
+        "raster.function" => ground(params),
+        "raster.functionChain" => params.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps| steps.iter().any(ground)),
+        "script.run" => {
+            params.get("script").and_then(serde_json::Value::as_str).is_some_and(|s| script_uses(s, command_uses_terrain_method))
+        }
+        _ => false,
+    }
+}
+
 /// Blank and km² unit choices need no capability.
 fn command_uses_tabulate_unit(id: &str, params: &Value) -> bool {
     tabulate_uses(id, params, |p| {
@@ -3414,10 +3458,14 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut texture = false;
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
+    let mut empty_group_order = false;
     for map in maps {
         // A keyframe keeping a bearing or pitch (#4497), 0 included: an older reader would play
         // and export it at the camera's own and save it without, so it would follow the camera.
         keyframe_turn |= map.animation.iter().any(rustgis_map::view::Keyframe::keeps_turn);
+        // An empty group anchored above a sibling in the outline (#4065): an older reader would
+        // list it at the end of its level and save the map without `before`.
+        empty_group_order |= map.groups.iter().any(|g| g.before.is_some());
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
         // A blank basemap's paper colour (#2532), which an older reader would draw and save white.
@@ -3580,21 +3628,23 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (ascii_crs, "ascii-grid-crs"),
         (tiff_crs, "geotiff-crs"),
         (keyframe_turn, super::KEYFRAME_TURN),
+        (empty_group_order, super::EMPTY_GROUP_ORDER),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
     .collect()
 }
 
-/// Whether saving `project` serializes any [`rustgis_data::raster::Crs`] requiring `crs-wkt`,
-/// inspected directly across all `Crs`-bearing fields without double-serializing the project.
+/// Whether saving `project` serializes any [`rustgis_data::raster::Crs`] for which `pred` holds
+/// (such as [`rustgis_data::raster::Crs::needs_wkt`], one requiring `crs-wkt`), inspected
+/// directly across all `Crs`-bearing fields without double-serializing the project.
 /// The project's own fields, and those of each `Layer` and `SourceLayer`, are destructured
 /// exhaustively, so a field added there is a compile error until it is looked at. The containers
 /// those match with `_` (layouts, reports, models, a layer's raster or database link, …) are
 /// assumed to hold no `Crs`-typed field: their coordinate systems are strings or
 /// `#[serde(skip)]`. `crs_wkt_direct_walk_matches_saves_wkt_across_all_fields` checks the walk
 /// against [`rustgis_data::raster::crs::saves_wkt`].
-fn project_needs_wkt(project: &Project) -> bool {
+fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::Crs) -> bool + Copy) -> bool {
     let Project {
         first_layer: _,
         removed_shared_keys: _,
@@ -3636,20 +3686,20 @@ fn project_needs_wkt(project: &Project) -> bool {
         crs_from_first_layer: _,
     } = project;
     let super::GpEnvironment { extent: _, cell_size: _, projected } = gp_env;
-    coordinate_system.is_some_and(rustgis_data::raster::Crs::needs_wkt)
+    coordinate_system.is_some_and(pred)
         || projected.is_some_and(|p| {
             let super::ProjectedCells { crs, cell_size: _ } = p;
-            crs.needs_wkt()
+            pred(crs)
         })
         || workspaces.iter().any(|w| {
             let crate::cmd::imagery::Workspace { name: _, kind: _, images: _, cell_size: _, crs, projected_cell_size: _, method: _ } = w;
-            crs.is_some_and(rustgis_data::raster::Crs::needs_wkt)
+            crs.is_some_and(pred)
         })
         || tables.iter().any(|t| {
-            let super::Table { id: _, dataset, instance_id: _, selection: _ } = t;
-            dataset.needs_wkt()
+            let super::Table { id: _, dataset, definition_query: _, instance_id: _, selection: _ } = t;
+            dataset.any_saved_crs(pred)
         })
-        || maps.iter().any(Map::needs_wkt)
+        || maps.iter().any(|m| m.any_saved_crs(pred))
         || offline_areas.iter().any(|a| {
             let super::OfflineArea {
                 id: _,
@@ -3664,8 +3714,26 @@ fn project_needs_wkt(project: &Project) -> bool {
                 conflicts: _,
                 data,
             } = a;
-            data.needs_wkt()
+            data.any_saved_crs(pred)
         })
+}
+
+/// Whether `map` holds or shows a local engineering drawing (#1971), which an older reader can't
+/// read: its projection, a saved system of a layer, or a raster's system (read, or given as text
+/// to read it in again).
+fn uses_engineering(map: &Map) -> bool {
+    use rustgis_data::raster::Crs;
+    map.projection == rustgis_map::Projection::Engineering
+        || map.any_saved_crs(|c| c == Crs::Engineering)
+        || map.layers.iter().any(layer_raster_is_engineering)
+}
+
+/// Whether `layer` is a raster in a local engineering system, read or given as text.
+fn layer_raster_is_engineering(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| {
+        r.data.as_ref().is_some_and(|d| d.crs == rustgis_data::raster::Crs::Engineering)
+            || r.crs.as_deref().is_some_and(rustgis_data::raster::Crs::names_engineering)
+    })
 }
 
 #[derive(Serialize)]
@@ -3691,8 +3759,11 @@ pub(crate) fn map_file_within(map: &Map, out: Output<'_>) -> Result<Vec<u8>, Str
 /// What a map file's header requires for `map`.
 fn map_file_requires(map: &Map) -> Vec<&'static str> {
     let mut requires = map_capabilities([map]);
-    if map.needs_wkt() {
+    if map.any_saved_crs(rustgis_data::raster::Crs::needs_wkt) {
         requires.push("crs-wkt");
+    }
+    if uses_engineering(map) {
+        requires.push(super::ENGINEERING_CRS);
     }
     requires
 }
@@ -3833,14 +3904,18 @@ pub(crate) fn style_file_items(text: &str) -> Result<Vec<super::StyleItem>, Stri
 /// What a layer file's header requires for `layer`.
 fn layer_file_requires(layer: &Layer) -> Vec<&'static str> {
     let mut requires = layer_capabilities(layer);
-    if layer.needs_wkt() {
+    if layer.any_saved_crs(rustgis_data::raster::Crs::needs_wkt) {
         requires.push("crs-wkt");
+    }
+    if layer.any_saved_crs(|c| c == rustgis_data::raster::Crs::Engineering) || layer_raster_is_engineering(layer) {
+        requires.push(super::ENGINEERING_CRS);
     }
     requires
 }
 
-/// A layer file holding a group (#2870): `groups` and their `layers`, requiring `layer-group`
-/// and what each layer requires in a layer file of its own, each once.
+/// A layer file holding a group (#2870): `groups` and their `layers`, requiring `layer-group`,
+/// `empty-group-order` when any saved group carries a `before` anchor (#4065), and what each
+/// layer requires in a layer file of its own, each once.
 pub(crate) fn group_file_within(groups: &[rustgis_map::LayerGroup], layers: &[Layer], out: Output<'_>) -> Result<Vec<u8>, String> {
     #[derive(Serialize)]
     struct GroupFile<'a> {
@@ -3849,13 +3924,17 @@ pub(crate) fn group_file_within(groups: &[rustgis_map::LayerGroup], layers: &[La
         groups: &'a [rustgis_map::LayerGroup],
         layers: &'a [Layer],
     }
-    out.json(&GroupFile { format: FORMAT, requires: group_file_requires(layers), groups, layers })
+    out.json(&GroupFile { format: FORMAT, requires: group_file_requires(groups, layers), groups, layers })
 }
 
-/// What a group file's header requires for its `layers`: [`crate::cmd::group_file::LAYER_GROUP`]
-/// and what each layer requires in a layer file of its own, each once.
-fn group_file_requires(layers: &[Layer]) -> Vec<&'static str> {
+/// What a group file's header requires for its `groups` and `layers`:
+/// [`crate::cmd::group_file::LAYER_GROUP`], [`super::EMPTY_GROUP_ORDER`] when any group has a
+/// `before` anchor, and what each layer requires in a layer file of its own, each once.
+fn group_file_requires(groups: &[rustgis_map::LayerGroup], layers: &[Layer]) -> Vec<&'static str> {
     let mut requires = vec![crate::cmd::group_file::LAYER_GROUP];
+    if groups.iter().any(|g| g.before.is_some()) {
+        requires.push(super::EMPTY_GROUP_ORDER);
+    }
     for l in layers {
         for name in layer_file_requires(l) {
             if !requires.contains(&name) {
@@ -5174,6 +5253,8 @@ mod tests {
             (&["geotiff-crs"], "layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
             (&["slope-percent"], "raster.function", json!({"function": "slope", "units": "percent"})),
             (&["slope-percent"], "raster.functionChain", json!({"steps": [{"function": "slope", "units": "percent"}]})),
+            (&["terrain-method"], "raster.function", json!({"function": "slope", "method": "ground"})),
+            (&["terrain-method"], "raster.functionChain", json!({"steps": [{"function": "hillshade", "method": "ground"}]})),
             (&["tabulate-intersection-unit"], "tabulateIntersection", json!({"areaUnit": "ac"})),
             (&["tabulate-intersection-empty-zones"], "tabulateIntersection", json!({"includeEmptyZones": true})),
             (&["layout-element-background"], "layout.update", json!({"element": 1, "background": {}})),
@@ -5465,6 +5546,12 @@ mod tests {
                 "raster.reliefPreset",
                 json!({"preset": "Mine", "settings": {"zScaling": "adjusted"}}),
             ),
+            // Definition query on a standalone table (#4075): targeting "table" requires the
+            // capability; a layer query or null "table" does not.
+            (&["table-definition-query"], "layer.definitionQuery", json!({"table": 1, "where": "v > 5"})),
+            (&["table-definition-query"], "layer.definitionQuery", json!({"table": "Stats", "where": ""})),
+            (&[], "layer.definitionQuery", json!({"layer": "Cities", "where": "pop > 1"})),
+            (&[], "layer.definitionQuery", json!({"table": null, "where": "pop > 1"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -6134,6 +6221,59 @@ mod tests {
         }
         let mut document = base;
         let script = "raster.function {\"function\":\"slope\",\"units\":\"percent\"}";
+        document["notebooks"] = json!([
+            {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
+            {"name": "Foreign", "cells": [{"kind": "code", "source": script}],
+             "jupyter": {"metadata": {"kernelspec": {"language": "python"}}}}
+        ]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+    }
+
+    /// Every saved executable container protects ground-method terrain steps, while default/explicit
+    /// planar and non-executable notebook text stay readable without the capability.
+    #[test]
+    fn terrain_method_capability_follows_saved_executables() {
+        let mut fixture = Project::from_json(include_str!("../../../schema/fixtures/terrain_method.rgis")).unwrap();
+        assert_eq!(fixture.models[0].steps[0].params["steps"][0]["method"], "ground");
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["terrain-method"]));
+        fixture.models.clear();
+        let base = serde_json::to_value(&fixture).unwrap();
+        for method in [None, Some("planar"), Some("ground")] {
+            let mut step = json!({"function": "slope", "layer": "DEM"});
+            if let Some(method) = method {
+                step["method"] = json!(method);
+            }
+            for (id, params) in [("raster.function", step.clone()), ("raster.functionChain", json!({"layer": "DEM", "steps": [step]}))] {
+                let script = format!("# Slope\n{id}= {params}");
+                for (field, value) in [
+                    ("models", json!([{"name": "Steps", "steps": [{"tool": id, "params": params}]}])),
+                    ("models", json!([{"name": "Graph", "graph": {"nodes": [{"id": "s", "kind": "tool", "tool": id, "params": params}]}}])),
+                    ("tasks", json!([{"name": "Task", "steps": [{"title": "Slope", "command": id, "params": params}]}])),
+                    (
+                        "tasks",
+                        json!([{"name": "Script", "steps": [{"title": "Slope", "command": "script.run", "params": {"script": script}}]}]),
+                    ),
+                    ("notebooks", json!([{"name": "Notebook", "cells": [{"kind": "code", "source": script}]}])),
+                    (
+                        "gp_history",
+                        json!([{"tool": "Slope", "params": {}, "command": [id, params], "ok": true, "messages": [], "millis": 0}]),
+                    ),
+                ] {
+                    let mut document = base.clone();
+                    document[field] = value;
+                    let project = Project::from_json(&document.to_string()).unwrap();
+                    let saved = serde_json::to_value(&project).unwrap();
+                    if method == Some("ground") {
+                        assert_eq!(saved["requires"], json!(["terrain-method"]), "{id} {field}");
+                    } else {
+                        assert!(saved.get("requires").is_none(), "{id} {field} {method:?}");
+                    }
+                }
+            }
+        }
+        let mut document = base;
+        let script = "raster.function {\"function\":\"hillshade\",\"method\":\"ground\"}";
         document["notebooks"] = json!([
             {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
             {"name": "Foreign", "cells": [{"kind": "code", "source": script}],
@@ -7903,9 +8043,10 @@ mod tests {
         assert!(Project::from_json(&unknown.to_string()).unwrap_err().contains("future-zarr"));
     }
 
-    /// A project's coordinate system and its first-layer option (#2032 C3a) are required by name:
-    /// an older reader would save the project again without them. A project with neither needs
-    /// nothing, and one listing a capability this release lacks is still refused by name.
+    /// A project's coordinate system (#2032 C3a) is required by name: an older reader would save
+    /// the project again without it. A project without one needs nothing, even while it waits to
+    /// take one from its first layer (as every new project does), and one listing a capability this
+    /// release lacks is still refused by name.
     #[test]
     fn a_project_coordinate_system_is_required_where_it_is_saved() {
         let text = include_str!("../../../schema/fixtures/project_crs.rgis");
@@ -7916,6 +8057,8 @@ mod tests {
         assert_eq!(saved["requires"], json!(["project-crs"]));
         assert_eq!(saved["coordinate_system"], json!({"Epsg": 2056}));
         p.coordinate_system = None;
+        let waiting = serde_json::to_value(&p).unwrap();
+        assert!(waiting.get("requires").is_none() && waiting["crs_from_first_layer"] == json!(true));
         p.crs_from_first_layer = false;
         let clean = serde_json::to_value(&p).unwrap();
         assert!(clean.get("requires").is_none() && clean.get("coordinate_system").is_none() && clean.get("crs_from_first_layer").is_none());
@@ -8462,8 +8605,8 @@ mod tests {
         assert!(!plain_custom.needs_wkt());
 
         let base = populated_project();
-        assert!(!project_needs_wkt(&base));
-        assert_eq!(project_needs_wkt(&base), payload_saves_wkt(&base));
+        assert!(!project_any_saved_crs(&base, Crs::needs_wkt));
+        assert_eq!(project_any_saved_crs(&base, Crs::needs_wkt), payload_saves_wkt(&base));
 
         for (crs, expected) in [(wkt_crs, true), (plain_custom, false)] {
             let cases: Vec<(&str, Box<dyn FnOnce(&mut Project)>)> = vec![
@@ -8497,8 +8640,8 @@ mod tests {
             for (name, apply) in cases {
                 let mut p = populated_project();
                 apply(&mut p);
-                assert_eq!(project_needs_wkt(&p), expected, "{name}");
-                assert_eq!(project_needs_wkt(&p), payload_saves_wkt(&p), "{name}");
+                assert_eq!(project_any_saved_crs(&p, Crs::needs_wkt), expected, "{name}");
+                assert_eq!(project_any_saved_crs(&p, Crs::needs_wkt), payload_saves_wkt(&p), "{name}");
                 assert_eq!(p.required_capabilities().contains(&"crs-wkt"), expected, "{name}");
             }
 
@@ -8506,18 +8649,18 @@ mod tests {
             let mut p = populated_project();
             p.maps[0].layers[0].dataset.windowed = true;
             p.maps[0].layers[0].dataset.held_in = crs;
-            assert!(!project_needs_wkt(&p));
-            assert_eq!(project_needs_wkt(&p), payload_saves_wkt(&p));
+            assert!(!project_any_saved_crs(&p, Crs::needs_wkt));
+            assert_eq!(project_any_saved_crs(&p, Crs::needs_wkt), payload_saves_wkt(&p));
 
-            // Standalone Map::needs_wkt / Layer::needs_wkt agree with saves_wkt and bytes helpers.
+            // Standalone Map::any_saved_crs / Layer::any_saved_crs agree with saves_wkt and bytes helpers.
             let mut p = populated_project();
             p.maps[0].layers[0].dataset.crs = Some(crs);
             let map = &p.maps[0];
             let layer = &map.layers[0];
-            assert_eq!(map.needs_wkt(), expected);
-            assert_eq!(map.needs_wkt(), rustgis_data::raster::crs::saves_wkt(map));
-            assert_eq!(layer.needs_wkt(), expected);
-            assert_eq!(layer.needs_wkt(), rustgis_data::raster::crs::saves_wkt(layer));
+            assert_eq!(map.any_saved_crs(Crs::needs_wkt), expected);
+            assert_eq!(map.any_saved_crs(Crs::needs_wkt), rustgis_data::raster::crs::saves_wkt(map));
+            assert_eq!(layer.any_saved_crs(Crs::needs_wkt), expected);
+            assert_eq!(layer.any_saved_crs(Crs::needs_wkt), rustgis_data::raster::crs::saves_wkt(layer));
             let map_doc = json_bytes(&map_file_bytes(map).unwrap());
             let layer_doc = json_bytes(&layer_file_bytes(layer).unwrap());
             assert_eq!(map_doc.get("requires").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x == "crs-wkt")), expected);

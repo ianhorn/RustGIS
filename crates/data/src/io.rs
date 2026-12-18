@@ -441,6 +441,11 @@ pub fn csv_system_note(path: &str, geometry_type: GeometryType, crs: Crs) -> Opt
 /// others ([`default_export_note`] says which system is written instead).
 pub fn default_export_crs(ds: &Dataset, ext: &str) -> Crs {
     let ext = ext.to_ascii_lowercase();
+    // A local engineering drawing has nothing else to be written in (#1971): a CSV's x and y
+    // columns keep its metres too ([`csv_system_note`] says the file can't name them).
+    if ds.coord_crs() == Crs::Engineering && export_loss_kind(&ext) == Losses::Csv {
+        return Crs::Engineering;
+    }
     ds.crs.filter(|&c| PROJECTED_FORMATS.contains(&ext.as_str()) && check_projected(&ext, c).is_ok()).unwrap_or(Crs::LonLat)
 }
 
@@ -511,6 +516,7 @@ pub fn project(ds: &Dataset, crs: Crs) -> Result<Dataset> {
     if crs == from {
         return Ok(ds.clone());
     }
+    ds.engineering_line(crs).map_err(DataError::Format)?;
     let mut out = ds.clone();
     let to = from.to(crs).map_err(DataError::Format)?;
     out.features.with_geometry_rows(|rows| project_features(rows, &to))?;
@@ -539,6 +545,8 @@ fn project_leaving_out_placed(ds: &Dataset, crs: Crs) -> Result<(Dataset, usize,
     if crs == from {
         return Ok((ds.clone(), 0, None));
     }
+    // A local engineering drawing is written only in its own metres (#1971).
+    ds.engineering_line(crs).map_err(DataError::Format)?;
     let mut out = ds.clone();
     let to = from.to(crs).map_err(DataError::Format)?;
     crate::progress::begin(out.features.len());
@@ -898,6 +906,8 @@ pub fn write_bytes_noted_within(
         let notes = shapefile_export_values_notes(ds, &ext, name, crate::progress::check)?;
         return Ok((bytes, left_out, notes, ds.lonlat_extent()));
     }
+    // A local engineering drawing is written only in its own metres (#1971).
+    ds.engineering_line(crs).map_err(DataError::Format)?;
     if limit.bounded() {
         if let Some(ByteWriter::Text(writer)) = write_spec(&ext).map(|write| write.bytes) {
             let to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
@@ -1913,6 +1923,19 @@ pub fn write_atomic_with<T, E: From<std::io::Error>>(
     atomic_write_at(path, write)
 }
 
+/// [`write_atomic_with`], opening the temporary file owner-only (`0600`) on Unix even for a new
+/// destination, without calling `chmod`. A new destination keeps that owner-only mode when
+/// installed (a replaced file keeps its existing mode); on Windows it inherits the folder's access
+/// rules.
+pub fn write_atomic_private_with<T, E: From<std::io::Error>>(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    crate::open_guard::check(path)?;
+    let path = link_target(path)?;
+    atomic_write_at_with(path, StagePrivacy::Always, write)
+}
+
 /// Opens an app-managed file used only to lock on, read and write, creating it empty when
 /// `create` is set: never through a symbolic link (on Unix the open itself refuses one, so none
 /// can be swapped in between a check and the open) and only a regular file; elsewhere a link or
@@ -2071,13 +2094,32 @@ fn unreserve(path: Option<std::path::PathBuf>, folder: Option<std::path::PathBuf
     }
 }
 
+/// When [`open_staged_with`] opens a temporary file with owner-only (`0600`) mode on Unix.
+#[derive(Clone, Copy)]
+enum StagePrivacy {
+    /// Use the process umask at open time.
+    Default,
+    /// Owner-only (`0600`) while replacing an existing file; [`StagedWrite::commit`] restores its mode.
+    ReplaceOnly,
+    /// Owner-only (`0600`) at open time for new files as well as replacements, with no `chmod` on new files.
+    Always,
+}
+
 /// Stages and installs a write, retaining the old file on error or cancellation.
 fn atomic_write_at<T, E: From<std::io::Error>>(
     path: std::path::PathBuf,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
     // Owner-only while written: [`StagedWrite::commit`] gives it the destination's mode.
-    let (staged, mut out) = open_staged_with(path, 8 << 10, true)?;
+    atomic_write_at_with(path, StagePrivacy::ReplaceOnly, write)
+}
+
+fn atomic_write_at_with<T, E: From<std::io::Error>>(
+    path: std::path::PathBuf,
+    privacy: StagePrivacy,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let (staged, mut out) = open_staged_mode(path, 8 << 10, privacy)?;
     let value = write(&mut out)?;
     sync_staged(out)?;
     staged.commit()?;
@@ -2098,17 +2140,26 @@ fn stage_at<T, E: From<std::io::Error>>(
 }
 
 fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
-    open_staged_with(path, buffer, false)
+    open_staged_mode(path, buffer, StagePrivacy::Default)
 }
 
 /// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`] or after
 /// [`StagedWrite::take_destination_mode`], which give it the destination's mode) makes a file
 /// replacing another owner-only (0600) while it is written, as a long write leaves time for the
 /// destination's mode to be narrowed meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
 fn open_staged_with(
     path: std::path::PathBuf,
     buffer: usize,
     private: bool,
+) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
+    open_staged_mode(path, buffer, if private { StagePrivacy::ReplaceOnly } else { StagePrivacy::Default })
+}
+
+fn open_staged_mode(
+    path: std::path::PathBuf,
+    buffer: usize,
+    privacy: StagePrivacy,
 ) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
     #[cfg(unix)]
     let destination_permissions = destination_permissions(&path)?;
@@ -2116,9 +2167,13 @@ fn open_staged_with(
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(not(unix))]
-    let _ = private;
+    let _ = privacy;
     #[cfg(unix)]
-    let private = private && destination_permissions.is_some();
+    let private = match privacy {
+        StagePrivacy::Default => false,
+        StagePrivacy::ReplaceOnly => destination_permissions.is_some(),
+        StagePrivacy::Always => true,
+    };
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2546,6 +2601,10 @@ fn legacy_crs(decl: &Json) -> std::result::Result<Option<(Crs, crate::raster::Tr
         return Err("only named coordinate systems are supported".into());
     }
     let name = decl.get("properties").and_then(|p| p.get("name")).and_then(Json::as_str).ok_or("it has no properties.name")?;
+    // A local engineering drawing in metres (#1971), as RustGIS writes it for plugins.
+    if name.trim().eq_ignore_ascii_case("ENGINEERING") {
+        return Ok(Some((Crs::Engineering, Crs::Engineering.transformer()?)));
+    }
     // Only the forms below, anchored (not any text holding "EPSG"), and no other text for
     // `Crs::parse`, which also takes WKT and PROJ strings (and registers a system for them).
     if name.len() > CRS_NAME_MAX || !is_epsg_or_crs84_name(name) {
@@ -4316,7 +4375,10 @@ pub fn to_geojson_text(ds: &Dataset) -> Result<String> {
 /// bytes at a time. The features are written as they are walked, so a sink that refuses a write
 /// ([`crate::capped::Limit::file`]) stops it there.
 pub fn write_geojson(ds: &Dataset, out: &mut (impl std::io::Write + ?Sized)) -> Result<()> {
-    write_geojson_of(ds, Walk::held(ds).rows(None), false, out)
+    // A local engineering drawing's coordinates, its own metres, are named so, as
+    // [`read_geojson`] reads them back (#1971).
+    let crs = (ds.coord_crs() == crate::raster::Crs::Engineering).then_some("ENGINEERING");
+    write_geojson_of(ds, Walk::held(ds).rows(None), false, crs, out)
 }
 
 /// [`write_geojson`] for the copy of `ds` in longitude/latitude
@@ -4336,18 +4398,20 @@ fn geojson_in_lonlat(ds: &Dataset, items: bool, out: &mut (impl std::io::Write +
     let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
     crate::progress::check()?;
     let tally = Cell::default();
-    write_geojson_of(ds, Walk::in_lonlat(ds, &to).rows(Some(&tally)), items, out)?;
+    write_geojson_of(ds, Walk::in_lonlat(ds, &to).rows(Some(&tally)), items, None, out)?;
     Ok(tally.get().unplaced)
 }
 
-/// `ds`'s collection of `rows`; with `items`, saying how many it returns.
+/// `ds`'s collection of `rows`; with `items`, saying how many it returns, and with `crs`, a legacy
+/// `crs` member naming that system.
 fn write_geojson_of<'a>(
     ds: &Dataset,
     rows: impl Iterator<Item = Row<'a>>,
     items: bool,
+    crs: Option<&str>,
     out: &mut (impl std::io::Write + ?Sized),
 ) -> Result<()> {
-    let mut writer = GeoJsonWriter::new(std::io::BufWriter::new(out), &ds.name, &ds.fields)?;
+    let mut writer = GeoJsonWriter::with_crs(std::io::BufWriter::new(out), &ds.name, crs, &ds.fields)?;
     for row in rows {
         writer.write_row(&row)?;
     }
@@ -4459,9 +4523,19 @@ pub(crate) struct GeoJsonWriter<'a, W: std::io::Write> {
 
 impl<'a, W: std::io::Write> GeoJsonWriter<'a, W> {
     /// Starts the collection named `name`, its features' attributes named by `fields`.
-    pub(crate) fn new(mut out: W, name: &str, fields: &'a [Field]) -> Result<Self> {
+    pub(crate) fn new(out: W, name: &str, fields: &'a [Field]) -> Result<Self> {
+        Self::with_crs(out, name, None, fields)
+    }
+
+    /// [`GeoJsonWriter::new`], with a legacy `crs` member naming `crs` when given.
+    fn with_crs(mut out: W, name: &str, crs: Option<&str>, fields: &'a [Field]) -> Result<Self> {
         out.write_all(br#"{"type":"FeatureCollection","name":"#)?;
         serde_json::to_writer(&mut out, name).map_err(geojson_write_error)?;
+        if let Some(crs) = crs {
+            out.write_all(br#","crs":{"type":"name","properties":{"name":"#)?;
+            serde_json::to_writer(&mut out, crs).map_err(geojson_write_error)?;
+            out.write_all(b"}}")?;
+        }
         out.write_all(br#","features":["#)?;
         Ok(GeoJsonWriter { out, names: geojson_names(fields), first: true })
     }
@@ -10468,6 +10542,23 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_private_opens_new_files_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.tif");
+        write_atomic_private_with(&path, |out| {
+            let staged = std::fs::read_dir(dir.path())?.flatten().next().map(|e| e.path());
+            let staged = staged.ok_or_else(|| std::io::Error::other("no staged file"))?;
+            assert_eq!(std::fs::metadata(staged)?.permissions().mode() & 0o777, 0o600, "owner-only at creation");
+            out.write_all(b"secret")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 

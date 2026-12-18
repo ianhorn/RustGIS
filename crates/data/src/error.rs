@@ -89,6 +89,16 @@ error_codes! {
         "The requested standalone table is not in the current project.",
         "Check the table name or id in the current project. Reopen the source or choose an existing table.",
     ),
+    LayoutNotFound => (
+        "error.layout-not-found",
+        "The requested layout is not in the current project.",
+        "Check the layout name or index. Open an existing layout or create one before retrying.",
+    ),
+    NoActiveLayout => (
+        "error.no-active-layout",
+        "The command needs a layout, but none is open and there is no single layout to use.",
+        "Open or create a layout, or supply an existing layout name or index.",
+    ),
     MissingProgram => (
         "error.missing-program",
         "A required external program or its launch dependency could not be found when starting it.",
@@ -178,6 +188,21 @@ error_codes! {
         "error.invalid-parameter",
         "A supplied command parameter has an unsupported type, value or size.",
         "Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.",
+    ),
+    UnsupportedFormat => (
+        "error.unsupported-format",
+        "RustGIS has no reader for this kind of file.",
+        "Check that the file is in one of the formats listed in Data formats and that its extension says which. For a companion file (such as .shx, .prj, .cpg or .mid), add it together with its primary file; otherwise convert the file to a supported format, such as GeoPackage, and add it again.",
+    ),
+    UnknownTool => (
+        "error.unknown-tool",
+        "No published geoprocessing tool has this name or identifier.",
+        "Check the tool's name in the Geoprocessing pane or with rustgis-cli tools. A tool from an external suite or a plugin is listed only once its suite is located or its plugin loaded.",
+    ),
+    NothingSelected => (
+        "error.nothing-selected",
+        "The operation works on the selected features or rows, and none are selected.",
+        "Select the features or rows to work on, for example with Select by Attributes or by clicking them on the map, then run it again.",
     ),
 }
 

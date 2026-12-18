@@ -515,6 +515,12 @@ loss_codes! {
         "Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows. Or crowded names were left out before every way to break them into lines was tried, as that took more work than one drawing allows.",
         "Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where many are crowded, zoom in, or filter the layer so that fewer of them are drawn.",
     ),
+    ApproximatedLabelReport => (
+        "approximated.label-report",
+        Approximated,
+        "A label report placed names approximately: either the map also shows layers read in place whose features weren't read from their sources (only rows already in memory were drawn, so their names and obstacles may differ from the full layers), or the layout's map frame has a non-rectangular shape and the report counts pre-clip placement inside its bounding box.",
+        "Load layers read in place whole first (`layer.loadAll`) or hide them before running `labels.report`; for a shaped map frame, check the rendered page to see which labels the frame's shape clips.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
@@ -621,7 +627,7 @@ loss_codes! {
         "approximated.cell-scale",
         Approximated,
         "A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat (cells shorter on the ground) or too steep (cells longer on the ground), unless a zFactor already makes up for it.",
-        "Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it."
+        "Pass `\"method\": \"ground\"` (removing any Mercator scale correction from `zFactor` while keeping elevation unit conversions) to scale each row's (or column's, for north-first Mercator definitions) cells by latitude on the ground, or project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it."
     ),
     ApproximatedResampled => (
         "approximated.resampled",
@@ -718,6 +724,12 @@ loss_codes! {
         Assumed,
         "The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).",
         "Give the coordinate system the coordinates are in (\"crs\" when adding the data, or Define Projection)."
+    ),
+    AssumedEngineeringCrs => (
+        "assumed.engineering-crs",
+        Assumed,
+        "The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.",
+        "If the coordinates are in another unit, or have a place on the globe, give the coordinate system (\"crs\" when adding the data, or Define Projection)."
     ),
     AssumedBandColours => (
         "assumed.band-colours",

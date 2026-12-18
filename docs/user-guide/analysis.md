@@ -32,16 +32,21 @@ cyan and are highlighted in the attribute table, and the selection is synced bot
 clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
 Features**, `select.layerFromSelection`).
 
-**Standalone tables.** `select.byAttributes` also takes a standalone table (the output of Summary
-Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`, or the name as
-`"layer"` when no layer has it. It takes the same clause and modes (`new`, `add`, `remove`, `subset`)
-and is undone and redone like a layer's. Tools that read the table by name or id (Summary Statistics,
-XY Table To Point, the join table of Join Field) use only its selected rows, as they do a layer's:
-with nothing selected (a query that matches no row leaves nothing selected) they read every row.
-`select.clear` clears the selection. Deleting rows of the table (`edit.delete`) moves the selection
-with the rows that stay. A table's selection is kept in memory only, so a saved project opens with
-nothing selected, and a table takes no definition query (`layer.definitionQuery` says so); the attribute table view does
-not show a table's selection yet.
+**Standalone tables.** `select.byAttributes` and `layer.definitionQuery` also take a standalone
+table (the output of Summary Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`,
+or the name as `"layer"` when no layer has it (a layer of that name takes precedence). Selection
+takes the same clause and modes (`new`, `add`, `remove`, `subset`), honours the table's definition
+query (rows hidden by the query aren't selected), and is undone and redone like a layer's.
+Setting a definition query validates the clause against the table's fields, clears on an empty or
+null `where`, is undone and redone with the project, and saves in the project file. Tools that read
+the table by name or id (Summary Statistics, XY Table To Point, the join table of Join Field) use
+only the rows its definition query keeps, intersected with its selection when one is present, and
+refuse a table whose definition query hides every row the tool would read; without a query or
+selection they read every row. `share.exportTable` also applies the table's definition query and
+reports how many rows it leaves out. `select.clear` clears the selection. Deleting rows of the
+table (`edit.delete`) moves the selection with the rows that stay. A table's selection is kept in
+memory only, so a saved project opens with nothing selected; the attribute table view does not show
+a table's selection or definition query yet.
 
 ### The attribute table
 
@@ -2058,14 +2063,31 @@ of the latitude, so slope and percent slope come out too low and hillshade is sh
 that are too flat (so its values are wrong, not always lower). A custom definition can turn this
 round: with a `+lat_ts` farther from the equator than the DEM, or a `+k_0` below the cosine of the
 DEM's latitude, the cells are longer instead and slopes come out too steep (a `+k_0` below 1 alone
-doesn't do it: at 60° N, `+k_0=0.99` still leaves the cells shorter). One notice
-([`approximated.cell-scale`](loss-codes.md#approximated.cell-scale)) lists each raster and function
-with the factor at the DEM's centre latitude and says to project the DEM to a local system (a UTM
+doesn't do it: at 60° N, `+k_0=0.99` still leaves the cells shorter). By default (`"method": "planar"`,
+**Method › Planar** in Raster Functions and the Function Editor), terrain functions use the stored
+cell sizes and emit one notice
+([`approximated.cell-scale`](loss-codes.md#approximated.cell-scale)) listing each raster and function
+with the factor at the DEM's centre latitude, advising to project the DEM to a local system (a UTM
 zone) first, or to set `zFactor` to its inverse, which is right only near that latitude (with a
 `zFactor` already set, it says the factor in use may already make up for it, and only says to
 project). Aspect isn't affected. A DEM gets no notice where the ground scale is within half a
 percent of 1 (0.995 to 1.005): for a default-scale Mercator system that is within about 5.7° of the
 equator, but a custom `+k_0` or `+lat_ts` moves that band (`+k_0=0.99` has a notice at the equator).
+
+Pass `"method": "ground"` on `slope`, `aspect` or `hillshade` (`raster.function`,
+`raster.functionChain`, or **Method › Ground** in Raster Functions and the Function Editor) to
+scale each row's x and y cell sizes (or each column's, for north-first Mercator definitions such as
+`+axis=neu`) by the Mercator ground scale at its centre latitude (`cos(latitude)` in Web Mercator,
+or `cos(latitude)` over `cos(lat_ts)` or `k_0` in custom Mercator), so slopes and hillshades are
+measured on the ground even across a wide latitude span. When switching an existing command to
+`"method": "ground"`, remove any Mercator scale correction from `zFactor` while keeping elevation
+unit conversions, or the scale correction is applied twice. On a Mercator DEM, `"method": "ground"`
+replaces the `approximated.cell-scale` warning on slope and hillshade with a plain notice saying
+cells were measured on the ground along the northing axis (aspect is unchanged and emits no
+ground-scaling notice). On a DEM that isn't Mercator (a geographic DEM, which already converts at
+its centre latitude, or a projected non-Mercator DEM such as UTM), `"method": "ground"` leaves the
+output identical to `"planar"` and emits a plain notice saying `"ground"` only applies to Mercator
+DEMs.
 
 A remap range, in Raster Functions, the Function Editor and the Suitability Modeler, takes values
 from its low end up to, but not including, its high end: `[21, 22, 1]` maps class 21 to 1, and

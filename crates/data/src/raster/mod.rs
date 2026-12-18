@@ -12,6 +12,7 @@ pub mod cogwrite;
 pub mod crs;
 pub mod crs_search;
 mod decoded;
+mod deflate;
 pub mod dted;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_revision;
@@ -2132,6 +2133,34 @@ impl Raster {
             (x, y)
         }
     }
+
+    /// Whether the raster's native first axis is north/south (for example `+axis=neu`), so
+    /// latitude varies across columns rather than rows.
+    pub fn mercator_north_first(&self) -> bool {
+        self.transformer.axis_directions()[0].1 != 0.0
+    }
+
+    /// Ground cell size `(dx, dy)` at `row`'s centre for a Mercator raster: the stored cell size
+    /// multiplied by [`Crs::mercator_ground_scale`] at that row's centre latitude. `None` for any
+    /// non-Mercator coordinate system or a row whose latitude cannot be found.
+    pub fn mercator_row_cell_size(&self, row: usize) -> Option<(f64, f64)> {
+        let (x, y) = self.cell_size();
+        let at = self.transform.to_world(f64::from(self.width) * 0.5, row as f64 + 0.5);
+        let lat = self.transformer.to_lonlat_unnoted(at)?.y;
+        let scale = self.crs.mercator_ground_scale(lat)?;
+        Some((x * scale, y * scale))
+    }
+
+    /// Ground cell size `(dx, dy)` at `col`'s centre for a north-first Mercator raster (such as
+    /// `+axis=neu`), where latitude varies across columns. `None` for any non-Mercator coordinate
+    /// system or a column whose latitude cannot be found.
+    pub fn mercator_col_cell_size(&self, col: usize) -> Option<(f64, f64)> {
+        let (x, y) = self.cell_size();
+        let at = self.transform.to_world(col as f64 + 0.5, f64::from(self.height) * 0.5);
+        let lat = self.transformer.to_lonlat_unnoted(at)?.y;
+        let scale = self.crs.mercator_ground_scale(lat)?;
+        Some((x * scale, y * scale))
+    }
 }
 
 /// Reads a raster file by path: a picture with a world file beside it placed by it (#2075).
@@ -2271,7 +2300,7 @@ fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Rast
             // Converted once to a GeoTIFF in the cache; the layer still names this file.
             return read_converted(path, &gdal::convert(path, None, None)?);
         }
-        other => return Err(DataError::Unsupported(format!(".{other}"))),
+        other => return Err(DataError::NoReader(format!(".{other}"))),
     };
     // `apply_pam` takes the no-data of the bands the raster has, which the decoder may not have
     // left out of the rounded count: it left out the sidecar's no-data for all bands. When the two
@@ -3168,7 +3197,10 @@ pub fn read_ascii_bytes(file_name: &str, bytes: &[u8], crs: Option<&str>) -> Res
 fn ascii_crs(text: &str) -> Result<(Crs, Vec<crate::loss::Note>)> {
     let (crs, note) = if text.contains('[') {
         let (crs, notes) = wkt::read_wkt_noted(text).map_err(DataError::Format)?;
-        let notes = if crs.is_planetary() { wkt::file_crs_note(text, crs).into_iter().collect() } else { notes };
+        // On another body the body's own notice says the system once; its heights' vertical system,
+        // which isn't kept, is still said (#4859).
+        let notes =
+            if crs.is_planetary() { wkt::file_crs_note(text, crs).into_iter().chain(wkt::vertical_note(text)).collect() } else { notes };
         (crs, notes)
     } else {
         let crs = Crs::parse(text).map_err(DataError::Format)?;
@@ -3207,7 +3239,7 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
         "hgt" => hgt::read(file_name, bytes),
         e if ELEVATION_EXTENSIONS.contains(&e) => dted::read(file_name, bytes),
         "ctl" => Err(DataError::Format(grads::NEEDS_ITS_DATA.into())),
-        other => Err(DataError::Unsupported(format!(".{other}"))),
+        other => Err(DataError::NoReader(format!(".{other}"))),
     }
 }
 
@@ -3250,8 +3282,13 @@ fn sidecar_crs(path: &Path) -> Result<(Option<Crs>, Vec<crate::loss::Note>)> {
         Ok((crs, notes)) => {
             // The raster's body channel reports planetary interpretation once; datum and
             // projection notices from this sidecar must otherwise be preserved, and so must a
-            // shift the file gives that isn't applied.
-            let notes = if crs.is_planetary() { wkt::file_crs_note(&prj, crs).into_iter().collect() } else { notes };
+            // shift the file gives that isn't applied, and a vertical system for heights that isn't kept
+            // (#4859).
+            let notes = if crs.is_planetary() {
+                wkt::file_crs_note(&prj, crs).into_iter().chain(wkt::vertical_note(&prj)).collect()
+            } else {
+                notes
+            };
             Ok((Some(crs), notes))
         }
         Err(e) => match planetary::refused_wkt(&prj, &e) {
@@ -3380,8 +3417,10 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
     // it (its corners are off the outline): whatever of them is in the grid is in its extent
     // (#1701).
     if let Some(centre) = transformer.world_central_meridian().filter(|_| !e.is_empty()) {
+        // Probes that measure, not noted as conversions (#4565): `from_lonlat` takes its result back.
+        let probe = transformer.clone().unnoted();
         let inside = |lon: f64, lat: f64| {
-            transformer.from_lonlat(Coord::new(lon, lat)).is_some_and(|m| {
+            probe.from_lonlat(Coord::new(lon, lat)).is_some_and(|m| {
                 let (col, row) = transform.to_pixel(m);
                 (-1e-6..=w + 1e-6).contains(&col) && (-1e-6..=h + 1e-6).contains(&row)
             })
@@ -4432,6 +4471,51 @@ pub(crate) mod tests {
                 assert_eq!(r.lost.iter().filter(|n| n.contains("is set aside for the one given")).count(), aside, "{given}: {:?}", r.lost);
                 assert_eq!(r.lost.len(), vertical + aside, "{given}: {:?}", r.lost);
             }
+        }
+    }
+
+    /// A `.prj` with a compound system (horizontal and heights) says its heights aren't kept, once
+    /// (#4859); the same system without heights says nothing.
+    #[test]
+    fn a_prj_with_a_compound_system_says_its_heights_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.asc");
+        std::fs::write(&path, "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 3900000\ncellsize 10\n1 2\n3 4\n").unwrap();
+        let wkt = wkt::to_wkt(Crs::Epsg(32615)).unwrap();
+        let heights = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        for (prj, vertical) in [(wkt.clone(), 0), (format!(r#"COMPD_CS["UTM 15N + NAVD88 height",{wkt},{heights}]"#), 1)] {
+            std::fs::write(path.with_extension("prj"), prj).unwrap();
+            let r = read_path(&path).unwrap();
+            assert_eq!(r.crs, Crs::Epsg(32615));
+            let dropped: Vec<_> = r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), vertical, "{:?}", r.lost);
+            assert!(dropped.iter().all(|n| n.contains("'NAVD88 height'")), "{dropped:?}");
+            assert_eq!(r.lost.len(), vertical, "{:?}", r.lost);
+        }
+    }
+
+    /// On another body, a raster's `.prj` and a WKT given as its system say their heights aren't kept
+    /// too (#4859), beside the body's own notice; the same system without heights says nothing.
+    #[test]
+    fn a_compound_system_on_another_body_says_its_heights_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mars.asc");
+        std::fs::write(&path, "ncols 2\nnrows 2\nxllcorner 10\nyllcorner 10\ncellsize 1\n1 2\n3 4\n").unwrap();
+        let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let heights = r#"VERT_CS["Mars areoid height",VERT_DATUM["Mars areoid",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        let compound = format!(r#"COMPD_CS["Mars + areoid height",{mars},{heights}]"#);
+        for (system, vertical) in [(mars.to_string(), 0), (compound, 1)] {
+            let count = |r: &Raster| r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count();
+            // Beside the grid, as its `.prj`.
+            std::fs::write(path.with_extension("prj"), &system).unwrap();
+            let r = read_path(&path).unwrap();
+            assert!(r.crs.is_planetary(), "{:?}", r.crs);
+            assert_eq!(count(&r), vertical, "{system}: {:?}", r.lost);
+            // Given as its system, with no `.prj`.
+            std::fs::remove_file(path.with_extension("prj")).unwrap();
+            let r = read_path_with(&path, None, Some(&system)).unwrap();
+            assert!(r.crs.is_planetary(), "{:?}", r.crs);
+            assert_eq!(count(&r), vertical, "{system}: {:?}", r.lost);
         }
     }
 

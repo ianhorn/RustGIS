@@ -230,6 +230,20 @@ fn replace(s: &mut Session, layer: &str, r: Raster) -> CmdResult {
 /// [`replace`], with the new pixels already in a layer (kept in a file, say, not embedded).
 fn replace_layer(s: &mut Session, layer: &str, mut new: rustgis_map::RasterLayer) -> CmdResult {
     let id = s.map().layer_by_name(layer).map(|l| l.id).ok_or_else(|| format!("no raster layer '{layer}'"))?;
+    // A local engineering drawing's map and a raster with a place on the globe never go together,
+    // nor the other way round (#1971): a scan placed by longitude/latitude on a drawing's map, say.
+    // Refused, the map left as it is, rather than turned to the raster's kind.
+    let engineering = s.map().projection == rustgis_map::Projection::Engineering;
+    if let Some(system) = super::navigate::raster_system(&new)
+        && (system == Crs::Engineering) != engineering
+    {
+        let why = if engineering {
+            "a local engineering drawing's map, with no place on the globe, can't show it placed by longitude/latitude or another georeferenced system: add it to a map of its own"
+        } else {
+            "a local engineering drawing has no place on the globe, and this map shows layers with one: place it in the map's system, or add it to a map of its own"
+        };
+        return Err(format!("{layer}: {why}"));
+    }
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if let Some(old) = &l.raster {
         new.style = old.style.clone();
@@ -388,6 +402,8 @@ fn view_in_map_system(s: &Session) -> Result<(rustgis_geom::Extent, Crs), String
                 Some(c) => c,
                 None => Crs::parse(&rustgis_map::projection::lookup(code)?.0)?,
             },
+            // A local engineering drawing's view is in its own metres (#1971).
+            rustgis_map::Projection::Engineering => Crs::Engineering,
             _ => Crs::WebMercator,
         };
         if [e.min_x, e.min_y, e.max_x, e.max_y].iter().any(|v| !v.is_finite()) || e.is_empty() {
@@ -3242,7 +3258,7 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             let r = match input? {
                 MosaicInput::Layer(r) => r,
                 MosaicInput::File(n) => {
-                    let r = raster::read_path(std::path::Path::new(&n)).map_err(|e| format!("{n}: {e}"))?;
+                    let r = raster::read_path(std::path::Path::new(&n)).map_err(|e| e.with_context(&n))?;
                     lost.extend(r.lost.iter().map(|l| (n.clone(), l.clone())));
                     Arc::new(r)
                 }
@@ -3519,6 +3535,14 @@ fn edit_pixels(s: &mut Session, p: &Value) -> CmdResult {
     let layer = raster_name(s.map(), p)?.to_string();
     let r = raster(s, p)?;
     r.require_coordinates_coded()?;
+    // A layer read in place holds an overview of its file: an edit made on it would replace the
+    // layer with that overview, smaller and no longer said to be one (#4928).
+    if let Some((fw, fh)) = r.overview {
+        return Err(format!(
+            "{layer}: read in place, it holds a {} × {} overview of its {fw} × {fh} raster, and editing it would replace the layer with that overview: clip it to the area first (raster.process with operation clip) so it can be held whole",
+            r.width, r.height
+        ));
+    }
     let ring: Vec<Coord> = p
         .get("polygon")
         .and_then(Value::as_array)
@@ -3630,6 +3654,11 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
     }
     let pts: Vec<Coord> = given.iter().map(point).collect::<Result<_, _>>()?;
     let kind = ps(p, "kind").ok_or("kind is required")?;
+    // Its points are longitude/latitude, measured on the ellipsoid, which a local engineering
+    // drawing's map has none of (#1971).
+    if s.map().projection == rustgis_map::Projection::Engineering {
+        return Err("Mensuration works on the globe, where a local engineering drawing has no place: the Measure tool measures a drawing in its metres".into());
+    }
     let held = super::given_layer_name(s.map(), p, "layer")?.map(|n| raster_named(s, n)).transpose()?;
     // A scan's heights would be read at the made-up place it is laid.
     if let Some(d) = &held {

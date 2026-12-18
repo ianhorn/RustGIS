@@ -151,6 +151,24 @@ A supplied command parameter has an unsupported type, value or size.
 
 **What to do:** Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.
 
+### `error.unsupported-format` { #error.unsupported-format }
+
+RustGIS has no reader for this kind of file.
+
+**What to do:** Check that the file is in one of the formats listed in Data formats and that its extension says which. For a companion file (such as .shx, .prj, .cpg or .mid), add it together with its primary file; otherwise convert the file to a supported format, such as GeoPackage, and add it again.
+
+### `error.unknown-tool` { #error.unknown-tool }
+
+No published geoprocessing tool has this name or identifier.
+
+**What to do:** Check the tool's name in the Geoprocessing pane or with rustgis-cli tools. A tool from an external suite or a plugin is listed only once its suite is located or its plugin loaded.
+
+### `error.nothing-selected` { #error.nothing-selected }
+
+The operation works on the selected features or rows, and none are selected.
+
+**What to do:** Select the features or rows to work on, for example with Select by Attributes or by clicking them on the map, then run it again.
+
 ### `error.field-not-found` { #error.field-not-found }
 
 The requested field is not in the resolved layer or standalone table.
@@ -168,6 +186,18 @@ RustGIS recognises this project, map or layer package but cannot read its packag
 The requested standalone table is not in the current project.
 
 **What to do:** Check the table name or id in the current project. Reopen the source or choose an existing table.
+
+### `error.layout-not-found` { #error.layout-not-found }
+
+The requested layout is not in the current project.
+
+**What to do:** Check the layout name or index. Open an existing layout or create one before retrying.
+
+### `error.no-active-layout` { #error.no-active-layout }
+
+The command needs a layout, but none is open and there is no single layout to use.
+
+**What to do:** Open or create a layout, or supply an existing layout name or index.
 
 ### `error.missing-program` { #error.missing-program }
 

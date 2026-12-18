@@ -4990,6 +4990,7 @@ impl RustGisApp {
         self.workflow.spectral.clear();
         self.workflow.spectral.clear_zone();
         crate::analysispane::forget_similar(&mut self.workflow);
+        crate::analysispane::forget_route(&mut self.workflow);
         (self.workflow.result, self.workflow.error) = (None, None);
         self.ws.task_edit = None;
         self.ws.task_step = 0;
@@ -5226,6 +5227,10 @@ impl RustGisApp {
             if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "analysis.lineOfSight", params);
             }
+            // Routing builds and searches the line network off the window thread, with progress and Cancel.
+            if id == "analysis.route" {
+                return readjob::run(self, "analysis.route", params);
+            }
             // Zooming to a layer read in place measures the features its definition query shows
             // (#4301): the database asked, on a thread of its own.
             if let Some(command) = rustgis_engine::cmd::shown::COMMANDS.into_iter().find(|c| *c == id)
@@ -5293,11 +5298,9 @@ impl RustGisApp {
                 let mark = self.session.notice_mark();
                 return analysispane::start_from_dispatch(self, command, name, params).inspect_err(|e| self.command_failed(id, e, mark));
             }
-            // Converting the labels of a layer read in place reads all of its source first, on a
-            // thread of its own, whoever asks (a click, the assistant).
-            if id == "labels.convert"
-                && self.session.layer_id(&params).ok().and_then(|l| self.session.map().layer(l)).is_some_and(|l| l.is_streamed())
-            {
+            // Placing labels and building annotations can hold the window even when all
+            // features are already in memory (#4601).
+            if id == "labels.convert" {
                 return readjob::run(self, "labels.convert", params);
             }
         }
@@ -6276,10 +6279,11 @@ impl RustGisApp {
                 self.workflow.pick = None;
                 match section.and_then(|s| analysispane::SECTIONS.iter().find(|x| x.0 == s)) {
                     Some((id, _)) => {
-                        // Opening the same Similar section preserves its pending/completed result,
-                        // including when the pane was hidden while the worker finished.
-                        if *id != "similar" || self.workflow.section != *id {
+                        // Opening the same Similar or Network section preserves its pending/completed
+                        // result, including when the pane was hidden while the worker finished.
+                        if (*id != "similar" && *id != "network") || self.workflow.section != *id {
                             analysispane::forget_similar(&mut self.workflow);
+                            analysispane::forget_route(&mut self.workflow);
                             self.workflow.result = None;
                             self.workflow.error = None;
                         }

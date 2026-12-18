@@ -1382,11 +1382,11 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
         "boolean" | "bool" => FieldType::Boolean,
         "date" => FieldType::Date,
         "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-        other => return Err(format!("unknown field type '{other}'")),
+        other => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message(format!("unknown field type '{other}'"))),
     };
     let ds = data_mut(s, t)?;
     if ds.field_index(name).is_some() {
-        return Err(format!("a field named '{name}' already exists"));
+        return Err(rustgis_data::error::ErrorCode::InvalidParameter.message(format!("a field named '{name}' already exists")));
     }
     ds.fields.push(Field::new(name, ty));
     rustgis_data::progress::begin(ds.features.len());
@@ -1406,6 +1406,20 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
 /// ignoring case), or a definition query or display filter would stop reading with it. Layer and table conversions run on the desktop worker
 /// ([`table_ahead`]), with progress and Cancel; a layer read in place is refused as every
 /// `edit.*` command is. The shared rows' first copy cannot be interrupted.
+/// Parses the target date type of `edit.convertField` for both direct execution and background
+/// preparation, distinguishing missing, non-text, and unsupported type values.
+fn parse_convert_field_type(p: &Json) -> Result<FieldType, String> {
+    let raw = match p.get("type") {
+        None => return Err(ErrorCode::MissingParameter.message("type is required")),
+        Some(value) => value.as_str().ok_or_else(|| ErrorCode::InvalidParameter.message("type must be text: date or datetime"))?,
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "date" => Ok(FieldType::Date),
+        "datetime" | "date-time" | "timestamp" => Ok(FieldType::DateTime),
+        other => Err(ErrorCode::InvalidParameter.message(format!("'{other}' isn't a type a field converts to: date or datetime"))),
+    }
+}
+
 fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     // A prepared result has one concrete type: do not consume it while probing another type.
     let landed = match target(s, p)? {
@@ -1417,11 +1431,7 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     let t = write_target(s, p)?;
     let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
-    let ty = match ps(p, "type").ok_or("type is required")?.to_ascii_lowercase().as_str() {
-        "date" => FieldType::Date,
-        "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-        other => return Err(format!("'{other}' isn't a type a field converts to: date or datetime")),
-    };
+    let ty = parse_convert_field_type(p)?;
     let format = match p.get("format") {
         None => "iso",
         Some(v) => v.as_str().ok_or("format must be a string")?,
@@ -1429,13 +1439,10 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     let pivot = p.get("pivotYear").map(|v| v.as_i64().ok_or("pivotYear must be an integer")).transpose()?;
     let reader = rustgis_data::date_format::DateFormat::new(format, pivot)?;
     let (name, Dates { converted, nulled, rounded, examples }) = match t {
-        Target::Table(_) => {
+        Target::Table(i) => {
+            let table = s.project.tables.get(i).ok_or("no such table")?;
+            let name = check_table_dates(table, fi, ty)?;
             let ds = data_mut(s, t)?;
-            let field = ds.fields.get(fi).ok_or("no such field")?;
-            let name = field.name.clone();
-            if field.ty != FieldType::Text {
-                return Err(format!("'{name}' is a {} field: only a text field converts to dates", field.ty.label()));
-            }
             (name, to_dates(ds, fi, ty, &reader)?)
         }
         Target::Layer(id) => convert_layer_field(s, id, fi, ty, &reader)?,
@@ -1548,6 +1555,36 @@ fn check_layer_dates(s: &Session, id: u32, fi: usize, ty: FieldType) -> Result<S
     Ok(name)
 }
 
+/// Checks whether converting field `fi` of a standalone table to `ty` is allowed and keeps its
+/// definition query readable, matching [`check_layer_dates`].
+fn check_table_dates(table: &crate::project::Table, fi: usize, ty: FieldType) -> Result<String, String> {
+    let field = table.dataset.fields.get(fi).ok_or("no such field")?;
+    let name = field.name.clone();
+    if field.ty != FieldType::Text {
+        return Err(format!("'{name}' is a {} field: only a text field converts to dates", field.ty.label()));
+    }
+    let mut schema = rustgis_data::Dataset::new(table.dataset.name.clone(), table.dataset.geometry_type, table.dataset.fields.clone());
+    if let Some(f) = schema.fields.get_mut(fi) {
+        f.ty = ty;
+    }
+    let reads =
+        |q: &str| rustgis_data::query::parse_fields(q, &table.dataset).is_err() || rustgis_data::query::parse_fields(q, &schema).is_ok();
+    if let Some(q) = table.definition_query.as_deref().filter(|q| !reads(q)) {
+        return Err(format!("the definition query ({q}) wouldn't read '{name}' as dates: change or clear it first"));
+    }
+    Ok(name)
+}
+
+/// Refuses deleting field `fi` of a standalone table while its definition query reads it.
+fn check_table_delete_field(table: &crate::project::Table, fi: usize) -> Result<(), String> {
+    let name = table.dataset.fields.get(fi).map(|f| f.name.as_str()).unwrap_or_default();
+    let needs = |q: &str| rustgis_data::query::parse_fields(q, &table.dataset).is_ok_and(|e| rustgis_data::query::reads_field(&e, fi));
+    if let Some(q) = table.definition_query.as_deref().filter(|q| needs(q)) {
+        return Err(format!("the definition query ({q}) uses '{name}': change or clear it first"));
+    }
+    Ok(())
+}
+
 /// What turning a text field into dates did ([`to_dates`]).
 struct Dates {
     /// Values that became dates.
@@ -1641,8 +1678,8 @@ fn field_alias(s: &mut Session, p: &Json) -> CmdResult {
 /// by feature, labels and their expressions by feature, the data design, diagrams, the
 /// extrusion's height and base, the marker rotation, a heat map's weight), or refuses while the
 /// definition query, a display filter or the time slider reads it.
-/// A standalone table's field just goes: nothing refers to it. Its rows are changed on the
-/// desktop worker ([`table_ahead`]), with progress and Cancel.
+/// A standalone table's field is removed unless the table's definition query reads it. Its rows
+/// are changed on the desktop worker ([`table_ahead`]), with progress and Cancel.
 fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     if let Some(result) = land_table_edit(s, p, "edit.deleteField") {
         return result;
@@ -1650,6 +1687,10 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let t = write_target(s, p)?;
     let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
     let Target::Layer(id) = t else {
+        if let Target::Table(i) = t {
+            let table = s.project.tables.get(i).ok_or("no such table")?;
+            check_table_delete_field(table, fi)?;
+        }
         let ds = data_mut(s, t)?;
         if fi < ds.fields.len() {
             ds.fields.remove(fi);
@@ -2204,7 +2245,7 @@ pub(crate) fn script_table(
     use super::gp::{Ahead, RanAhead};
     if prepared {
         let next = match &mut s.tools_ahead {
-            Some(Ahead::Taking(ran, _)) => ran.pop_front(),
+            Some(Ahead::Taking(ran, _, _)) => ran.pop_front(),
             _ => None,
         };
         let Some(RanAhead::Table(next)) = next else {
@@ -2293,11 +2334,7 @@ fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::rea
     let layer = s.map().layer(id).ok_or("no layer")?;
     if command == "edit.convertField" {
         let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
-        let ty = match ps(p, "type").unwrap_or("").to_ascii_lowercase().as_str() {
-            "date" => FieldType::Date,
-            "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-            _ => return Err("type must be date or datetime".into()),
-        };
+        let ty = parse_convert_field_type(p)?;
         check_layer_dates(s, id, fi, ty)?;
     }
     let (command, name, handler) = table_edit(command).ok_or("not a field edit")?;
@@ -2371,6 +2408,15 @@ fn land_table_edit(s: &mut Session, p: &Json, command: &str) -> Option<CmdResult
             return Err("the table changed while it was edited: run the edit again".into());
         }
         let (output, answer, notices) = ahead.result?;
+        // Recheck against the live table's definition query in case one was set while the worker ran.
+        if command == "edit.deleteField" {
+            let fi = field_in(&table.dataset.fields, ps(p, "field").ok_or("field is required")?)?.ok_or("no such field")?;
+            check_table_delete_field(table, fi)?;
+        } else if command == "edit.convertField" {
+            let fi = field_in(&table.dataset.fields, ps(p, "field").ok_or("field is required")?)?.ok_or("no such field")?;
+            let ty = output.fields.get(fi).ok_or("no field")?.ty;
+            check_table_dates(table, fi, ty)?;
+        }
         let old_len = ahead.input.features.len();
         (table.dataset.fields, table.dataset.features) = (output.fields, output.features);
         // Rows that went take their place in the selection with them, as when the call runs live.
@@ -2539,8 +2585,8 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     let t = write_target(s, p)?;
     let field = ps(p, "field").ok_or_else(|| super::required_parameter(p, "field", "field is required (text)"))?;
-    let fi =
-        field_in(&data(s, t)?.fields, field)?.ok_or_else(|| format!("no field named '{field}'; use Add Field (edit.addField) first"))?;
+    let fi = field_in(&data(s, t)?.fields, field)?
+        .ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{field}'; use Add Field (edit.addField) first")))?;
     let expr = ps(p, "expression")
         .map(str::trim)
         .filter(|e| !e.is_empty())
@@ -3249,11 +3295,13 @@ mod tests {
     /// Calculate Field never adds fields: layer and table callers get the same next step.
     #[test]
     fn missing_calculation_field_points_to_add_field() {
-        for table in [false, true] {
+        use crate::cmd::reads::{read_ahead, read_land};
+        let mut errors = Vec::new();
+        for route in ["layer", "table", "prepared table"] {
             let mut s = Session::new(crate::Project::default());
             let mut ds = Dataset::new("calc", GeometryType::None, vec![Field::new("n", FieldType::Double)]);
             ds.push(None, vec![Value::Float(7.0)]);
-            let target = if table {
+            let target = if route != "layer" {
                 json!({"table": s.project.add_table(ds)})
             } else {
                 let id = s.map_mut().add_dataset(ds);
@@ -3263,8 +3311,21 @@ mod tests {
             let mut p = target.clone();
             p["field"] = json!("T2");
             p["expression"] = json!("n * 2");
-            let error = s.run("edit.calculateField", &p).unwrap_err();
-            assert_eq!(error, "no field named 'T2'; use Add Field (edit.addField) first");
+            let invoke = |s: &mut Session, p: &Json| -> CmdResult {
+                if route == "prepared table" {
+                    let ahead = read_ahead(s, "edit.calculateField", p)?;
+                    assert!(ahead.reads());
+                    read_land(s, ahead.run(&rustgis_analysis::control::Control::stoppable())?)
+                } else {
+                    s.run("edit.calculateField", p)
+                }
+            };
+            let before = serde_json::to_value(&s.project).unwrap();
+            let history = (s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>());
+            let error = invoke(&mut s, &p).unwrap_err();
+            errors.push(error);
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "{route}");
+            assert_eq!((s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>()), history, "{route}");
             let t = super::target(&s, &target).unwrap();
             assert!(data(&s, t).unwrap().field_index("T2").is_none());
             assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(7.0));
@@ -3272,10 +3333,11 @@ mod tests {
             add["name"] = json!("T2");
             add["type"] = json!("double");
             s.run("edit.addField", &add).unwrap();
-            s.run("edit.calculateField", &p).unwrap();
+            invoke(&mut s, &p).unwrap();
             let ds = data(&s, t).unwrap();
             assert_eq!(ds.value(0, ds.field_index("T2").unwrap()), &Value::Float(14.0));
         }
+        assert_eq!(errors, vec!["[error.field-not-found] no field named 'T2'; use Add Field (edit.addField) first".to_string(); 3]);
     }
 
     /// An edit by field name picks the field named exactly so, else the only one named so but
@@ -4307,7 +4369,7 @@ mod tests {
         assert_eq!(v("'a' || 'b'"), Value::Text("ab".into()));
         // What the earlier calculator couldn't do.
         assert_eq!(v("round(area * 2) || ' ' || upper(name)"), Value::Text("211 PARIS".into()));
-        assert!(Calculation::parse("nosuch * 2", &ds).is_err_and(|e| e == "no field named 'nosuch'"));
+        assert!(Calculation::parse("nosuch * 2", &ds).is_err_and(|e| e == "[error.field-not-found] no field named 'nosuch'"));
         // A number too large to represent is refused by both.
         assert!(Calculation::parse("1e999", &ds).is_err_and(|e| e.contains("too large")), "1e999");
         // A field named like a literal is still the field.
