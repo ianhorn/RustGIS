@@ -27359,6 +27359,29 @@ fn lidar_point_clouds() {
 
 /// A virtual point cloud opens as one point cloud layer, kept in a project by the list's path; a
 /// tile that isn't there is said, and an upload of the list alone is refused.
+/// The fixture `schema/fixtures/vpc_layer.rgis` (a project saved with a `.vpc` layer) reopens its
+/// tiles through the list beside it: every point, and no loss said.
+#[test]
+fn a_saved_virtual_point_cloud_reopens_from_its_fixture() {
+    let dir = std::env::temp_dir().join(format!("rustgis-vpc-fixture-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.las"), las_bytes(&[(10.0, 50.5, 300.0, 2), (10.1, 50.5, 310.0, 6)])).unwrap();
+    std::fs::write(dir.join("b.las"), las_bytes(&[(10.5, 50.5, 320.0, 2)])).unwrap();
+    let tiles: Vec<_> = ["./a.las", "./b.las"].iter().map(|h| json!({"type": "Feature", "assets": {"data": {"href": h}}})).collect();
+    std::fs::write(dir.join("county.vpc"), json!({"type": "FeatureCollection", "features": tiles}).to_string()).unwrap();
+    let path = dir.join("vpc_layer.rgis");
+    std::fs::write(&path, include_str!("../../../schema/fixtures/vpc_layer.rgis")).unwrap();
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    let info = s.run("info.project", &json!({"nameFilter": "county"})).unwrap();
+    let notices = s.notices_since(mark);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(info["layers"][0]["features"], 3, "{info}");
+    assert!(notices.iter().all(|n| n.loss().is_none()), "{notices:?}");
+}
+
 #[test]
 fn lidar_virtual_point_cloud() {
     use base64::Engine;
