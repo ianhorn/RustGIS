@@ -27315,8 +27315,6 @@ fn lidar_point_clouds() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A virtual point cloud opens as one point cloud layer, kept in a project by the list's path; a
-/// tile that isn't there is said, and an upload of the list alone is refused.
 /// The fixture `schema/fixtures/vpc_layer.rgis` (a project saved with a `.vpc` layer) reopens its
 /// tiles through the list beside it: every point, and no loss said.
 #[test]
@@ -27340,6 +27338,8 @@ fn a_saved_virtual_point_cloud_reopens_from_its_fixture() {
     assert!(notices.iter().all(|n| n.loss().is_none()), "{notices:?}");
 }
 
+/// A virtual point cloud opens as one point cloud layer, kept in a project by the list's path; a
+/// tile that isn't there is said, and an upload of the list alone is refused.
 #[test]
 fn lidar_virtual_point_cloud() {
     use base64::Engine;
