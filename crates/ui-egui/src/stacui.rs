@@ -879,7 +879,9 @@ pub fn open_preset(app: &mut RustGisApp, preset: Option<Preset>, p: &serde_json:
         // A fresh dialog, keeping the last footprints (removed when the next ones come).
         let footprints = app.ui.stac.footprints.take();
         let area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
-        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, ..State::default() };
+        // A download under way still adds its layer when it lands.
+        let after = app.ui.stac.after.take();
+        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, after, ..State::default() };
         let st = &mut app.ui.stac;
         match preset {
             Preset::Planet | Preset::Portolan | Preset::Vantor => {
@@ -2597,6 +2599,7 @@ fn downloadable(item: &Item) -> bool {
 fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let st = &mut app.ui.stac;
     let count = st.ticked.len();
+    let clouds = ticked_point_clouds(st);
     let (mut go, mut as_list) = (false, None);
     ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Select all")).clicked() {
@@ -2620,10 +2623,11 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
         }
         let label = i18n::fmt("Download as point cloud ({n})…", &[("n", &count.to_string())]);
         if ui
-            .add_enabled(count > 0, egui::Button::new(label))
+            .add_enabled(count > 0 && clouds == count, egui::Button::new(label))
             .on_hover_text(tl!(
                 "Save the files with a points.vpc list (a virtual point cloud), then add their LAS, LAZ or COPC tiles to the map as one point cloud layer"
             ))
+            .on_disabled_hover_text(tl!("Tick items whose chosen file is a LAS, LAZ or COPC point cloud, and only those"))
             .clicked()
         {
             as_list = Some(ListFor::PointCloud);
@@ -2678,6 +2682,13 @@ fn download_params(
                 Some(url) if i.origin_reach != Reach::Public => json!({"url": url}),
                 _ => stac::item_json(i),
             };
+            // A point cloud's count, which the list it is saved in shares its points by: the
+            // item as given keeps only its date and cloud cover.
+            if let Some(count) = i.properties.as_ref().and_then(|p| p.get("pc:count")).filter(|c| c.is_u64())
+                && let Some(properties) = given.get_mut("properties").and_then(serde_json::Value::as_object_mut)
+            {
+                properties.insert("pc:count".into(), count.clone());
+            }
             if let (Some(key), Some(map)) = (chosen.get(n).filter(|k| !k.is_empty()), given.as_object_mut()) {
                 map.insert("asset".into(), json!(key));
             }
@@ -2720,10 +2731,30 @@ fn free_list_name(folder: &std::path::Path, list: ListFor) -> String {
         ListFor::Mosaic => (MOSAIC_LIST, "mosaic", "json"),
         ListFor::PointCloud => (POINTS_LIST, "points", "vpc"),
     };
-    std::iter::once(first.to_string())
-        .chain((2..10_000).map(|n| format!("{stem}-{n}.{end}")))
-        .find(|name| folder.join(name).symlink_metadata().is_err())
-        .unwrap_or_else(|| first.to_string())
+    // Counted on until a name is free, never back to one that is taken: a folder holds finitely
+    // many files.
+    let mut n: u64 = 1;
+    loop {
+        let name = if n == 1 { first.to_string() } else { format!("{stem}-{n}.{end}") };
+        if folder.join(&name).symlink_metadata().is_err() {
+            return name;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+/// How many of the ticked items' chosen files are point clouds (LAS, LAZ or COPC).
+#[cfg(not(target_arch = "wasm32"))]
+fn ticked_point_clouds(st: &State) -> usize {
+    let mut seen = std::collections::BTreeSet::new();
+    st.items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| {
+            downloadable(i) && st.ticked.contains(&(i.collection.clone(), i.id.clone())) && seen.insert((&i.collection, &i.id))
+        })
+        .filter(|(n, i)| i.pick(st.chosen.get(*n).map(String::as_str)).is_ok_and(stac::Asset::is_point_cloud))
+        .count()
 }
 
 /// The band combinations an item's files can make, as (id, name): only those whose three bands it
@@ -3334,6 +3365,53 @@ mod tests {
         assert_eq!(list(), "mosaic-2.json");
         std::fs::write(folder.join("mosaic-2.json"), "the second").unwrap();
         assert_eq!(list(), "mosaic-3.json");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Download as point cloud: only for point clouds, each item's count kept for its list, and the
+    /// layer still added when another preset is opened while the files arrive.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_point_cloud_download_takes_only_point_clouds_and_keeps_their_counts() {
+        let raw = json!({
+            "type": "Feature", "id": "tile-1", "collection": "lidar", "bbox": [0.0, 0.0, 1.0, 1.0],
+            "properties": {"datetime": "2025-01-01T00:00:00Z", "pc:count": 7},
+            "assets": {"data": {"href": "https://stac.example/tile-1.copc.laz", "type": "application/vnd.laszip+copc", "roles": ["data"]}},
+        });
+        let cloud = stac::parse_item_from_origin(raw.to_string().as_bytes(), &Origin::named("https://stac.example/api/search")).unwrap();
+        let picture = json_test_item(false);
+        let key = |i: &Item| (i.collection.clone(), i.id.clone());
+        // The count goes with an item given whole, which keeps only its date otherwise.
+        let ticked = [key(&cloud)].into_iter().collect();
+        let p = download_params(std::slice::from_ref(&cloud), &[], &ticked, "tiles", Some(ListFor::PointCloud), None);
+        assert_eq!(p["items"][0]["properties"]["pc:count"], 7, "{p}");
+        // The button counts the ticked point clouds: with a picture ticked too, not all are.
+        let mut st = State { items: vec![cloud.clone(), picture.clone()], ticked, ..State::default() };
+        assert_eq!(ticked_point_clouds(&st), 1);
+        st.ticked.insert(key(&picture));
+        assert_eq!((ticked_point_clouds(&st), st.ticked.len()), (1, 2));
+        // Another preset opened while a download is under way: its layer is still added.
+        let mut app = RustGisApp::with_sample();
+        app.ui.stac.after = Some(ListFor::PointCloud);
+        app.run("ui.stac.usgsLidar", serde_json::Value::Null).unwrap();
+        app.run("ui.stac.sentinel2", serde_json::Value::Null).unwrap();
+        assert_eq!(app.ui.stac.after, Some(ListFor::PointCloud));
+    }
+
+    /// A taken list name is never given again, for a point cloud's list too.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_second_point_cloud_in_a_folder_gets_a_list_of_its_own() {
+        let folder = std::env::temp_dir().join(format!("rustgis-stac-free-points-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let none = std::collections::BTreeSet::new();
+        let list = || download_params(&[], &[], &none, folder.to_str().unwrap(), Some(ListFor::PointCloud), None)["list"].clone();
+        assert_eq!(list(), POINTS_LIST);
+        for n in ["points.vpc", "points-2.vpc", "points-3.vpc"] {
+            std::fs::write(folder.join(n), "taken").unwrap();
+        }
+        assert_eq!(list(), "points-4.vpc");
         let _ = std::fs::remove_dir_all(&folder);
     }
 

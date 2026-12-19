@@ -473,10 +473,21 @@ mod desktop {
         let last = clean(address.rsplit('/').next().unwrap_or_default());
         let id = clean(id);
         let stem = last.rsplit_once('.').map_or(last.as_str(), |(s, _)| s);
-        let extension = match last.rsplit_once('.') {
-            Some((_, e)) if !e.is_empty() && e.len() <= 8 => e.to_string(),
+        // A point cloud keeps an extension the readers of a virtual point cloud know it by, even
+        // when its address ends in another (`.bin`).
+        let media_lower = media.to_ascii_lowercase();
+        let cloud = if media_lower.contains("laszip") || media_lower.contains("copc") {
+            Some("laz")
+        } else if media_lower.contains("vnd.las") {
+            Some("las")
+        } else {
+            None
+        };
+        let extension = match (last.rsplit_once('.'), cloud) {
+            (Some((_, e)), _) if matches!(e.to_ascii_lowercase().as_str(), "las" | "laz") => e.to_string(),
+            (_, Some(cloud)) => cloud.to_string(),
+            (Some((_, e)), None) if !e.is_empty() && e.len() <= 8 => e.to_string(),
             _ if media.contains("tiff") => "tif".into(),
-            _ if media.contains("las") => "laz".into(),
             _ => "dat".into(),
         };
         let named = id.is_empty() || stem == id || stem.starts_with(&format!("{id}_"));
@@ -774,6 +785,18 @@ mod desktop {
                 let why = download_work(&s, &p).err().expect("an unreadable anonymous flag took a connection");
                 assert!(why.contains("anonymous must be true or false"), "{unreadable}: {why}");
             }
+        }
+
+        #[test]
+        fn a_point_cloud_is_named_by_its_type_when_its_address_isnt() {
+            let ext = |href: &str, media: &str| super::file_name("t", href, media).0.rsplit_once('.').map(|(_, e)| e.to_string());
+            assert_eq!(ext("https://x.org/t.bin", "application/vnd.las").as_deref(), Some("las"));
+            assert_eq!(ext("https://x.org/t.bin", "application/vnd.laszip+copc").as_deref(), Some("laz"));
+            assert_eq!(ext("https://x.org/t", "application/vnd.las").as_deref(), Some("las"));
+            assert_eq!(ext("https://x.org/t.LAZ", "application/vnd.las").as_deref(), Some("LAZ"));
+            assert_eq!(ext("https://x.org/t.copc.laz", "application/vnd.laszip+copc").as_deref(), Some("laz"));
+            assert_eq!(ext("https://x.org/t.bin", "application/octet-stream").as_deref(), Some("bin"));
+            assert_eq!(ext("https://x.org/t", "image/tiff").as_deref(), Some("tif"));
         }
 
         #[test]
