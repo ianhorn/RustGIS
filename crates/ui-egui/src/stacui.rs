@@ -201,9 +201,9 @@ pub struct State {
     pub chosen: Vec<String>,
     /// The items ticked for download, by collection and id: only those in the list count.
     pub ticked: std::collections::BTreeSet<(String, String)>,
-    /// The download under way was started by Download as mosaic: once it lands, the mosaic is added from
-    /// the list it saved ([`crate::exportjob::land`]).
-    pub mosaic_after: bool,
+    /// The download under way was started by Download as mosaic or as point cloud: once it lands,
+    /// the layer is added from the list it saved ([`crate::exportjob::land`]).
+    pub after: Option<ListFor>,
     /// The item whose properties are shown.
     pub details: Option<usize>,
     /// The JSON view of the item whose details are open: its own document, read or read from.
@@ -287,7 +287,7 @@ impl Default for State {
             sort_is_default: false,
             chosen: Vec::new(),
             ticked: Default::default(),
-            mosaic_after: false,
+            after: None,
             details: None,
             json: None,
             counted: false,
@@ -2597,7 +2597,7 @@ fn downloadable(item: &Item) -> bool {
 fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let st = &mut app.ui.stac;
     let count = st.ticked.len();
-    let (mut go, mut as_mosaic) = (false, false);
+    let (mut go, mut as_list) = (false, None);
     ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Select all")).clicked() {
             st.ticked = st.items.iter().filter(|i| downloadable(i)).map(|i| (i.collection.clone(), i.id.clone())).collect();
@@ -2609,14 +2609,27 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
         go =
             ui.add_enabled(count > 0, egui::Button::new(label)).on_hover_text(tl!("Save each selected item's asset to a folder")).clicked();
         let label = i18n::fmt("Download as mosaic ({n})…", &[("n", &count.to_string())]);
-        as_mosaic = ui
+        if ui
             .add_enabled(count > 0, egui::Button::new(label))
             .on_hover_text(tl!(
                 "Save the files with a mosaic.json list, then add their GeoTIFF tiles to the map as one raster layer, read at the detail a screen needs"
             ))
-            .clicked();
+            .clicked()
+        {
+            as_list = Some(ListFor::Mosaic);
+        }
+        let label = i18n::fmt("Download as point cloud ({n})…", &[("n", &count.to_string())]);
+        if ui
+            .add_enabled(count > 0, egui::Button::new(label))
+            .on_hover_text(tl!(
+                "Save the files with a points.vpc list (a virtual point cloud), then add their LAS, LAZ or COPC tiles to the map as one point cloud layer"
+            ))
+            .clicked()
+        {
+            as_list = Some(ListFor::PointCloud);
+        }
     });
-    if go || as_mosaic {
+    if go || as_list.is_some() {
         let items = app.ui.stac.items.clone();
         let chosen = app.ui.stac.chosen.clone();
         let ticked = app.ui.stac.ticked.clone();
@@ -2629,11 +2642,11 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 crate::stale_pick(app, crate::tl!("the project"));
                 return Ok(serde_json::Value::Null);
             }
-            let params = download_params(&items, &chosen, &ticked, &folder, as_mosaic, connection.as_deref());
+            let params = download_params(&items, &chosen, &ticked, &folder, as_list, connection.as_deref());
             match app.run("stac.download", params) {
                 Ok(_) => {
                     app.ui.stac.error = None;
-                    app.ui.stac.mosaic_after = as_mosaic;
+                    app.ui.stac.after = as_list;
                 }
                 Err(e) => app.ui.stac.error = Some(crate::connectionui::translated(&e)),
             }
@@ -2652,7 +2665,7 @@ fn download_params(
     chosen: &[String],
     ticked: &std::collections::BTreeSet<(String, String)>,
     folder: &str,
-    mosaic: bool,
+    list: Option<ListFor>,
     connection: Option<&str>,
 ) -> serde_json::Value {
     let mut seen = std::collections::HashSet::new();
@@ -2675,24 +2688,42 @@ fn download_params(
     if let Some(connection) = connection {
         params["connection"] = json!(connection);
     }
-    if mosaic {
-        params["list"] = json!(free_list_name(std::path::Path::new(folder)));
+    if let Some(list) = list {
+        params["list"] = json!(free_list_name(std::path::Path::new(folder), list));
     }
     params
+}
+
+/// The layer a download is asked to add from the list it saves beside its files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListFor {
+    /// GeoTIFF tiles as one raster layer (`stac.addMosaic`), from a `mosaic.json` list.
+    Mosaic,
+    /// LAS, LAZ or COPC tiles as one point cloud layer (`layer.addData`), from a `points.vpc` list.
+    PointCloud,
 }
 
 /// The list a download saves for the mosaic it is asked to add, beside its files.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MOSAIC_LIST: &str = "mosaic.json";
 
-/// The first of `mosaic.json`, `mosaic-2.json`, … that nothing in `folder` has: a saved project
-/// reads its mosaic's list again when it opens, so a later download must not replace it.
+/// The list a download saves for the point cloud it is asked to add, beside its files.
 #[cfg(not(target_arch = "wasm32"))]
-fn free_list_name(folder: &std::path::Path) -> String {
-    std::iter::once(MOSAIC_LIST.to_string())
-        .chain((2..10_000).map(|n| format!("mosaic-{n}.json")))
+pub(crate) const POINTS_LIST: &str = "points.vpc";
+
+/// The first of `mosaic.json`, `mosaic-2.json`, … (`points.vpc`, `points-2.vpc`, … for a point
+/// cloud) that nothing in `folder` has: a saved project reads its list again when it opens, so a
+/// later download must not replace it.
+#[cfg(not(target_arch = "wasm32"))]
+fn free_list_name(folder: &std::path::Path, list: ListFor) -> String {
+    let (first, stem, end) = match list {
+        ListFor::Mosaic => (MOSAIC_LIST, "mosaic", "json"),
+        ListFor::PointCloud => (POINTS_LIST, "points", "vpc"),
+    };
+    std::iter::once(first.to_string())
+        .chain((2..10_000).map(|n| format!("{stem}-{n}.{end}")))
         .find(|name| folder.join(name).symlink_metadata().is_err())
-        .unwrap_or_else(|| MOSAIC_LIST.to_string())
+        .unwrap_or_else(|| first.to_string())
 }
 
 /// The band combinations an item's files can make, as (id, name): only those whose three bands it
@@ -3233,20 +3264,21 @@ mod tests {
         let ticked = [&public, &local].iter().map(|i| (i.collection.clone(), i.id.clone())).collect();
         let chosen = ["visual".to_string(), String::new(), "data".to_string()];
         let all = [public.clone(), local.clone(), unticked.clone()];
-        let p = download_params(&all, &chosen, &ticked, "tiles", false, None);
+        let p = download_params(&all, &chosen, &ticked, "tiles", None, None);
         assert_eq!(p["folder"], "tiles");
         assert!(p.get("list").is_none(), "no list unless a mosaic is asked for: {p}");
         assert!(p.get("connection").is_none(), "no connection unless one is picked: {p}");
         // The connection picked for the API goes with it, so its login is sent.
-        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", false, Some("c1"))["connection"], "c1");
-        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", true, None)["list"], MOSAIC_LIST);
+        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", None, Some("c1"))["connection"], "c1");
+        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", Some(ListFor::Mosaic), None)["list"], MOSAIC_LIST);
+        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", Some(ListFor::PointCloud), None)["list"], POINTS_LIST);
         let items = p["items"].as_array().unwrap();
         assert_eq!(items.len(), 2, "{p}");
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
         assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
         // A repeated item is included once, and `set_items` displays one card per `(collection, id)`
         // even when duplicates differ in assets, reporting how many repeats it hid.
-        let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked], &chosen, &ticked, "tiles", false, None);
+        let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked], &chosen, &ticked, "tiles", None, None);
         assert_eq!(p_dup["items"].as_array().unwrap().len(), 2, "{p_dup}");
         let mut alt = public.clone();
         let mut red = alt.assets[0].clone();
@@ -3296,7 +3328,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let none = std::collections::BTreeSet::new();
-        let list = || download_params(&[], &[], &none, folder.to_str().unwrap(), true, None)["list"].clone();
+        let list = || download_params(&[], &[], &none, folder.to_str().unwrap(), Some(ListFor::Mosaic), None)["list"].clone();
         assert_eq!(list(), "mosaic.json");
         std::fs::write(folder.join("mosaic.json"), "the first").unwrap();
         assert_eq!(list(), "mosaic-2.json");
@@ -3366,14 +3398,18 @@ mod tests {
         let items: Vec<_> = ["a", "b"].iter().map(|id| serde_json::json!({"url": format!("{base}/{id}.json")})).collect();
         let params = serde_json::json!({"items": items, "folder": folder, "list": MOSAIC_LIST});
         app.run("stac.download", params).unwrap();
-        app.ui.stac.mosaic_after = true;
+        app.ui.stac.after = Some(ListFor::Mosaic);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while crate::exportjob::land(&mut app) {
             assert!(std::time::Instant::now() < end, "the download never landed");
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the download worker publishes completion to the frame's polled slot
         }
         // The files and the list are there, and the mosaic is started as a step of its own.
-        assert!(folder.join(MOSAIC_LIST).is_file() && !app.ui.stac.mosaic_after && app.ui.stac.error.is_none(), "{:?}", app.ui.stac.error);
+        assert!(
+            folder.join(MOSAIC_LIST).is_file() && app.ui.stac.after.is_none() && app.ui.stac.error.is_none(),
+            "{:?}",
+            app.ui.stac.error
+        );
         assert!(app.workflow.job.is_some(), "the mosaic runs off the window");
         while crate::analysispane::land_job(&mut app) {
             assert!(std::time::Instant::now() < end, "the mosaic never landed");
@@ -3384,6 +3420,99 @@ mod tests {
         let layer =
             layer.unwrap_or_else(|| panic!("no mosaic layer: {:?}", app.session.notices.iter().map(|n| &n.text).collect::<Vec<_>>()));
         assert_eq!((layer.width, layer.height), (8, 4));
+    }
+
+    /// Download as point cloud saves a `points.vpc` list with the files and, once they have landed,
+    /// adds the tiles as one LiDAR layer, read off the window (#4494).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_download_asked_for_a_point_cloud_adds_it_once_the_files_have_landed() {
+        use std::io::{Read, Write};
+        // A LAS 1.2 file of point format 0 holding these points (x, y, z, class).
+        fn las(points: &[(f64, f64, f64, u8)]) -> Vec<u8> {
+            let mut b = vec![0u8; 227];
+            b[0..4].copy_from_slice(b"LASF");
+            (b[24], b[25]) = (1, 2);
+            b[94..96].copy_from_slice(&227u16.to_le_bytes());
+            b[96..100].copy_from_slice(&227u32.to_le_bytes());
+            b[105..107].copy_from_slice(&20u16.to_le_bytes());
+            b[107..111].copy_from_slice(&(points.len() as u32).to_le_bytes());
+            for k in 0..3 {
+                b[131 + k * 8..139 + k * 8].copy_from_slice(&1e-6f64.to_le_bytes());
+            }
+            for (at, v) in [(179, 11.0f64), (187, 10.0), (195, 51.0), (203, 50.0), (211, 400.0), (219, 300.0)] {
+                b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            for p in points {
+                let mut r = [0u8; 20];
+                for (k, v) in [p.0, p.1, p.2].iter().enumerate() {
+                    r[k * 4..k * 4 + 4].copy_from_slice(&((v / 1e-6).round() as i32).to_le_bytes());
+                }
+                (r[14], r[15]) = (0x09, p.3);
+                b.extend_from_slice(&r);
+            }
+            b
+        }
+        // Two tiles of a COPC-style collection, each item's file under its `pointcloud` asset.
+        let mut files = Vec::new();
+        for (id, points) in [("a", vec![(10.0, 50.5, 300.0, 2), (10.1, 50.5, 310.0, 6)]), ("b", vec![(10.5, 50.5, 320.0, 2)])] {
+            files.push((format!("/{id}.las"), las(&points)));
+            let item = serde_json::json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                "properties": {"datetime": "2025-01-01T00:00:00Z", "pc:count": points.len()}, "links": [],
+                "assets": {"pointcloud": {"href": format!("./{id}.las"), "type": "application/vnd.las", "roles": ["data"]}}});
+            files.push((format!("/{id}.json"), item.to_string().into_bytes()));
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::Builder::new()
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    let mut buf = [0u8; 4096];
+                    let read = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..read]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    match files.iter().find(|(p, _)| *p == path) {
+                        Some((_, body)) => {
+                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = s.write_all(body);
+                        }
+                        None => {
+                            let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        let folder = std::env::temp_dir().join(format!("rustgis-ui-stac-points-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let items: Vec<_> = ["a", "b"].iter().map(|id| serde_json::json!({"url": format!("{base}/{id}.json")})).collect();
+        let none = std::collections::BTreeSet::new();
+        let list = download_params(&[], &[], &none, folder.to_str().unwrap(), Some(ListFor::PointCloud), None)["list"].clone();
+        assert_eq!(list, POINTS_LIST);
+        app.run("stac.download", serde_json::json!({"items": items, "folder": folder, "list": list})).unwrap();
+        app.ui.stac.after = Some(ListFor::PointCloud);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::exportjob::land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the download never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the download worker publishes completion to the frame's polled slot
+        }
+        assert!(
+            folder.join(POINTS_LIST).is_file() && app.ui.stac.after.is_none() && app.ui.stac.error.is_none(),
+            "{:?}",
+            app.ui.stac.error
+        );
+        // The list is read off the window, then lands as one layer of both tiles' points.
+        while crate::readjob::land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the point cloud never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the read worker publishes completion to the frame's polled slot
+        }
+        let features = app.session.map().layer_by_name("points").map(|l| l.dataset.features.len());
+        let notices: Vec<_> = app.session.notices.iter().map(|n| n.text.clone()).collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(features.is_some(), "no point cloud layer: {notices:?}");
     }
 
     #[test]
