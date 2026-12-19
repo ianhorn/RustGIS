@@ -372,6 +372,9 @@ pub struct Toast {
     pub details_open: bool,
     /// Its entry in Messages › History, which **Show in Messages** opens.
     pub record: Option<u64>,
+    /// What is known of the failure it says, when it is a command's own error: what it left, and
+    /// what its fix, if it has one, is bound to.
+    pub failed: Option<rustgis_engine::data::cmd_error::Failed>,
     pub error: bool,
     /// When it came, or was last hovered (it stays while the pointer is on it).
     pub at: f64,
@@ -3090,7 +3093,7 @@ pub(crate) fn text_graphic_at(app: &RustGisApp, ctx: &egui::Context, rect: Rect,
 /// coordinates can't be given in longitude/latitude, as `Layer::projected_in` draws none.
 fn drawn_rows_in_view(map: &rustgis_engine::map::Map, l: &rustgis_engine::map::Layer, scale: f64) -> Vec<bool> {
     let mut rows = l.drawn_rows(scale);
-    if l.dataset.lonlat_conversion().is_err() {
+    if l.dataset.drawn_conversion().is_err() {
         rows.fill(false);
         return rows;
     }
@@ -4870,14 +4873,30 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
             // On the map's body: the Earth measures on the WGS 84 ellipsoid, so the panel agrees
             // with the geoprocessing tools (#939); another body measures on its sphere and scales.
             let body = app.session.map().body();
+            // A local engineering drawing (#1971) measures on its own plane, in its metres: Web
+            // Mercator's, which it is laid on.
+            let engineering = app.session.map().projection == rustgis_engine::map::Projection::Engineering;
+            let on_plane = |pts: &[Coord]| pts.iter().map(|c| rustgis_engine::geom::lonlat_to_merc_unclamped(*c)).collect::<Vec<_>>();
             #[expect(clippy::disallowed_methods, reason = "another body measures on its sphere, scaled by `Body`")]
             let measure_length = |pts: &[Coord]| {
-                if body.is_earth() { wgs84_length_m(pts) } else { body.length(geodesic_length_m(pts)) }
+                if engineering {
+                    rustgis_engine::data::Geometry::Line(vec![on_plane(pts)])
+                        .planar_measure(rustgis_engine::data::Measure::Length)
+                        .unwrap_or(0.0)
+                } else if body.is_earth() {
+                    wgs84_length_m(pts)
+                } else {
+                    body.length(geodesic_length_m(pts))
+                }
             };
             // Perimeter and area in the map body's measurement model.
             #[expect(clippy::disallowed_methods, reason = "another body measures on its sphere, scaled by `Body`")]
             let measure_ring = |ring: &[Coord]| {
-                if body.is_earth() {
+                if engineering {
+                    let g = rustgis_engine::data::Geometry::Polygon(vec![vec![on_plane(ring)]]);
+                    let measure = |m| g.planar_measure(m).unwrap_or(0.0);
+                    (measure(rustgis_engine::data::Measure::Perimeter), measure(rustgis_engine::data::Measure::Area))
+                } else if body.is_earth() {
                     wgs84_ring_perimeter_area_m2(ring)
                 } else {
                     (body.length(geodesic_ring_perimeter_m(ring)), body.area(geodesic_ring_area_m2(ring)))
@@ -4898,7 +4917,7 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
                     ring.push(f);
                 }
                 let (perimeter, area) = measure_ring(&ring);
-                if rustgis_engine::geom::ring_area_is_ambiguous(&ring) {
+                if !engineering && rustgis_engine::geom::ring_area_is_ambiguous(&ring) {
                     crate::i18n::fmt(
                         "Area cannot be measured: ring winds beyond one whole surface · Perimeter {perimeter}",
                         &[("perimeter", &crate::measure_units::distance(perimeter, app.ui.measurement_imperial))],
@@ -7743,7 +7762,7 @@ mod tests {
             cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
                 let clean = cache::split_download_limit(&url).0.to_string();
                 log.lock().unwrap().push((clean.clone(), ceiling));
-                let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
+                let origin = Origin::with_observed_reach(&clean, observed.narrow(ceiling)).unwrap();
                 done(Ok(cache::Fetched {
                     validators: Default::default(),
                     bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(),
@@ -7890,7 +7909,7 @@ mod tests {
         use rustgis_engine::render::rustgis_tiles::address::Origin;
         let _turn = crate::fetching::turn();
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
-            let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling.min(Reach::Public)).unwrap();
+            let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling.narrow(Reach::Public)).unwrap();
             done(Ok(cache::Fetched { validators: Default::default(), bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
         });
         let template = |host: &str| {

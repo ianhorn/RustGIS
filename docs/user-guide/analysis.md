@@ -32,16 +32,21 @@ cyan and are highlighted in the attribute table, and the selection is synced bot
 clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
 Features**, `select.layerFromSelection`).
 
-**Standalone tables.** `select.byAttributes` also takes a standalone table (the output of Summary
-Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`, or the name as
-`"layer"` when no layer has it. It takes the same clause and modes (`new`, `add`, `remove`, `subset`)
-and is undone and redone like a layer's. Tools that read the table by name or id (Summary Statistics,
-XY Table To Point, the join table of Join Field) use only its selected rows, as they do a layer's:
-with nothing selected (a query that matches no row leaves nothing selected) they read every row.
-`select.clear` clears the selection. Deleting rows of the table (`edit.delete`) moves the selection
-with the rows that stay. A table's selection is kept in memory only, so a saved project opens with
-nothing selected, and a table takes no definition query (`layer.definitionQuery` says so); the attribute table view does
-not show a table's selection yet.
+**Standalone tables.** `select.byAttributes` and `layer.definitionQuery` also take a standalone
+table (the output of Summary Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`,
+or the name as `"layer"` when no layer has it (a layer of that name takes precedence). Selection
+takes the same clause and modes (`new`, `add`, `remove`, `subset`), honours the table's definition
+query (rows hidden by the query aren't selected), and is undone and redone like a layer's.
+Setting a definition query validates the clause against the table's fields, clears on an empty or
+null `where`, is undone and redone with the project, and saves in the project file. Tools that read
+the table by name or id (Summary Statistics, XY Table To Point, the join table of Join Field) use
+only the rows its definition query keeps, intersected with its selection when one is present, and
+refuse a table whose definition query hides every row the tool would read; without a query or
+selection they read every row. `share.exportTable` also applies the table's definition query and
+reports how many rows it leaves out. `select.clear` clears the selection. Deleting rows of the
+table (`edit.delete`) moves the selection with the rows that stay. A table's selection is kept in
+memory only, so a saved project opens with nothing selected; the attribute table view does not show
+a table's selection or definition query yet.
 
 ### The attribute table
 
@@ -376,7 +381,8 @@ A parameter the tool doesn't have is said, not dropped without a word, since the
 its default: `"unit": "Miles"` for `units` gives *Buffer ignores 'unit' (it reads input, distance,
 units, dissolve, output)*, and the buffers are in kilometers. `gp.run`, a model's steps and
 `gp.batch` all say so, and `model.validate` lists it under `warnings`, which don't keep the model
-from running.
+from running. A run the AI Assistant or an MCP agent asks for is refused instead, with the tool's
+parameters, so it changes nothing ([MCP](../mcp.md)).
 Buffer and Select Layer By Location accept **Kilometers**, **Meters**, **Miles** and **Feet**. Feet are international feet
 (exactly 0.3048 metres): a 500-foot notification radius is 152.4 metres on the ground.
 
@@ -393,7 +399,8 @@ saved as, so save it there first; and a project changed since it was saved needs
 or the script opens it without those changes (a layer added since, say). What gives access is
 taken out of the code: addresses lose their keys, tokens and passwords, a connection its
 password, a pasted private key goes, and a parameter named as a password, key, secret or token
-is left empty (`gp.historyCode` and `gp.historyScript` do the same from a script). A secret
+is left empty (`gp.historyCode` and `gp.historyScript` do the same from a script, and with a
+`path` also write the code to a `.py`, `.sh` or `.txt` file, replacing one that is there). A secret
 written some other way (a token typed into a SQL query, say) can still be there: read the code
 before sharing it. A point buffered where the
 map was clicked is copied as the command that buffered it, with the point.
@@ -612,8 +619,25 @@ gp.run={"tool":"vectorToPmtiles","params":{"input":"Roads","minZoom":0,"maxZoom"
 **Simplify** uses Douglas–Peucker with a tolerance in kilometres. Each polygon ring keeps at
 least three different, non-collinear corners (plus the closing vertex), so a tolerance larger
 than a polygon produces a small ring instead of restoring its original vertices. Holes and
-multipart rings are retained. This is not a topology-preserving simplifier: check the result
-where holes or neighboring polygons must stay aligned. The default tolerance remains 25 km;
+multipart rings are retained. Without **Preserve Topology** (`preserveTopology`), this is not a
+topology-preserving simplifier: check the result where holes or neighboring polygons must stay
+aligned. With it, a polygon's vertex is put back where its simplified edge would cross another of
+its rings or of a feature whose extent touches its own, or come to cover one of their vertices (the
+vertex farthest from the edge, again until none does, as JTS's TopologyPreservingSimplifier does),
+and a vertex at exactly the same place as one of another ring, as along a border two features
+share, is kept; the run says how many vertices it kept. A shared border keeps its vertices rather
+than being simplified once for both, and the vertices kept are the input's own (but for latitudes
+past a pole, taken as the pole). Borders whose vertices are only near each other aren't shared:
+they keep vertices where they would cross. Where parts or features already cross or overlap
+before simplifying, the vertices around that are kept and they still cross. The work grows with
+the square of a ring's kept vertices: in a script, the Assistant or the web app, a layer that needs
+more than those take is refused, and the desktop app shows its progress and can cancel it. Lines
+are simplified as without it. A polygon feature that was valid and is
+invalid after simplifying (a part now covering another, say) is counted in the run's messages
+under `changed.invalid-geometry`, with the kinds of problem as Check Geometry names them; Repair
+Geometry can make it valid (its default Shells Minus Holes rule joins overlapping parts, while
+Even-Odd excludes the overlap), or use a smaller tolerance. Features too complex to check fully
+aren't counted. The default tolerance remains 25 km;
 use a smaller value for local boundaries. The tolerance is taken at each vertex's latitude (or,
 where the line runs nearer the equator, there), so a feature spanning many latitudes is never
 simplified more than asked: no vertex moves farther on the ground (on the WGS 84 ellipsoid) than
@@ -743,8 +767,11 @@ that body's sphere. **Mensuration Tools** (`raster.measure`) measure distances, 
 the same way, on the ellipsoid on the Earth and on the body's sphere elsewhere. A distance along the
 surface spaces its height samples along the path on the sphere and takes each step's ground run
 from the leg it lies on at that leg's length on the ellipsoid, so over level ground it equals the
-distance. A volume still takes one cell size for the whole raster, at its centre's latitude. The
-Radius tools still measure a local Mercator distance, so those can differ from the numbers above.
+distance. Where the line has no elevation, off the raster or on no-data, the ground is taken as
+level, and a notice says at how many of its points; with no elevation at any of them there is no
+distance along the surface. A volume leaves out cells with no data, and says how many; it doesn't
+count the part of its polygon that lies off the raster. It still takes one cell size for the whole
+raster, at its centre's latitude. The Radius tools still measure a local Mercator distance, so those can differ from the numbers above.
 
 For an ambiguous area, the `raster.measure` command with `kind: "area"` returns an error without a measurement object. To request its finite closed-ring perimeter, use `kind: "distance"` and repeat the first point at the end. The on-map Measure overlay continues to show perimeter alongside the area refusal.
 
@@ -860,6 +887,24 @@ are left out and said, once for each kind with its count (`dropped.feature`, `dr
 when fewer than two points are left, the error says how many were left out. The
 **Geostatistical Wizard** is a separate IDW workflow, with its coordinate system from Environments
 (below): it uses 12 nearest neighbours by default (`neighbors`), rather than every point.
+
+**Ordinary Kriging** fits its variogram to the points when `nugget`, `sill` or `range` is left
+empty (`fit`, on by default): it takes the empirical semivariogram over `lags` lags (12 by
+default) of `lagSize` (by default the mean distance to the nearest point were the points spread
+evenly over the extent, at most what has the lags reach half its diagonal), and fits the chosen
+`model` to it by weighted least squares with Cressie's weights, holding any value given (a sill
+given below the nugget given is refused). When finding the pairs would take more than 50 million
+look-ups, it takes 1 point in n, and says so; it also says when the range fitted is the longest it
+searches, which values with a trend give (not for a range given). With `fit: false`, or when too
+few lags hold pairs, the values don't vary, or no model fits the values given, a value left empty
+takes the fixed rule it always had: nugget 0, the sample variance for the sill (1 when the values
+don't vary), a third of the extent's diagonal for the range. Every run says the model and its numbers, and how they were found.
+`crossValidation: true` predicts each point from the others with the same model and neighbours,
+adds the table `<output>_cv` (the point's number, its x and y in the raster's system, the measured
+and predicted values, the error, the standard error and the standardized error), and says the
+mean error, RMS, mean and RMS standardized error and average standard error. The points are the
+ones kriging takes: points at one place are one, with their values averaged. It counts as
+kriging's work, and a run too large for it is refused before the rasters are made.
 
 IDW Interpolation and Ordinary Kriging make their raster in the projected coordinate system given
 as `crs` (such as `EPSG:32616` for UTM zone 16N, or a State Plane code), and then take the
@@ -1032,12 +1077,19 @@ feature of the clip, erase, overlay, update or split layer with no polygon, and 
 without geometry, a point or line in the polygon layer (as Minimum Bounding Geometry's flat hulls
 are), an empty polygon, or one with a coordinate that isn't a number. Clip also leaves out a mask
 whose polygons, unioned, have no area, and the others a feature of several parts that, unioned, come
-to nothing (Update writes it as it is), saying how many. An input polygon with a coordinate that
-isn't a number is left out by Clip, Intersect and Split and kept uncut by the others, and a line is
-broken at one; each is said, with how many. Clip also says how many input features it leaves out
-for having no geometry, or an empty one. When none of the features of that layer is left, Clip,
-Intersect and Split, whose result would be empty, stop with an error. In all of them, a feature
-selected twice in that layer is used once.
+to nothing (Update writes it as it is), saying how many. Union, Symmetrical Difference and Update
+can write rows of the overlay or update layer's own: Update writes every usable feature, and Union
+and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to
+input rows). A feature left out there for having no polygon or no area therefore has attributes that
+appear nowhere in the output, so the notice is `dropped.feature`. Clip, Erase, Split, Intersect and
+Identity never write a row of the overlay or mask layer's own. Such a feature only cuts or adds
+attributes where it overlaps the input, and one with no polygon or no area gives them nothing to cut
+or join, so their output is the same and the notice is plain.
+An input polygon with a coordinate that isn't a number is left out by Clip, Intersect and Split and
+kept uncut by the others, and a line is broken at one; each is said, with how many. Clip also says
+how many input features it leaves out for having no geometry, or an empty one. When none of the
+features of that layer is left, Clip, Intersect and Split, whose result would be empty, stop with an
+error. In all of them, a feature selected twice in that layer is used once.
 
 **Near** (`near`) copies `input` and adds, for each feature, the nearest feature of `near`: its OID
 as the attribute table shows it (`near_fid`), the distance to it (`near_dist`, in `units`,
@@ -1890,8 +1942,20 @@ Weights, takes its JSON array (`[[1, 3], [0.333, 1]]`). Follow the parameter's h
 needs different list syntax, and check the tool's own help for what a weight field left blank means.
 
 - Raster inputs are passed as their own files; vector layers (or their selection) are written in
-  the first raster input's coordinate system, or, with no raster input, the UTM zone around the
-  data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. With
+  the first raster input's coordinate system. With no raster input, layers that are all held in
+  one projected system with an EPSG code (other than Web Mercator) whose datum has no shift from
+  WGS 84 where the data are (NAD83 and ETRS89 systems, not ED50 or NAD27 ones), such as layers read
+  from files in EPSG:5070 or made by **Reproject Vector**, are written in that system, as they are
+  held. The run's messages name it, give its unit when it isn't the metre (a tool reads the
+  distances it is given in that unit: a buffer of 100 in a system in US survey feet is 100 ft), and
+  say how far its scale strays over the data when lengths measured on the plane would be more than
+  0.5% off; such a run isn't refused. Other layers are written in the UTM zone around the data. The
+  zone uses metres; data spanning more than 40° of longitude stays in degrees. Tools
+  that read longitude/latitude (Calculate UTM Zone, Calculate Grid Convergence Angle, Geodetic
+  Densify, and Add Geometry Attributes measuring geodesically) get the layers in WGS 84
+  longitude/latitude instead, the system they read a file in, and the rest of this item doesn't
+  apply to them. A file named by its path is passed as it is, not converted, so give them one in
+  longitude/latitude. With
   no raster input, the run's messages name that system. A tool that measures on the plane
   measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
   of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and
@@ -2055,14 +2119,31 @@ of the latitude, so slope and percent slope come out too low and hillshade is sh
 that are too flat (so its values are wrong, not always lower). A custom definition can turn this
 round: with a `+lat_ts` farther from the equator than the DEM, or a `+k_0` below the cosine of the
 DEM's latitude, the cells are longer instead and slopes come out too steep (a `+k_0` below 1 alone
-doesn't do it: at 60° N, `+k_0=0.99` still leaves the cells shorter). One notice
-([`approximated.cell-scale`](loss-codes.md#approximated.cell-scale)) lists each raster and function
-with the factor at the DEM's centre latitude and says to project the DEM to a local system (a UTM
+doesn't do it: at 60° N, `+k_0=0.99` still leaves the cells shorter). By default (`"method": "planar"`,
+**Method › Planar** in Raster Functions and the Function Editor), terrain functions use the stored
+cell sizes and emit one notice
+([`approximated.cell-scale`](loss-codes.md#approximated.cell-scale)) listing each raster and function
+with the factor at the DEM's centre latitude, advising to project the DEM to a local system (a UTM
 zone) first, or to set `zFactor` to its inverse, which is right only near that latitude (with a
 `zFactor` already set, it says the factor in use may already make up for it, and only says to
 project). Aspect isn't affected. A DEM gets no notice where the ground scale is within half a
 percent of 1 (0.995 to 1.005): for a default-scale Mercator system that is within about 5.7° of the
 equator, but a custom `+k_0` or `+lat_ts` moves that band (`+k_0=0.99` has a notice at the equator).
+
+Pass `"method": "ground"` on `slope`, `aspect` or `hillshade` (`raster.function`,
+`raster.functionChain`, or **Method › Ground** in Raster Functions and the Function Editor) to
+scale each row's x and y cell sizes (or each column's, for north-first Mercator definitions such as
+`+axis=neu`) by the Mercator ground scale at its centre latitude (`cos(latitude)` in Web Mercator,
+or `cos(latitude)` over `cos(lat_ts)` or `k_0` in custom Mercator), so slopes and hillshades are
+measured on the ground even across a wide latitude span. When switching an existing command to
+`"method": "ground"`, remove any Mercator scale correction from `zFactor` while keeping elevation
+unit conversions, or the scale correction is applied twice. On a Mercator DEM, `"method": "ground"`
+replaces the `approximated.cell-scale` warning on slope and hillshade with a plain notice saying
+cells were measured on the ground along the northing axis (aspect is unchanged and emits no
+ground-scaling notice). On a DEM that isn't Mercator (a geographic DEM, which already converts at
+its centre latitude, or a projected non-Mercator DEM such as UTM), `"method": "ground"` leaves the
+output identical to `"planar"` and emits a plain notice saying `"ground"` only applies to Mercator
+DEMs.
 
 A remap range, in Raster Functions, the Function Editor and the Suitability Modeler, takes values
 from its low end up to, but not including, its high end: `[21, 22, 1]` maps class 21 to 1, and
@@ -3126,10 +3207,11 @@ A Shaded Relief layer can draw the same texture as one more light, with no raste
 
 ## Contour lines and polygons
 
-**Contour** (`contour`) draws the contour lines of a raster band, or the **contour polygons**: the
-areas between two levels, each with its lower and upper value. Lines and bands come from one
-marching squares on the cell centres, so the edges of a band are the contour lines, vertex for
-vertex.
+**Contour** (`contour`) draws the contour lines of a raster band, the **contour polygons** (the
+areas between two levels, each with its lower and upper value), or the **contour shells**
+(everything at or above each level up to the highest value). Lines, bands and shells come from one
+marching squares on the cell centres, so the edges of a band or shell are the contour lines, vertex
+for vertex.
 
 - `input` is the raster and `band` (default 1) the band. The levels are `interval` (more than 0)
   counted from `base` (default 0), so an interval of 10 and a base of 5 give 5, 15, 25…, or `levels`,
@@ -3138,41 +3220,53 @@ vertex.
   `zFactor` (default 1) multiplies the values first, to change their unit: levels,
   `ELEV`, `ELEV_MIN` and `ELEV_MAX` are in the values times it. At most 10,000 levels are made: an
   interval that would make more is refused, saying how many.
-- `outputType` is `Lines` (default) or `Polygons`. Lines are one feature per line, with the level in
-  `ELEV` (a Double); a closed line ends where it starts. Polygons are one multipolygon per band, with
-  `ELEV_MIN` and `ELEV_MAX` (Doubles, the names GDAL uses): a band holds what is at or above
-  `ELEV_MIN` and below `ELEV_MAX`, except the last band, which also holds its `ELEV_MAX`, the
-  highest value. The first band starts at the lowest value, and the last ends at the highest, which
-  the message says only when those bands are written. Bands with no area are not written. The bands
-  that are written add up to the area covered, with no overlap, and have holes where a higher band
-  lies inside and where cells have no value; a ring left out (one with no area, or too little to
-  tell from rounding, or one that could not be closed) is reported as a loss, so a band may have a
-  gap there.
+- `outputType` is `Lines` (default), `Polygons`, or `Shells`. Lines are one feature per line, with
+  the level in `ELEV` (a Double); a closed line ends where it starts. Polygons are one multipolygon
+  per band, with `ELEV_MIN` and `ELEV_MAX` (Doubles, the names GDAL uses): a band holds what is at
+  or above `ELEV_MIN` and below `ELEV_MAX`, except the last band, which also holds its `ELEV_MAX`,
+  the highest value. The first band starts at the lowest value, and the last ends at the highest,
+  which the message says only when those bands are written. Shells are one multipolygon per level in
+  range with everything at or above `ELEV_MIN` up to `ELEV_MAX` (the highest value in the band,
+  after `zFactor`); each shell's area equals the sum of the bands from its level up. Bands and
+  shells with no area are not written. The bands that are written add up to the area covered, with no overlap, and have holes
+  where a higher band lies inside and where cells have no value (shells have holes only around lower
+  pits/craters and cells with no value); a ring left out (one with no area, or too little to tell
+  from rounding, or one that could not be closed) is reported as a loss, so a band or shell may have
+  a gap there.
+- `mask` is an optional polygon layer (selected features are used when it has a selection). When
+  given, the mask is reprojected to the raster's coordinate system and the contour lines, bands or
+  shells are clipped to it, so bands and shells crossing the study area's edge are closed along the
+  mask's boundary. A mask that is not polygons, or that misses the raster's valued area entirely, is
+  refused. Where the mask reaches past the squares of four valid cell centres (outside the raster's
+  edge or on no-data), the contours stop short of the mask's boundary there and a
+  [`dropped.mask-coverage`](loss-codes.md#dropped.mask-coverage) loss reports how much of the mask's
+  area has no contour coverage; a mask fully inside the valued area emits no loss.
 - A cell exactly at a level is above it, so on a model of whole metres a level at a whole number
   usually runs through the cells at that value: a ridge one cell wide is one line. A single cell
   alone at a level has no line around it (the line collapses to a point): it is reported as left
   out, and if no line is left at all the tool says so. Where four values around a saddle are
   alternately above and below a level, the average of the four says which pair is joined, the same
-  for lines and bands.
+  for lines, bands and shells.
 - A square of four neighbouring cell centres with a cell with no value takes no part: nothing is
-  drawn through it, and the tool says how many squares there are. The polygons cover the squares of
-  four values, the area from the first cell centre to the last, half a cell inside the raster's edge,
-  and not the holes of no-data; the lines stop there too.
+  drawn through it, and the tool says how many squares there are. Without a mask, the polygons and
+  shells cover the squares of four values, the area from the first cell centre to the last, half a
+  cell inside the raster's edge, and not the holes of no-data; the lines stop there too.
 - The result is in the raster's own coordinate system, with the raster's coordinates, not converted
   to longitude and latitude. A raster read as an overview of its file is contoured as it is held, and
   the tool says so as an approximation. On the desktop it runs in the background with progress and
   Cancel. It keeps the lines' segments in memory, with the index that joins them into lines and, for
-  polygons, the pieces of the bands' boundaries: past a limit that the machine's memory sets (tens
-  of millions of segments) it is refused, with the way out of a larger interval or a clipped raster.
+  polygons and shells, the pieces of the boundaries and written output: past a limit that the
+  machine's memory sets (tens of millions of segments) it is refused, with the way out of a larger
+  interval or a clipped raster.
 
 ```json
 {"tool":"contour","params":{"input":"dem","interval":50,"output":"Contours 50 m"}}
 {"tool":"contour","params":{"input":"dem","interval":50,"outputType":"Polygons","output":"Bands 50 m"}}
+{"tool":"contour","params":{"input":"dem","interval":50,"outputType":"Shells","mask":"Study Area","output":"Shells 50 m"}}
 ```
 
-Style the bands with Unique Values or Graduated on `ELEV_MIN`, and label the lines with `ELEV`.
-Smoothing the lines, closing the bands against a study area's boundary, and a contour *shell*
-(everything above each level) are not part of this tool yet.
+Style the bands or shells with Unique Values or Graduated on `ELEV_MIN`, and label the lines with
+`ELEV`. Smoothing the lines is not part of this tool yet.
 
 ## Zonal statistics and polygon clipping
 

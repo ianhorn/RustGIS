@@ -15,6 +15,9 @@ mod construction;
 pub mod cooperative;
 pub mod durable;
 pub mod extensions;
+mod failure;
+#[cfg(not(target_arch = "wasm32"))]
+pub use failure::{BackgroundStart, StartedOn};
 pub mod geometry_calc;
 pub mod grids;
 pub mod image_grid;
@@ -56,6 +59,7 @@ mod tests;
 mod undo_memory;
 
 pub use project::Project;
+pub use project::capabilities::{commands_capabilities, unknown_capabilities};
 pub use rustgis_analysis as analysis;
 pub use rustgis_data as data;
 pub use rustgis_geom as geom;
@@ -93,7 +97,10 @@ pub const READ_BUDGET_KEY: &str = "whole_read_budget";
 /// The prefix for this version's whole-read cap preference.
 pub const READ_BUDGET_VERSION: &str = "v1:";
 
+/// What a command's handler returns.
 pub type CmdResult = Result<Value, String>;
+/// [`CmdResult`] with an error that says what is known of the failure ([`Session::run_detailed`]).
+pub type RunResult = Result<Value, rustgis_data::cmd_error::CmdError>;
 
 /// A download that landed read already: its layer, and what reading it skipped or noticed.
 pub(crate) type LandedRead = Box<(rustgis_data::Dataset, rustgis_data::ReadReport)>;
@@ -104,7 +111,7 @@ pub(crate) enum OffTheWindow {
     None,
     TableEdit { name: &'static str, handler: cmd::edit::TableHandler, read: Option<cmd::reads::ReadSpec> },
     Read(cmd::reads::ReadSpec),
-    Export { name: &'static str, start: cmd::exports::Start },
+    Export { name: &'static str, start: cmd::exports::Start, opens: Option<cmd::exports::Opens> },
     Raster { name: &'static str, start: cmd::workflows::Start },
 }
 
@@ -153,6 +160,14 @@ pub struct CommandSpec {
     pub run: policy::Handler,
     /// Reviewed reach, independently consumed by the engine policy.
     pub effects: policy::Effects,
+    /// Optional parameter-dependent effects declared by the command itself (#1316, #2642).
+    pub(crate) param_effects: Option<fn(&Value) -> policy::Effects>,
+    /// Whether an explicit `"path": null` means no output file (stay in memory) rather than a
+    /// place key reaching files (#1316, #2642).
+    pub(crate) null_path_in_memory: bool,
+    /// Optional predicate declaring when a `Files`-marked command stays inside the in-memory
+    /// project (e.g. `raster.mosaic` over in-memory layers with no output `path`) (#1316, #2642).
+    pub(crate) stays_in_project: Option<fn(&Session, &Value) -> bool>,
     /// Reviewed builtin durable-output roles. Extension parameters remain opaque.
     pub(crate) roles: Option<&'static [ParamRole]>,
     /// Pure executor-owned resolution for commands whose inputs exceed the common layer selector.
@@ -199,6 +214,9 @@ impl CommandSpec {
             enabled: always,
             run: policy::Handler::new(run),
             effects: policy::Effects::UNREVIEWED,
+            param_effects: None,
+            null_path_in_memory: false,
+            stays_in_project: None,
             roles: None,
             inputs: None,
             transition: None,
@@ -233,7 +251,17 @@ impl CommandSpec {
     }
     /// An export's progress label and the preparation function that captures its inputs.
     pub(crate) const fn export(mut self, name: &'static str, start: cmd::exports::Start) -> Self {
-        self.off_the_window = OffTheWindow::Export { name, start };
+        self.off_the_window = OffTheWindow::Export { name, start, opens: None };
+        self
+    }
+    /// What an export opens in the session before its preparation function reads it (a saved login
+    /// is read, as a request to it reads it): it needs the session to change, which `start` can't.
+    /// It runs where the export starts, on the command's own run and where the app starts it.
+    pub(crate) const fn opens(mut self, opens: cmd::exports::Opens) -> Self {
+        debug_assert!(matches!(self.off_the_window, OffTheWindow::Export { .. }), "opens follows export");
+        if let OffTheWindow::Export { name, start, .. } = self.off_the_window {
+            self.off_the_window = OffTheWindow::Export { name, start, opens: Some(opens) };
+        }
         self
     }
     /// A raster command's progress label and the preparation function that captures its inputs.
@@ -261,6 +289,21 @@ impl CommandSpec {
     /// Declares the effects reviewed for this command; omitted declarations fail closed.
     pub const fn effects(mut self, effects: policy::Effects) -> Self {
         self.effects = effects;
+        self
+    }
+    /// Declares parameter-dependent additive effects for this command (#1316, #2642).
+    pub(crate) const fn param_effects(mut self, f: fn(&Value) -> policy::Effects) -> Self {
+        self.param_effects = Some(f);
+        self
+    }
+    /// Declares that an explicit `"path": null` means no output file (stay in memory) (#1316, #2642).
+    pub(crate) const fn null_path_in_memory(mut self) -> Self {
+        self.null_path_in_memory = true;
+        self
+    }
+    /// Declares when a command that may reach files stays inside the in-memory project (#1316, #2642).
+    pub(crate) const fn stays_in_project(mut self, f: fn(&Session, &Value) -> bool) -> Self {
+        self.stays_in_project = Some(f);
         self
     }
     /// Declares builtin durable-output roles; an empty list uses reviewed common parameter rules.
@@ -497,6 +540,22 @@ pub(crate) fn ignored_keys(name: &str, unknown: Vec<&str>, known: &[&str]) -> Op
     }
     let reads = if known.is_empty() { "no parameters".to_string() } else { known.join(", ") };
     Some(format!("{name} ignores {} (it reads {reads})", rustgis_analysis::quoted_keys(unknown)))
+}
+
+/// The keys of `params` that command `spec` doesn't read, with the keys it declares, or None
+/// when `params` isn't an object or `spec`'s parameters are free-form.
+fn unread_command_keys<'a>(spec: &CommandSpec, params: &'a Value) -> Option<(Vec<&'a str>, Vec<&'static str>)> {
+    let (Value::Object(given), Some(known)) = (params, spec.param_keys()) else { return None };
+    let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
+    Some((unknown, known))
+}
+
+/// The refusal of a model's call with keys `unknown` that `name` doesn't read: those keys and the
+/// parameters it reads (`reads`), so the model can correct itself in one call (decision D1 of the
+/// agent plan: run without them, a call could make part of a change that then needs Undo).
+pub(crate) fn unread_refusal_text(name: &str, unknown: Vec<&str>, reads: &str) -> String {
+    rustgis_data::error::ErrorCode::InvalidParameter
+        .message(format!("{name} doesn't read {}, so nothing was run; its parameters: {reads}", rustgis_analysis::quoted_keys(unknown)))
 }
 
 /// `s` cut to `n` characters, with `…` when cut.
@@ -750,6 +809,9 @@ pub struct Notice {
     record: Option<u64>,
     /// The top-level command whose run said it, as the history's record names it.
     command: Option<String>,
+    /// What is known of the failure it says, when it is a command's own error
+    /// ([`Session::run_detailed`]).
+    failed: Option<rustgis_data::cmd_error::Failed>,
 }
 
 impl Notice {
@@ -767,6 +829,12 @@ impl Notice {
     /// The id of the top-level command whose run said it, if a command did.
     pub fn command(&self) -> Option<&str> {
         self.command.as_deref()
+    }
+
+    /// What is known of the failure it says, when it is the error a command run through
+    /// [`Session::run_detailed`] returned: what it left and what it was about.
+    pub fn failed(&self) -> Option<&rustgis_data::cmd_error::Failed> {
+        self.failed.as_ref()
     }
 
     /// This read failure has its own cue in the Needs attention badge. Keep the notice for History
@@ -920,14 +988,14 @@ struct PutAside {
     started: Vec<(u64, rustgis_geolibre::Job, serde_json::Value, u64, policy::Continuation)>,
     plugin_runs: Vec<cmd::gp::StartedRun>,
     downloading: Vec<u64>,
-    downloaded: Vec<(u64, Vec<u8>)>,
+    downloaded: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
     downloaded_reach: Vec<(u64, render::rustgis_tiles::address::Reach)>,
     url_requests: Vec<UrlRequest>,
     policy_work: policy::downloads::Work,
     landed_reads: Vec<(u64, LandedRead)>,
     landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     #[cfg(not(target_arch = "wasm32"))]
-    landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
+    landed_pages: Vec<(u64, cmd::raster::PreparedDownload)>,
     /// Its database layers opening off the frame: said as they land if it comes back.
     #[cfg(not(target_arch = "wasm32"))]
     opening_databases: Vec<cmd::connections::OpeningDatabase>,
@@ -997,6 +1065,11 @@ pub struct Session {
     pub(crate) landed_open_inputs: Vec<project_log::LandedOpenInput>,
     /// The reads of that kind still to land, by the open and the file ([`Session::note_open_reads`]).
     pub(crate) open_reads: std::collections::BTreeMap<(u64, String), project_log::OpenRead>,
+    /// Non-mark fingerprints already evicted past [`project_log::LOG_LIST_ITEMS`] for an open
+    /// generation while deferred reads for that open are still outstanding, so a shared sidecar
+    /// (e.g. `scene.wld` shared by `scene.tif` and `scene.tiff`) past the 100-item limit is
+    /// counted once in `inputs_omitted` (#4872). Empty for opens that stay within the limit.
+    pub(crate) open_read_seen: std::collections::BTreeMap<u64, std::collections::BTreeSet<rustgis_data::provenance::Fingerprint>>,
     /// Package this project was opened from, protected as an input without making it the save
     /// destination. Kept after Save As; cleared when a different project starts.
     opened_package: Option<PathBuf>,
@@ -1353,7 +1426,7 @@ pub struct Session {
     /// Data downloads of this project under way (Home › Add › Add Data › From URL), by id.
     downloading: Vec<u64>,
     /// Downloads that landed, waiting for `layer.addDownload`.
-    pub(crate) downloaded: Vec<(u64, Vec<u8>)>,
+    pub(crate) downloaded: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
     /// Where downloads connected, as the front end saw it ([`Session::download_read_at`]).
     pub(crate) downloaded_reach: Vec<(u64, render::rustgis_tiles::address::Reach)>,
     /// Downloads that landed already read (an ArcGIS layer's protocol buffer pages, joined),
@@ -1365,7 +1438,7 @@ pub struct Session {
     /// PDF pages the app drew off the frame from a download whose bytes landed with them, waiting
     /// for `layer.addDownload` too (#2336).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
+    pub(crate) landed_pages: Vec<(u64, cmd::raster::PreparedDownload)>,
     /// Downloads a command asked for where nothing may wait (the browser): the parameters of
     /// `layer.addUrl` calls, for the front end to fetch and add (see [`Session::take_url_requests`]).
     pub(crate) url_requests: Vec<UrlRequest>,
@@ -1377,6 +1450,8 @@ pub struct Session {
     /// Each command has its own: [`Session::guarded`] clears it on entry and puts the enclosing
     /// command's back on exit.
     request_only: bool,
+    /// What the outermost command has done so far ([`failure`]).
+    attempt: failure::Attempt,
     /// What the commands run as steps of the transaction running now did ([`Session::shared_step`]):
     /// the one account scripts, tasks and plugins decide their undo step from.
     pub(crate) shared_steps: StepTally,
@@ -1779,6 +1854,7 @@ impl Session {
             log: project_log::SessionLog::default(),
             landed_open_inputs: Vec::new(),
             open_reads: std::collections::BTreeMap::new(),
+            open_read_seen: std::collections::BTreeMap::new(),
             opened_package: None,
             file_identity: 0,
             state: 0,
@@ -1941,6 +2017,7 @@ impl Session {
             #[cfg(test)]
             download_cap: None,
             request_only: false,
+            attempt: Default::default(),
             shared_steps: StepTally::default(),
             leave_downloads: false,
             cubes_with_callbacks: cfg!(target_arch = "wasm32"),
@@ -2042,7 +2119,7 @@ impl Session {
     pub fn download_landed(&mut self, id: u64, bytes: Vec<u8>) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.downloaded.push((id, bytes));
+            self.downloaded.push((id, bytes.into()));
         }
         landed
     }
@@ -2082,15 +2159,21 @@ impl Session {
         landed
     }
 
-    /// Hands over a PDF download's bytes with its page (or its PDF layers) drawn off the frame
-    /// ([`cmd::raster::read_download_shared_page`]), for `layer.addDownload {"id"}` as
-    /// [`Session::download_landed`] does.
+    /// Hands over downloaded bytes and their read from the worker to `layer.addDownload {"id"}`.
+    /// The name and parameters describe the worker's read. An open source can share the bytes.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn download_landed_page(&mut self, id: u64, bytes: Vec<u8>, page: cmd::raster::DownloadRead) -> bool {
+    pub fn download_landed_page(
+        &mut self,
+        id: u64,
+        bytes: impl Into<std::sync::Arc<Vec<u8>>>,
+        name: String,
+        params: &serde_json::Value,
+        page: cmd::raster::DownloadRead,
+    ) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.downloaded.push((id, bytes));
-            self.landed_pages.push((id, page));
+            self.downloaded.push((id, bytes.into()));
+            self.landed_pages.push((id, cmd::raster::PreparedDownload::new(name, params, page)));
         }
         landed
     }
@@ -2409,6 +2492,7 @@ impl Session {
             // Native sessions without a drawing loop recover their own failed overviews.
             // Named callers and sealed completions do not initiate unrelated maintenance.
             if native_maintenance && s.read_in_place_again() {
+                s.attempt.disturbed = true;
                 let settled = s.wait_in_place_reads();
                 return result.and_then(|value| settled.map(|()| value));
             }
@@ -2621,22 +2705,16 @@ impl Session {
             return self.invoke(op, policy::Txn::Own);
         }
         let Some(&spec) = self.registry.get(id) else {
-            return Err(
-                rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{}'", project_log::log_identifier(id)))
-            );
+            return Err(self.unknown_command(id));
         };
         // A command of an extension that is off says so before anything else about it (before
         // its parameters are read or a layer is made active for its conditions).
         if let Some(why) = self.extensions.blocks(id) {
             return Err(why);
         }
-        // Keys the command does not read: said, so a script or an agent can correct itself.
-        if let (Value::Object(given), Some(known)) = (params, spec.param_keys()) {
-            let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
-            if let Some(said) = ignored_keys(id, unknown, &known) {
-                self.warn(said);
-            }
-        }
+        // Keys the command does not read: refused for a model, said to anyone else. A command a
+        // command runs gets the keys its code wrote, so they are said, whoever runs the first.
+        self.unread_keys(&spec, params, self.depth == 0)?;
         let active = self.active_layer;
         // History a cancelled background edit set aside comes back before Undo is judged.
         self.reclaim_rooms();
@@ -2677,12 +2755,72 @@ impl Session {
             self.retire_import_history(token);
         }
         // What was added, for the Data Sources pane's Recent list.
-        if res.is_ok()
-            && let Some(src) = sources::added_by(id, params)
+        if let Ok(result) = &res
+            && let Some(src) = sources::added_with_result(id, params, result)
         {
             self.note_source(src);
         }
         res
+    }
+
+    /// What command `spec` does with keys of `params` it doesn't read (#194). A call a model wrote
+    /// (the Assistant's or an MCP agent's, [`Session::policy_model_written`]) is refused, with the
+    /// command's parameters, when `asked` says the call is the one the caller made (not one a
+    /// command's own code makes); anyone else's runs without them, with a notice. A command whose
+    /// parameters are free-form reads any key.
+    pub(crate) fn unread_keys(&mut self, spec: &CommandSpec, params: &Value, asked: bool) -> Result<(), String> {
+        if asked && self.policy_model_written() {
+            return self.unread_refusal(spec.id, params).map_or(Ok(()), Err);
+        }
+        if let Some((unknown, known)) = unread_command_keys(spec, params)
+            && let Some(said) = ignored_keys(spec.id, unknown, &known)
+        {
+            self.warn(said);
+        }
+        Ok(())
+    }
+
+    /// Why a model's call of command `id` with `params` is refused for keys it doesn't read, or
+    /// None: `gp.run` and `gp.batch` also for the keys their tool doesn't read, and `script.run`
+    /// for its script's lines. A tool `resolve_published` can't find is unknown and fails when
+    /// `authorize_tool` or `gp.batch` resolves it, rather than running with a warning.
+    pub(crate) fn unread_refusal(&self, id: &str, params: &Value) -> Option<String> {
+        let spec = self.registry.get(id)?;
+        if let Some((unknown, _)) = unread_command_keys(spec, params)
+            && !unknown.is_empty()
+        {
+            return Some(unread_refusal_text(spec.id, unknown, &self.command_help(spec)));
+        }
+        if matches!(spec.id, "gp.run" | "gp.batch")
+            && let Some(tool) = params.get("tool").and_then(Value::as_str)
+            && let Some(resolved) = rustgis_analysis::resolve_published(tool)
+        {
+            return cmd::gp::unread_tool_refusal(resolved.spec(), params.get("params").unwrap_or(&Value::Null));
+        }
+        if spec.id == "script.run"
+            && let Some(script) = params.get("script").and_then(Value::as_str)
+        {
+            return self.unread_script_refusal(script);
+        }
+        None
+    }
+
+    /// Why a model's script is refused whole for any line whose command or tool doesn't read one
+    /// of its keys, naming that line; None when every line's keys are read or the script doesn't
+    /// parse (which the script parser or planner refuses itself).
+    pub(crate) fn unread_script_refusal(&self, script: &str) -> Option<String> {
+        let lines = cmd::workflows::script_commands(script).ok()?;
+        self.unread_script_lines_refusal(&lines)
+    }
+
+    /// [`Self::unread_script_refusal`] over already-parsed script lines.
+    pub(crate) fn unread_script_lines_refusal(&self, lines: &[(usize, String, Value)]) -> Option<String> {
+        for (n, id, params) in lines {
+            if let Some(why) = self.unread_refusal(id, params) {
+                return Some(rustgis_data::error::ErrorCode::with_context(&why, format!("line {n}: {}", project_log::log_identifier(id))));
+            }
+        }
+        None
     }
 
     /// Retires only this consumed reservation, preserving unrelated pending imports in history.
@@ -2752,6 +2890,8 @@ impl Session {
             rustgis_data::error::ErrorCode::EditingDisabled.message(detail)
         } else if why == cmd::pg::NOT_CONNECTED {
             rustgis_data::error::ErrorCode::DatabaseNotConnected.message(detail)
+        } else if why == cmd::NOTHING_SELECTED {
+            rustgis_data::error::ErrorCode::NothingSelected.message(detail)
         } else {
             detail
         }
@@ -2855,8 +2995,8 @@ impl Session {
         params: &Value,
     ) -> (std::thread::Result<Option<&'static str>>, Option<u32>) {
         let table = self.named_table(spec, params);
-        // Definition Query refuses a table named as its `layer` in its own words (a table has
-        // nowhere to keep one), so its condition lets that name through, even with no feature layer.
+        // Definition Query also accepts a standalone table named as its `layer`, so its condition
+        // lets that name through even with no feature layer.
         self.condition_table = table.or_else(|| {
             if spec.id != "layer.definitionQuery" {
                 return None;
@@ -3077,14 +3217,20 @@ impl Session {
         if self.depth > 0 {
             return;
         }
+        // A login a finished import held, ended here: the command that runs now didn't, but a
+        // failure of it can't say nothing outside the project changed.
         #[cfg(not(target_arch = "wasm32"))]
-        service_logins::reclaim_held(self);
+        if service_logins::reclaim_held(self) {
+            self.attempt.reach = self.attempt.reach.with(policy::Effect::Network);
+        }
         if self.rooms.is_empty() {
             return;
         }
         let (ended, running): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.rooms).into_iter().partition(|(slot, ..)| std::sync::Arc::strong_count(slot) == 1);
         self.rooms = running;
+        // History handed back is no part of what the command did, so its failure claims nothing.
+        self.attempt.disturbed |= !ended.is_empty();
         let mut restored = false;
         for (slot, stamp, count, name) in ended.into_iter().rev() {
             let aside = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -3374,6 +3520,9 @@ impl Session {
             _ => {}
         }
         self.request_only = outer_request_only;
+        if self.depth == 0 {
+            self.attempt.rolled_back = res.is_err() && mutates;
+        }
         if res.is_err() {
             self.restore_url_request_checkpoint(requests);
             // The summaries it started stop: those before it are kept, and nothing waits for the others.
@@ -4213,6 +4362,9 @@ impl Session {
                     coming.push(name);
                 }
             }
+            if !coming.is_empty() {
+                self.attempt.reach = self.attempt.reach.with(policy::Effect::Network);
+            }
             let tail = if !self.offers_grid_downloads {
                 String::new()
             } else if crate::grids::enabled() && !coming.is_empty() {
@@ -4408,6 +4560,26 @@ impl Session {
         if render::rustgis_tiles::cache::take_public_only_full() {
             self.warn(
                 "web addresses: RustGIS has recorded as many addresses that may reach only the internet as it can hold, so until it restarts an address it hasn't seen before is read only from the internet, not this computer or the local network",
+            );
+        } else if render::rustgis_tiles::cache::take_public_only_spilled() {
+            self.warn(
+                "web addresses: RustGIS moved older internet-only restrictions into a compact filter to keep memory bounded; until restart, an unrelated local address could rarely be treated as internet-only",
+            );
+        }
+        let dropped_named = render::rustgis_tiles::cache::take_named_templates_dropped();
+        if dropped_named > 0 {
+            self.notify_counted(
+                Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+                "{n} older local tile template allowance(s) were dropped because the session limit was reached",
+                dropped_named,
+            );
+        }
+        let dropped_local = render::rustgis_tiles::cache::take_named_local_dropped();
+        if dropped_local > 0 {
+            self.notify_counted(
+                Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+                "{n} older local web address allowance(s) were dropped because the session limit was reached",
+                dropped_local,
             );
         }
     }
@@ -4746,6 +4918,7 @@ impl Session {
                 reliefs: Vec::new(),
                 record: None,
                 command: None,
+                failed: None,
             });
             return;
         }
@@ -4766,6 +4939,7 @@ impl Session {
             reliefs: Vec::new(),
             record: Some(record),
             command,
+            failed: None,
         });
         self.notices_given += 1;
         if let Some(code) = loss {
@@ -5043,6 +5217,8 @@ impl Session {
 
     /// Restores the newest Undo snapshot, keeping the outgoing project's allocations for Redo.
     pub(crate) fn undo(&mut self) -> bool {
+        // A step moved inside a command that fails is somewhere else in the history after it.
+        self.attempt.disturbed = true;
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.undo.pop() else { return false };
         let (open, was) = (self.open_layout_name(), self.active_layout);
@@ -5090,6 +5266,8 @@ impl Session {
 
     /// Restores the nearest Redo snapshot, keeping the outgoing project's allocations for Undo.
     pub(crate) fn redo(&mut self) -> bool {
+        // A step moved inside a command that fails is somewhere else in the history after it.
+        self.attempt.disturbed = true;
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.redo.pop() else { return false };
         let (open, was) = (self.open_layout_name(), self.active_layout);

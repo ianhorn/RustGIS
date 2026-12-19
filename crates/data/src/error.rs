@@ -84,15 +84,35 @@ error_codes! {
         "The requested field is not in the resolved layer or standalone table.",
         "Check the field name in the target data. Choose an existing field or add it before retrying.",
     ),
+    RowNotFound => (
+        "error.row-not-found",
+        "The requested row number is not present in the resolved layer or standalone table.",
+        "Open the target's current rows and choose an existing row. Command row numbers start at 0 and can change after deletion or reload.",
+    ),
     TableNotFound => (
         "error.table-not-found",
         "The requested standalone table is not in the current project.",
         "Check the table name or id in the current project. Reopen the source or choose an existing table.",
     ),
+    LayoutNotFound => (
+        "error.layout-not-found",
+        "The requested layout is not in the current project.",
+        "Check the layout name or index. Open an existing layout or create one before retrying.",
+    ),
+    NoActiveLayout => (
+        "error.no-active-layout",
+        "The command needs a layout, but none is open and there is no single layout to use.",
+        "Open or create a layout, or supply an existing layout name or index.",
+    ),
     MissingProgram => (
         "error.missing-program",
         "A required external program or its launch dependency could not be found when starting it.",
         "Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.",
+    ),
+    ProgramLaunchDenied => (
+        "error.program-launch-denied",
+        "The operating system refused to start a required external program.",
+        "Check execution permissions and security settings for the program, its folder and runtime dependencies. Check the configured program folder and PATH, or reinstall the program, then retry.",
     ),
     FileNotFound => (
         "error.file-not-found",
@@ -103,6 +123,21 @@ error_codes! {
         "error.permission-denied",
         "The operating system refused access to a file or folder.",
         "Check the file and folder permissions, or choose a location you can read or write.",
+    ),
+    ApprovalRequired => (
+        "error.approval-required",
+        "This operation needs your approval, but this call cannot ask for or use it.",
+        "Follow the diagnostic's guidance for this caller. Run the operation yourself in RustGIS, or use a caller that can request and consume your approval.",
+    ),
+    OperationNotPermitted => (
+        "error.operation-not-permitted",
+        "This caller or imported item is not permitted to perform this operation.",
+        "Follow the diagnostic's guidance for the caller or imported item. Use a permitted caller or recreate the imported steps as instructed; approval does not remove every restriction.",
+    ),
+    OperationCancelled => (
+        "error.operation-cancelled",
+        "The operation was stopped at the caller's request.",
+        "Run the operation again when you are ready.",
     ),
     ProjectPathRequired => (
         "error.project-path-required",
@@ -169,6 +204,21 @@ error_codes! {
         "A supplied command parameter has an unsupported type, value or size.",
         "Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.",
     ),
+    UnsupportedFormat => (
+        "error.unsupported-format",
+        "RustGIS has no reader for this kind of file.",
+        "Check that the file is in one of the formats listed in Data formats and that its extension says which. For a companion file (such as .shx, .prj, .cpg or .mid), add it together with its primary file; otherwise convert the file to a supported format, such as GeoPackage, and add it again.",
+    ),
+    UnknownTool => (
+        "error.unknown-tool",
+        "No published geoprocessing tool has this name or identifier.",
+        "Check the tool's name in the Geoprocessing pane or with rustgis-cli tools. A tool from an external suite or a plugin is listed only once its suite is located or its plugin loaded.",
+    ),
+    NothingSelected => (
+        "error.nothing-selected",
+        "The operation works on the selected features or rows, and none are selected.",
+        "Select the features or rows to work on, for example with Select by Attributes or by clicking them on the map, then run it again.",
+    ),
 }
 
 // Typed errors without a classified cause can contain arbitrary file or layer names.
@@ -182,10 +232,54 @@ pub(crate) fn uncoded_with_context(message: &str, context: impl std::fmt::Displa
 #[error("{0}")]
 pub(crate) struct MissingProgram(#[source] pub(crate) std::io::Error);
 
+/// A known failed launch, retaining the program and the operating system's owned cause.
+#[derive(Debug, thiserror::Error)]
+#[error("the operating system refused to start external program '{program}': {source}")]
+pub(crate) struct ProgramLaunchDenied {
+    pub(crate) program: String,
+    #[source]
+    pub(crate) source: std::io::Error,
+}
+
+impl ProgramLaunchDenied {
+    pub(crate) fn redact(self, secret: &str) -> Self {
+        Self { program: crate::without_secret(self.program, secret), source: crate::redact_io(self.source, secret) }
+    }
+}
+
+/// Caller context retaining an owned system error's display, source and captured diagnostic code.
+#[derive(Debug, thiserror::Error)]
+#[error("{context}: {}", crate::io_text(.source))]
+pub(crate) struct IoContext {
+    context: String,
+    code: Option<ErrorCode>,
+    #[source]
+    source: std::io::Error,
+}
+
+impl IoContext {
+    pub(crate) fn redact(self, secret: &str) -> Self {
+        Self { context: crate::without_secret(self.context, secret), code: self.code, source: crate::redact_io(self.source, secret) }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn io_with_context(source: std::io::Error, context: impl std::fmt::Display) -> std::io::Error {
+    // Readers recognise a guard refusal's concrete marker, rather than its I/O kind.
+    if crate::open_guard::refusal(&source) {
+        return source;
+    }
+    let code = ErrorCode::of_io(&source);
+    std::io::Error::new(source.kind(), IoContext { context: context.to_string(), code, source })
+}
+
 impl ErrorCode {
     /// A typed terminal I/O failure; guard refusals and carried cancellation retain their own
     /// meaning instead of becoming generic filesystem errors.
     pub fn of_io(error: &std::io::Error) -> Option<Self> {
+        if let Some(context) = error.get_ref().and_then(|inner| inner.downcast_ref::<IoContext>()) {
+            return context.code;
+        }
         if crate::open_guard::refusal(error)
             || error
                 .get_ref()
@@ -196,6 +290,9 @@ impl ErrorCode {
         }
         if error.get_ref().is_some_and(|inner| inner.is::<MissingProgram>()) {
             return Some(Self::MissingProgram);
+        }
+        if error.get_ref().is_some_and(|inner| inner.is::<ProgramLaunchDenied>()) {
+            return Some(Self::ProgramLaunchDenied);
         }
         Self::from_io_kind(error.kind())
     }

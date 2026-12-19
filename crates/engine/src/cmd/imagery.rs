@@ -48,15 +48,15 @@ fn first() -> String {
 
 pub fn commands() -> Vec<C> {
     vec![
-        C::new("raster.georeference", "Georeference", "Imagery › Alignment", georeference).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("raster.georeference", "Georeference", "Imagery › Alignment", georeference).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory()
             .read_ahead("Georeference", true, |s, p, _| georeference_ahead(s, p).map(Into::into))
             .params(
             r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF); resampling, cellSize, name and path with transform only}"#,
         ),
-        C::new("raster.project", "Project Raster", "Analyze › Raster", project_raster).inputs(project_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
+        C::new("raster.project", "Project Raster", "Analyze › Raster", project_raster).inputs(project_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory().params(
             r#"{"layer": raster name|id, "crs"?: EPSG code or "EPSG:n" of the output (default the layer's), "cellSize"?: number or [x, y] in the output's units (default about the layer's pixel there), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view" (default the layer's footprint), "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "resampling"?: "nearest" (default) | "bilinear" | "cubic" | "average" (the mean of the pixels whose centres fall in a cell) | "mode" (their most frequent value, the least of those tied), "name"?: new layer (default "<layer> projected"), "path"?: GeoTIFF to write it to}"#,
         ),
-        C::new("raster.rasterize", "Polygons to Raster", "Analyze › Raster", rasterize).inputs(rasterize_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("raster.rasterize", "Polygons to Raster", "Analyze › Raster", rasterize).inputs(rasterize_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory()
             .raster("Polygons to Raster", rasterize_work)
             .params(
             r#"{"layer": polygon layer name|id (its selected or all features; a later one over an earlier), "field"?: numeric field (its values) or text field (codes 1 to n in sorted order of its values, listed in a table named after the result with classes), "value"?: number every polygon gives when there is no field (default 1), "nodata"?: number of the cells under no polygon (default 0), "crs"?: EPSG code or "EPSG:n" of the output (default the projected system the layer holds its coordinates in, else the one it was read in; degrees for a layer in degrees with neither), "cellSize"?: number or [x, y] in the output's units (required without grid), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view"; default the polygons' bounds, "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "name"?: new layer (default "<layer> raster"), "path"?: GeoTIFF to write it to, "ran"?: (internal: a raster the app has worked out)}"#,
@@ -89,7 +89,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.process", "Process", "Analyze › Raster", process).inputs(process_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Process", process_work)
             .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: a whole number from 2 to 64 (resample: factor × factor pixels become one; one above the raster's smaller side in pixels is taken as that side; default 2; for another cell size use raster.project with cellSize), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
-        C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).stays_in_project(mosaic_stays_in_project)
             .raster("Mosaic Rasters", mosaic_rasters_work)
             .params(
             r#"{"inputs": [raster layer or file path, …] (two or more, in one coordinate system and cell size; where they overlap the first wins), "name"?: output, "path"?: GeoTIFF to write the mosaic to, "ran"?: (internal: a raster the app has worked out)}"#,
@@ -230,11 +230,28 @@ fn replace(s: &mut Session, layer: &str, r: Raster) -> CmdResult {
 /// [`replace`], with the new pixels already in a layer (kept in a file, say, not embedded).
 fn replace_layer(s: &mut Session, layer: &str, mut new: rustgis_map::RasterLayer) -> CmdResult {
     let id = s.map().layer_by_name(layer).map(|l| l.id).ok_or_else(|| format!("no raster layer '{layer}'"))?;
+    // A local engineering drawing's map and a raster with a place on the globe never go together,
+    // nor the other way round (#1971): a scan placed by longitude/latitude on a drawing's map, say.
+    // Refused, the map left as it is, rather than turned to the raster's kind.
+    let engineering = s.map().projection == rustgis_map::Projection::Engineering;
+    if let Some(system) = super::navigate::raster_system(&new)
+        && (system == Crs::Engineering) != engineering
+    {
+        let why = if engineering {
+            "a local engineering drawing's map, with no place on the globe, can't show it placed by longitude/latitude or another georeferenced system: add it to a map of its own"
+        } else {
+            "a local engineering drawing has no place on the globe, and this map shows layers with one: place it in the map's system, or add it to a map of its own"
+        };
+        return Err(format!("{layer}: {why}"));
+    }
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if let Some(old) = &l.raster {
         new.style = old.style.clone();
     }
-    l.raster = Some(new);
+    let old = l.raster.replace(new);
+    if let Some(old) = old {
+        s.settle_replaced_raster(old, "replaced before it landed");
+    }
     Ok(json!({"layer": id}))
 }
 
@@ -388,6 +405,8 @@ fn view_in_map_system(s: &Session) -> Result<(rustgis_geom::Extent, Crs), String
                 Some(c) => c,
                 None => Crs::parse(&rustgis_map::projection::lookup(code)?.0)?,
             },
+            // A local engineering drawing's view is in its own metres (#1971).
+            rustgis_map::Projection::Engineering => Crs::Engineering,
             _ => Crs::WebMercator,
         };
         if [e.min_x, e.min_y, e.max_x, e.max_y].iter().any(|v| !v.is_finite()) || e.is_empty() {
@@ -848,7 +867,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                     continue;
                 };
                 let v = match field {
-                    Some((i, _)) => ds.value(row, i).clone(),
+                    Some((i, _)) => ds.value(row, i).to_value(),
                     None => rustgis_data::Value::Float(value),
                 };
                 burns.push((parts, v));
@@ -2951,11 +2970,9 @@ pub(super) fn turns_onto(r: &Raster, e: &Extent) -> Option<f64> {
     let turns = [0.0, -turn, turn, -2.0 * turn, 2.0 * turn];
     if let Some(t) = turns.iter().find(|t| x0 + **t >= first && x1 + **t <= last) {
         // A point the grid has is read there, not a turn round, so a box with one isn't turned: but
-        // on a grid whose last column repeats its first (cells centred on -180° and on 180°), whose
-        // ground there is the same. Counted in the file's columns, not the overview's `r` may hold.
-        let file_w = r.overview.map_or(w, |o| f64::from(o.0));
-        let repeats = (0.5..1.5).contains(&((w - turn) * file_w / w));
-        let on_it = !repeats && x0 <= w + edge && x1 >= -edge;
+        // on a grid whose last column repeats its first ([`Raster::repeats_column`]), whose ground
+        // there is the same.
+        let on_it = !r.repeats_column() && x0 <= w + edge && x1 >= -edge;
         return (*t == 0.0 || !on_it).then_some(*t);
     }
     // Partly off the grid: on one side of it the rest has no ground, held or read. On one going all
@@ -3244,7 +3261,7 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             let r = match input? {
                 MosaicInput::Layer(r) => r,
                 MosaicInput::File(n) => {
-                    let r = raster::read_path(std::path::Path::new(&n)).map_err(|e| format!("{n}: {e}"))?;
+                    let r = raster::read_path(std::path::Path::new(&n)).map_err(|e| e.with_context(&n))?;
                     lost.extend(r.lost.iter().map(|l| (n.clone(), l.clone())));
                     Arc::new(r)
                 }
@@ -3521,6 +3538,14 @@ fn edit_pixels(s: &mut Session, p: &Value) -> CmdResult {
     let layer = raster_name(s.map(), p)?.to_string();
     let r = raster(s, p)?;
     r.require_coordinates_coded()?;
+    // A layer read in place holds an overview of its file: an edit made on it would replace the
+    // layer with that overview, smaller and no longer said to be one (#4928).
+    if let Some((fw, fh)) = r.overview {
+        return Err(format!(
+            "{layer}: read in place, it holds a {} × {} overview of its {fw} × {fh} raster, and editing it would replace the layer with that overview: clip it to the area first (raster.process with operation clip) so it can be held whole",
+            r.width, r.height
+        ));
+    }
     let ring: Vec<Coord> = p
         .get("polygon")
         .and_then(Value::as_array)
@@ -3618,6 +3643,11 @@ const MAX_MEASURE_POINTS: usize = 10_000;
 /// moving Mensuration onto the desktop read queue is part 2 of #4740). The volume scan holds no
 /// per-cell list beyond the read raster and checks Cancel (`rustgis_data::progress::check`) across
 /// its rows and columns.
+///
+/// Where the ground has no elevation, a distance over the surface takes it as level and a volume
+/// leaves it out, and either says how much (#4838): a distance how many of the points it reads, a
+/// volume how many of the raster's cells in its polygon. What of the polygon lies off the raster
+/// has no cells, so it isn't counted.
 fn measure(s: &mut Session, p: &Value) -> CmdResult {
     let given = p.get("points").and_then(Value::as_array).ok_or("points is required")?;
     // Refused over the limit: a measurement of the first points would read as the whole
@@ -3627,6 +3657,11 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
     }
     let pts: Vec<Coord> = given.iter().map(point).collect::<Result<_, _>>()?;
     let kind = ps(p, "kind").ok_or("kind is required")?;
+    // Its points are longitude/latitude, measured on the ellipsoid, which a local engineering
+    // drawing's map has none of (#1971).
+    if s.map().projection == rustgis_map::Projection::Engineering {
+        return Err("Mensuration works on the globe, where a local engineering drawing has no place: the Measure tool measures a drawing in its metres".into());
+    }
     let held = super::given_layer_name(s.map(), p, "layer")?.map(|n| raster_named(s, n)).transpose()?;
     // A scan's heights would be read at the made-up place it is laid.
     if let Some(d) = &held {
@@ -3655,6 +3690,8 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
     // sphere and scales.
     let body = s.map().body();
     let earth = body.is_earth();
+    // What has no elevation, said once the measurement is made.
+    let mut missing: Option<String> = None;
     let out = match kind {
         "distance" => {
             if pts.len() < 2 {
@@ -3681,11 +3718,20 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
             // Along the surface when there's an elevation raster. The profile spaces its samples
             // along the path on the sphere; on the Earth each step's ground run is taken from the
             // legs it covers at their length on the ellipsoid, so level ground gives the flat
-            // length exactly.
-            let surface = dem.as_ref().map(|d| {
+            // length exactly. A step to or from a point with no elevation is level; with none at
+            // any point there is no surface, as without a layer.
+            let surface = dem.as_ref().and_then(|d| {
                 let ground = |along: f64| if earth { ellipsoid_along(&legs, along) } else { body.length(along) };
                 let prof = rasterops::profile(d, 0, &pts, 500);
-                prof.windows(2)
+                let none = prof.iter().filter(|at| at.2.is_none()).count();
+                let then = if none < prof.len() {
+                    "the length over the surface takes the ground to and from them as level"
+                } else {
+                    "there is no length over the surface"
+                };
+                missing = super::workspace::no_elevation(s, p, "the line", (none, prof.len()), then);
+                let over = prof
+                    .windows(2)
                     .map(|w| match w {
                         [a, c] => {
                             let dh = match (a.2, c.2) {
@@ -3697,7 +3743,8 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
                         }
                         _ => 0.0,
                     })
-                    .sum::<f64>()
+                    .sum::<f64>();
+                (none < prof.len()).then_some(over)
             });
             json!({"kind": "distance", "metres": flat, "surfaceMetres": surface})
         }
@@ -3754,9 +3801,13 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
                 rows: &std::ops::Range<u32>,
                 e: &Extent,
                 rings: &[Vec<Coord>],
-                mut visit: impl FnMut(f64),
+                mut visit: impl FnMut(Option<f64>),
             ) -> Result<(), String> {
                 let tr = d.transformer();
+                let inside = |col: i64, row: i64| {
+                    let w = d.transform.to_world(col as f64 + 0.5, row as f64 + 0.5);
+                    tr.to_lonlat(w).is_some_and(|ll| e.contains(ll) && rustgis_data::geometry::polygon_contains(rings, ll))
+                };
                 for row in rows.clone().map(i64::from) {
                     if cols.is_empty() {
                         rustgis_data::progress::check().map_err(|err| err.to_string())?;
@@ -3766,35 +3817,58 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
                         if step % 4096 == 0 {
                             rustgis_data::progress::check().map_err(|err| err.to_string())?;
                         }
-                        let w = d.transform.to_world(col as f64 + 0.5, row as f64 + 0.5);
-                        let Some(ll) = tr.to_lonlat(w) else { continue };
-                        if !e.contains(ll) || !rustgis_data::geometry::polygon_contains(rings, ll) {
+                        if !inside(col, row) {
                             continue;
                         }
-                        if let Some(v) = d.value(0, col, row) {
-                            visit(v as f64);
+                        let mut v = d.value(0, col, row);
+                        // A cell with no data in one of two columns that hold the same ground takes
+                        // the other's (#4853). Where the polygon has that one too, the pair is counted
+                        // once: with its own value, or as no data at the column met first.
+                        if v.is_none()
+                            && let Some(other) = d.repeated_col(col)
+                        {
+                            let partner_in = u32::try_from(other).is_ok_and(|c| cols.contains(&c)) && inside(other, row);
+                            if partner_in && (d.value(0, other, row).is_some() || col > other) {
+                                continue;
+                            }
+                            if !partner_in {
+                                v = d.value(0, other, row);
+                            }
                         }
+                        visit(v.map(f64::from));
                     }
                 }
                 Ok(())
             }
+            let empty = |none: usize| match none {
+                0 => "no cells fall in the polygon".to_string(),
+                1 => "the one cell in the polygon has no elevation".to_string(),
+                _ => format!("none of the {none} cells in the polygon has an elevation"),
+            };
             let base = match base {
                 Some(b) => b,
                 None => {
                     let mut lowest = f64::INFINITY;
-                    let mut any = false;
-                    scan_volume_cells(d, &cols, &rows, &e, &rings, |v| {
-                        lowest = lowest.min(v);
-                        any = true;
+                    let (mut any, mut none) = (false, 0usize);
+                    scan_volume_cells(d, &cols, &rows, &e, &rings, |v| match v {
+                        Some(v) => {
+                            lowest = lowest.min(v);
+                            any = true;
+                        }
+                        None => none += 1,
                     })?;
                     if !any {
-                        return Err("no cells fall in the polygon".into());
+                        return Err(empty(none));
                     }
                     lowest
                 }
             };
-            let (mut above, mut below, mut n) = (0.0, 0.0, 0usize);
+            let (mut above, mut below, mut n, mut none) = (0.0, 0.0, 0usize, 0usize);
             scan_volume_cells(d, &cols, &rows, &e, &rings, |v| {
+                let Some(v) = v else {
+                    none += 1;
+                    return;
+                };
                 let dz = v - base;
                 if dz > 0.0 {
                     above += dz * cx * cy;
@@ -3804,12 +3878,22 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
                 n += 1;
             })?;
             if n == 0 {
-                return Err("no cells fall in the polygon".into());
+                return Err(empty(none));
+            }
+            if none > 0 {
+                let layer =
+                    super::given_layer(s.map(), p, "layer").and_then(Result::ok).map_or_else(String::new, |l| format!(" {}", l.name));
+                let (have, them) = if none == 1 { ("has", "it") } else { ("have", "them") };
+                missing = Some(format!(
+                    "{none} of {} cells of the elevation raster{layer} in the polygon {have} no data, so the volume leaves {them} out",
+                    n + none
+                ));
             }
             json!({"kind": "volume", "cubicMetresAbove": above, "cubicMetresBelow": below, "base": base, "cells": n})
         }
         k => return Err(format!("unknown measurement '{k}'")),
     };
+    super::workspace::say_missing(s, "raster.measure", missing.as_slice());
     s.measurements.push(out.clone());
     if s.measurements.len() > 500 {
         s.measurements.remove(0);

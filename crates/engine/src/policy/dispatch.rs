@@ -5,7 +5,7 @@ use super::{
     plan::{CallKind, LayerKey, Op, Plan, Target},
     scope::{Continuation, Kind, Narrow},
 };
-use crate::{CmdResult, CommandSpec, Session};
+use crate::{CmdResult, CommandSpec, RunResult, Session};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -138,7 +138,7 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply or paste-symbology commands can prepare a scoped read".into()
             );
         };
         if !matches!(
@@ -160,9 +160,14 @@ impl Session {
                 | "edit.previewShapeConversion"
                 | "raster.imageGrid"
                 | "layer.sizeBy"
+                | "analysis.route"
+                | "labels.convert"
+                | "labels.report"
+                | "style.apply"
+                | "layer.pasteSymbology"
         ) {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply or paste-symbology commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -194,10 +199,11 @@ impl Session {
             return Err(crate::cmd::reads::not_in_background(command));
         }
         let original_params = params;
-        // A zoom without params (the ribbon's Full Extent and Zoom To Layer give none) reads as `{}`;
-        // other reads still need an object.
-        let zoom = crate::cmd::shown::COMMANDS.contains(&command);
-        let mut params = if zoom && params.is_null() {
+        // Zooms without params (the ribbon's Full Extent and Zoom To Layer), label commands, and
+        // Paste Symbology with null params read as `{}`; other reads still need an object.
+        let null_as_empty = crate::cmd::shown::COMMANDS.contains(&command)
+            || matches!(command, "labels.convert" | "labels.report" | "layer.pasteSymbology");
+        let mut params = if null_as_empty && params.is_null() {
             Default::default()
         } else {
             params.as_object().cloned().ok_or("read parameters must be an object")?
@@ -221,6 +227,8 @@ impl Session {
                 | "raster.spectral"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "analysis.route"
+                | "style.apply"
                 | "style.importQgis"
         ) && !keeps_approved_selector;
         let pins_surface_target = crate::cmd::surface::reads_in_place(self, command, original_params)
@@ -231,9 +239,9 @@ impl Session {
             let id = self.layer_id(&Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(id));
         }
-        // Zoom To Layer lands on the layers selected as it was asked, not those selected by then,
-        // and Zoom Frame on the layout and frame open then, not another opened meanwhile.
-        if command == "layer.zoomTo" && !keeps_approved_selector {
+        // Zoom To Layer and Paste Symbology land on the layers selected as they were asked, not
+        // those selected by then, and Zoom Frame on the layout and frame open then.
+        if matches!(command, "layer.zoomTo" | "layer.pasteSymbology") && !keeps_approved_selector {
             let ids = crate::cmd::layer::layer_ids(&*self, &Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(ids));
         }
@@ -339,9 +347,7 @@ impl Session {
                         if let Some(target) = landing_layer {
                             s.reclaim_rooms();
                             let pending = s.room_pending();
-                            let spec = s.registry.get(command).ok_or_else(|| {
-                                rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{command}'"))
-                            })?;
+                            let spec = s.registry.get(command).ok_or_else(|| s.unknown_command(command))?;
                             let label = spec.label;
                             if let Some(current) = s.room_for_edit(command, true, label, target, None, &params)? {
                                 if pending && current.count > 0 {
@@ -361,8 +367,8 @@ impl Session {
                             Some(room) => room.landing(|| s.invoke(op, Txn::Own)),
                             None => s.invoke(op, Txn::Own),
                         };
-                        if result.is_ok()
-                            && let Some(source) = crate::sources::added_by(command, &params)
+                        if let Ok(added) = &result
+                            && let Some(source) = crate::sources::added_with_result(command, &params, added)
                         {
                             s.note_source(source);
                         }
@@ -412,11 +418,16 @@ impl Session {
         if self.depth > 0 || !self.policy.nodes.is_empty() || self.policy.cursor.is_some() {
             return Err("background exports can only start before handler dispatch".into());
         }
-        let op = self.authorize(command, params)?;
-        let node = op.node.clone();
+        let mut op = self.authorize(command, params)?;
         // Prepared outside a command: what it couldn't read as true or false is said here (#1600).
         let source = self.registry.get(command).map(|spec| spec.id);
-        self.with_unread_bools(source, |s| s.with_node(node, |s| crate::cmd::exports::export_start_raw(s, op)))
+        self.with_unread_bools(source, |s| {
+            if let CommandOp::Registered { spec, params } = &op.op {
+                s.open_export(spec, params, &mut op.node)?;
+            }
+            let node = op.node.clone();
+            s.with_node(node, |s| crate::cmd::exports::export_start_raw(s, op))
+        })
     }
     /// Exports own their input snapshot. Native delivery may report it after a layer/map switch;
     /// restricted delivery still binds the original live map and source identities.
@@ -483,6 +494,16 @@ impl Session {
     /// Whether the active scope is an agent's ([`Kind::is_agent`]).
     pub(crate) fn policy_agent(&self) -> bool {
         self.policy.scopes.last().is_some_and(|s| s.kind.is_agent())
+    }
+    /// Whether the active scope's calls are a model's own ([`Kind::model_written`]): refused,
+    /// rather than run without them, when they give keys a command or tool doesn't read.
+    pub(crate) fn policy_model_written(&self) -> bool {
+        self.policy.scopes.last().is_some_and(|s| s.kind.model_written())
+    }
+    /// Whether the command running now is the root operation (not a step of a task, script,
+    /// notebook or plugin, and not a nested call made by another command's code).
+    pub(crate) fn policy_top_level(&self) -> bool {
+        self.policy.nodes.len() == 1 && self.depth == 1 && !self.task_running
     }
     /// Only the native user scope may record executable-content provenance.
     pub(crate) fn policy_user(&self) -> bool {
@@ -556,6 +577,18 @@ impl Session {
     /// Read-only planning and the one engine decision for this call.
     pub fn review(&self, scope: &Scope, call: &Call) -> Outcome {
         let result = (|| {
+            // A model's call or script with keys it doesn't read is refused before anyone is asked
+            // about it.
+            if scope.kind.model_written() {
+                let refused = match &call.kind {
+                    CallKind::Command { id, params } => self.unread_refusal(id, params),
+                    CallKind::Script(script) => self.unread_script_refusal(script),
+                    CallKind::Adapter { .. } => None,
+                };
+                if let Some(refused) = refused {
+                    return Err(refused);
+                }
+            }
             let node = self.call_node(scope, call)?;
             let context = DecisionContext::default();
             let full_access = scope.access_level() == Some(AssistantAccess::Full);
@@ -613,37 +646,37 @@ impl Session {
         }
     }
     /// Consumes one displayed approval after checking its queued request identity.
-    pub fn run_permitted(&mut self, scope: Scope, permit: Permit, call: &Call) -> CmdResult {
+    pub fn run_permitted(&mut self, scope: Scope, permit: Permit, call: &Call) -> RunResult {
         if permit.request != call.request {
             return Err("this approval belongs to another request".into());
         }
         self.run_plan(scope, permit.plan, call)
     }
     /// Reuses consent only when the entire current operation equals the remembered plan.
-    pub fn run_remembered(&mut self, scope: Scope, remembered: &Remembered, call: &Call) -> CmdResult {
+    pub fn run_remembered(&mut self, scope: Scope, remembered: &Remembered, call: &Call) -> RunResult {
         if remembered.plan.decision(self, &scope)? != Decision::Remember {
             return Err("this operation needs a new approval".into());
         }
         self.run_plan(scope, remembered.plan.clone(), call)
     }
     /// Replans before any effect and consumes ordered frozen nodes during execution.
-    fn run_plan(&mut self, scope: Scope, plan: Arc<Plan>, call: &Call) -> CmdResult {
+    fn run_plan(&mut self, scope: Scope, plan: Arc<Plan>, call: &Call) -> RunResult {
         self.run_plan_with(scope, plan, call, |s| s.run_call(call))
     }
     /// Shared exact-plan entry for command execution and one-use adapter capture.
-    fn run_plan_with<T>(
+    fn run_plan_with<T, E: From<String>>(
         &mut self,
         scope: Scope,
         plan: Arc<Plan>,
         call: &Call,
-        f: impl FnOnce(&mut Session) -> Result<T, String>,
-    ) -> Result<T, String> {
+        f: impl FnOnce(&mut Session) -> Result<T, E>,
+    ) -> Result<T, E> {
         if !self.policy.scopes.is_empty() || self.policy.cursor.is_some() {
-            return Err("an approval cannot widen a nested scope".into());
+            return Err("an approval cannot widen a nested scope".to_string().into());
         }
-        let current = self.plan(&scope, call)?;
+        let current = self.plan(&scope, call).map_err(String::from)?;
         if *plan != current {
-            return Err("changed since you approved it; ask again".into());
+            return Err("changed since you approved it; ask again".to_string().into());
         }
         // Recheck live denial at use, without turning the approval into another policy setting.
         plan.decision(self, &scope)?;
@@ -696,14 +729,28 @@ impl Session {
         self.resume(&completion.0, f)
     }
     /// Executes a call already admitted by its ingress scope; Ask at dispatch still refuses.
-    pub fn run_scoped(&mut self, scope: Scope, call: &Call) -> CmdResult {
+    pub fn run_scoped(&mut self, scope: Scope, call: &Call) -> RunResult {
         self.with_scope(scope, |s| s.run_call(call))?
     }
     /// Dispatches command, script or adapter vehicles without promoting their ingress.
-    fn run_call(&mut self, call: &Call) -> CmdResult {
+    fn run_call(&mut self, call: &Call) -> RunResult {
         match &call.kind {
-            CallKind::Command { id, params } => self.run(id, params),
+            CallKind::Command { id, params } => self.run_detailed(id, params),
+            // Neither is a registered command: what it reaches is its lines' to declare.
+            _ => self.run_attempt("", &Value::Null, |s| s.run_vehicle(call)),
+        }
+    }
+    /// Runs a script or adapter, the vehicles that aren't commands themselves.
+    fn run_vehicle(&mut self, call: &Call) -> CmdResult {
+        match &call.kind {
+            CallKind::Command { .. } => Err("a command runs by its id".into()),
             CallKind::Script(script) => {
+                // A model's script is refused whole before policy or line 1 runs, matching commands.
+                if self.policy_model_written()
+                    && let Some(why) = self.unread_script_refusal(script)
+                {
+                    return Err(why);
+                }
                 // The MCP vehicle is not the reserved script.run command; its lines use the seam.
                 let node = self.call_node(&self.scope(), call)?;
                 let decision = node.decision(self, &self.scope())?;
@@ -714,7 +761,7 @@ impl Session {
                 // Its lines run nested: what they couldn't read as true or false is said here (#1600).
                 let result = self.with_unread_bools(Some("script.run"), |s| {
                     s.with_node(node, |s| {
-                        s.guarded("Run Script", true, |s| crate::cmd::workflows::run_script(s, &json!({"script":script})))
+                        s.guarded("Run Script", true, |s| crate::cmd::workflows::run_script_as(s, &json!({"script":script}), true))
                     })
                 });
                 // Not a command, so no `command_epilogue`: its lines' declaration check is raised here.
@@ -921,6 +968,19 @@ impl Session {
     }
     /// Keeps the admitted node, synchronous request predicate and open guard through nested execution; restores them on panic.
     fn with_node<T>(&mut self, node: Arc<Node>, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+        // The command run, or the tool `gp.run` runs, names it; not a step of a script or a task
+        // (a command run by another is deeper than the first).
+        let names = self.depth <= 1
+            && match self.policy.nodes.as_slice() {
+                [] => true,
+                [run] => run.id() == "gp.run" && matches!(node.op, Op::Tool(_)),
+                _ => false,
+            };
+        if names {
+            self.attempt.layer = node.only_layer();
+        }
+        self.attempt.began = true;
+        self.attempt.reach = self.attempt.reach.union(node.effects);
         let before_layers = self.project.maps.iter().flat_map(|m| m.layers.iter().map(move |l| LayerKey::of(m, l))).collect::<Vec<_>>();
         let before_tables = self.project.tables.iter().map(|t| t.id).collect::<Vec<_>>();
         let continuation = (!matches!(self.scope().kind, Kind::User)).then(|| self.continuation_for(node.clone())).transpose()?;
@@ -1218,7 +1278,16 @@ impl Session {
                     .and_then(|ran| ran.selection_admission.as_ref().map(|a| a.0));
                 #[cfg(target_arch = "wasm32")]
                 let selection_epoch = None;
+                let mut node = node;
                 let run = |s: &mut Session| {
+                    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.open_export(&spec, &params, &mut node)))
+                        .unwrap_or_else(|payload| {
+                            let incident = rustgis_data::incident::caught(payload.as_ref());
+                            Err(rustgis_data::incident::message(spec.label, spec.mutates, &incident.id))
+                        })
+                    {
+                        return Err(crate::durable::generated_text(&e));
+                    }
                     s.with_node(node, |s| {
                         let editor = s.trust_editor(spec.id, &params);
                         let add = |s: &mut Session| {
@@ -1475,6 +1544,25 @@ impl Session {
     pub(crate) fn continuation(&self) -> Result<Continuation, String> {
         let node = self.policy.nodes.last().cloned().ok_or("late work needs an authorized initiating operation")?;
         self.continuation_for(node)
+    }
+    /// Runs an export's `opens` step (opening a saved login) after admission and before
+    /// `with_node` installs the execution continuation and request predicate. Only if `opens`
+    /// actually changed this session's web-login identity is the node's web runtime snapshot
+    /// refreshed (preserving non-web admission snapshots).
+    fn open_export(&mut self, spec: &crate::CommandSpec, params: &Value, node: &mut Arc<Node>) -> Result<(), String> {
+        let crate::OffTheWindow::Export { opens: Some(opens), .. } = spec.off_the_window else { return Ok(()) };
+        self.continuation_for(node.clone())?.check()?;
+        let before = crate::render::rustgis_tiles::logins::account_identity(self.web_logins.session_id())?;
+        opens(self, params)?;
+        let after = crate::render::rustgis_tiles::logins::account_identity(self.web_logins.session_id())?;
+        if after != before {
+            let mut updated = (**node).clone();
+            if let Some(auth) = &updated.auth {
+                updated.auth = Some(Arc::new(auth.with_current_web(self)?));
+            }
+            *node = Arc::new(updated);
+        }
+        Ok(())
     }
     /// Retains the admitted token-generation authority without its password. Canonicalizing the
     /// already-resolved connection selector keeps name-based calls bound to the same login identity.

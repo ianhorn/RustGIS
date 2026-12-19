@@ -79,7 +79,11 @@ same files. New and changed code follows these rules; not every existing reader 
   A style file does too: it stays a bare list of styles unless one uses a capability, and is then
   `{"format", "requires", "styles"}`, which a release reading only the list refuses.
   A task file does too (#2818): `task.save` lists what its steps need, a `model.run` step's inline
-  graph included, and `task.import` refuses one it doesn't know. Presentation and notebook readers
+  graph included, and `task.import` refuses one it doesn't know. Shortcut files
+  (`rustgis_shortcuts` version 1) and saved keymap preferences list `requires` whenever any saved
+  binding's `params` need a capability (using an object envelope `{"requires", "bindings"}` in
+  preferences so older builds expecting a plain array refuse instead of misinterpreting them), and
+  refuse unknown capabilities on load (#2642). Presentation and notebook readers
   don't check `requires` yet. A release reads
   `.rgis` format 2 before any writes it (`READ_FORMAT` and `CAPABILITIES` in
   `crates/engine/src/project.rs`), so what is added to format 2 after that comes with a capability
@@ -185,9 +189,18 @@ A layer file holding a group (#2870) lists `groups` and `layers` in place of the
 requires `layer-group`, so a reader of one layer refuses it by that name rather than as damaged.
 Add Layer File, Add Data and a drop place it as Paste Layers places a copied group.
 
+Projects, map files and group layer files with an empty layer group anchored above a sibling in
+the outline (`before` on a `LayerGroup`, #4065) require `empty-group-order`, so an older reader
+refuses them instead of moving the empty group to the end of its level and saving the file again
+without the anchor. Groups that hold layers, and unanchored empty groups (`before` omitted),
+require nothing.
+
 Projects, model files and web tools that save a percent-slope function require `slope-percent`:
 an older reader must refuse them rather than run the saved function in degrees. Project
 requirements also cover executable task steps, replayable history and notebook command cells.
+The same saved containers require `terrain-method` for `raster.function` or `raster.functionChain`
+terrain steps (`slope`, `aspect`, `hillshade`) with `"method": "ground"`, so older readers refuse
+instead of running them as planar; omitted `method` and `"planar"` require nothing extra.
 The same saved containers require `tabulate-intersection-unit` for Tabulate Intersection
 with a non-default `areaUnit`, so older readers refuse instead of silently using km².
 Omitted units and explicit `km2` require nothing extra; omitted zone fields need no
@@ -410,6 +423,14 @@ Projects with a dBASE encoding override in a layer, table or saved command that 
 dBASE text require `dbf-encoding`. Older readers refuse the project before they can drop the
 setting or read a linked Shapefile with a different decoder. An override on a command whose
 source names a format that ignores it adds no requirement.
+
+Projects with a non-empty definition query on a standalone table (`definition_query` on a table in
+`tables`, #4075) require `table-definition-query`, so an older reader refuses them instead of
+opening the table without the query and saving it again without. Saved `layer.definitionQuery`
+commands with a non-null `"table"` (including inside tasks, notebooks, models and `script.run`)
+require it too, so an older reader refuses them instead of ignoring `"table"` and querying the
+active layer. A project whose tables and saved commands use neither omits the field and requires
+nothing for it.
 
 Projects with a layout table whose columns are chosen (`fields` on a table element), whose text
 isn't 8 points (`text_size`) or whose header is off (`header`) require `layout-table-look`, so an

@@ -30,7 +30,7 @@ use crate::io::{DbfStyle, ShapefileParts};
 use crate::raster::Crs;
 use crate::sidecar::Sidecars;
 use crate::sync::{FileSync, Synced};
-use crate::{DataError, Dataset, FieldType, Geometry, Result, Value};
+use crate::{DataError, Dataset, FieldType, Geometry, Result, Value, ValueRef};
 use std::path::{Path, PathBuf};
 
 mod json;
@@ -620,10 +620,12 @@ fn number_geometry_key(geometry: Option<&Geometry>) -> Result<u64> {
 }
 
 /// Restores a source number's bytes only for an unchanged, exactly representable decimal in
-/// an unambiguously matched source shape and an unchanged physical column. Edited cells use
-/// the ordinary writer. Unknown/overflow markers and numbers a read rounded remain subject to
+/// an unambiguously matched source shape and an unchanged physical column, and an unchanged
+/// empty number written as asterisks ([`starred`]), so it isn't written blank. Edited cells use
+/// the ordinary writer. Other unreadable cells and numbers a read rounded remain subject to
 /// the existing loss refusal. Matching by geometry survives reordered, deleted and renumbered
-/// rows; it retains one small key per source row, not another geometry or attribute copy.
+/// rows, and a shape several records share falls back to the record at the same place; it
+/// retains one small key per source row, not another geometry or attribute copy.
 fn retain_source_numbers(parts: &mut [(&str, Vec<u8>)], original: &RawTable<'_>, source: &Dataset, written: &Dataset) -> Result<()> {
     if source.features.len() != original.records.len() {
         return Ok(());
@@ -648,9 +650,14 @@ fn retain_source_numbers(parts: &mut [(&str, Vec<u8>)], original: &RawTable<'_>,
     }
     for (row_index, row) in written.features.rows().enumerate() {
         crate::progress::check()?;
-        let Some(Some(index)) = by_shape.get(&number_geometry_key(row.geometry())?) else { continue };
-        let Some(before) = source.features.row(*index).filter(|before| before.geometry() == row.geometry()) else { continue };
-        let Some(record) = original.records.get(*index) else { continue };
+        // A shape several records hold (stacked parcels) is matched to the record at the same place.
+        let index = match by_shape.get(&number_geometry_key(row.geometry())?) {
+            Some(Some(index)) => *index,
+            Some(None) => row_index,
+            None => continue,
+        };
+        let Some(before) = source.features.row(index).filter(|before| before.geometry() == row.geometry()) else { continue };
+        let Some(record) = original.records.get(index) else { continue };
         let mut offset = 1usize;
         for (column_index, column) in columns.iter().enumerate() {
             let start = header.checked_add(row_index.saturating_mul(stride)).and_then(|v| v.checked_add(offset));
@@ -658,19 +665,20 @@ fn retain_source_numbers(parts: &mut [(&str, Vec<u8>)], original: &RawTable<'_>,
             let Some(Some(source_column)) = source_of.get(column_index).copied() else { continue };
             let Some(old) = before.get(source_column) else { continue };
             let Some(current) = row.get(column_index) else { continue };
-            if old != current || !matches!(old, Value::Int(_) | Value::Float(_)) {
+            if old != current {
                 continue;
             }
             let Some(cell_bytes) = record.get(source_column) else { continue };
             // Do not hide an earlier read loss: only canonical decimal digits that this value
             // represents are eligible. Padding and redundant trailing zeroes are harmless.
             let text = match old {
-                Value::Float(value) => value.to_string(),
-                Value::Int(value) => value.to_string(),
+                ValueRef::Float(value) => value.to_string(),
+                ValueRef::Int(value) => value.to_string(),
+                ValueRef::Null if starred(cell_bytes) => String::new(),
                 _ => continue,
             };
             let stored = cell(column.ty, cell_bytes);
-            if !matches!(stored, Cell::Number(..)) || stored != cell(column.ty, text.as_bytes()) {
+            if !text.is_empty() && (!matches!(stored, Cell::Number(..)) || stored != cell(column.ty, text.as_bytes())) {
                 continue;
             }
             if let Some(destination) = start.and_then(|at| bytes.get_mut(at..at.saturating_add(cell_bytes.len()))) {
@@ -679,6 +687,14 @@ fn retain_source_numbers(parts: &mut [(&str, Vec<u8>)], original: &RawTable<'_>,
         }
     }
     Ok(())
+}
+
+/// Whether a number's cell is all asterisks (`*****`), how GDAL and shapelib write an empty
+/// number, and how some writers mark a number too wide for its field. Either way it reads as no
+/// value, and kept as it is, it says what it said.
+fn starred(bytes: &[u8]) -> bool {
+    let text = bytes.trim_ascii();
+    !text.is_empty() && text.iter().all(|b| *b == b'*')
 }
 
 /// The first few names, quoted, and how many more.
@@ -988,14 +1004,14 @@ fn same_table(a: &RawTable, b: &[u8]) -> Option<String> {
 /// Whether two values of a field of type `ty` are the same once written to a `.dbf` and read:
 /// numbers by their value (a whole number reads back as an integer), empty text and no value
 /// alike (a `.dbf` can't tell them apart), a date-time by its text.
-fn same_value(ty: FieldType, a: &Value, b: &Value) -> bool {
-    let text = |v: &Value| match v {
-        Value::Null => String::new(),
+fn same_value(ty: FieldType, a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
+    let text = |v: ValueRef<'_>| match v {
+        ValueRef::Null => String::new(),
         v => v.to_string(),
     };
     match (a, b) {
         _ if a == b => true,
-        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => a.as_f64() == b.as_f64(),
+        (ValueRef::Int(_) | ValueRef::Float(_), ValueRef::Int(_) | ValueRef::Float(_)) => a.as_f64() == b.as_f64(),
         _ if matches!(ty, FieldType::Text | FieldType::DateTime) => text(a) == text(b),
         _ => false,
     }
@@ -1071,7 +1087,7 @@ fn same_rows(ds: &Dataset, back: &Dataset, tolerance: f64) -> Option<String> {
         for (field, (a, b)) in ds.fields.iter().zip(f.values().zip(g.values())) {
             if !same_value(field.ty, a, b) {
                 values += 1;
-                first_value.get_or_insert((k, field.name.clone(), a.clone(), b.clone()));
+                first_value.get_or_insert((k, field.name.clone(), a.to_value(), b.to_value()));
             }
         }
         // Points are compared as parts of one point each, so a point and a multipoint of one agree.
@@ -1258,15 +1274,29 @@ mod tests {
         assert!(names.iter().all(|n| !n.starts_with('.') || n == ".parcels.shp.rustgis-lock"), "{names:?}");
     }
 
-    /// A `.prj` with a vertical system after its own (#4785) names the layer's system, so an edit
-    /// keeps the file's `.prj` as it is. One replaced by another system's says what it loses.
+    /// A `.prj` with a vertical system after its own (#4785), or a compound system (#4859), names
+    /// the layer's system, so an edit keeps the file's `.prj` as it is. One replaced by another
+    /// system's says what it loses.
     #[test]
     fn an_edit_keeps_a_prj_with_a_vertical_system_after_its_own() {
+        for compound in [false, true] {
+            an_edit_keeps_a_prj_with_heights(compound);
+        }
+    }
+
+    fn an_edit_keeps_a_prj_with_heights(compound: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("parcels.shp");
         crate::io::write_path_in(&parcels(), &path, Crs::Epsg(32615)).unwrap();
         let mut prj = std::fs::read(path.with_extension("prj")).unwrap();
-        prj.extend_from_slice(br#",VERTCS["NAVD_1988",VDATUM["North_American_Vertical_Datum_1988"],UNIT["Meter",1.0]]"#);
+        if compound {
+            let mut whole = br#"COMPD_CS["UTM 15N + NAVD_1988","#.to_vec();
+            whole.extend_from_slice(&prj);
+            whole.extend_from_slice(br#",VERT_CS["NAVD_1988",VERT_DATUM["North_American_Vertical_Datum_1988",2005],UNIT["Meter",1.0]]]"#);
+            prj = whole;
+        } else {
+            prj.extend_from_slice(br#",VERTCS["NAVD_1988",VDATUM["North_American_Vertical_Datum_1988"],UNIT["Meter",1.0]]"#);
+        }
         std::fs::write(path.with_extension("prj"), &prj).unwrap();
         let (mut ds, sync) = read(&path);
         assert_eq!(ds.crs, Some(Crs::Epsg(32615)));
@@ -2551,26 +2581,46 @@ mod tests {
         }
     }
 
-    /// An unedited numeric overflow marker must not silently become an empty cell.
+    /// A number written as asterisks (`*****`, how GDAL writes an empty one) reads as no value,
+    /// and an edit elsewhere keeps it as it was rather than writing it blank or refusing, in a
+    /// record whose shape another holds too; an edit of it writes the new number.
     #[test]
-    fn an_overflow_cell_is_refused_without_changing_the_source() {
+    fn a_starred_number_is_kept_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("parcels.shp");
-        crate::io::write_path(&parcels(), &path).unwrap();
-        let mut dbf = std::fs::read(path.with_extension("dbf")).unwrap();
+        // Stacked parcels: both records hold one shape.
+        let mut stacked = parcels();
+        let mut rows: Vec<_> = stacked.features.iter().cloned().collect();
+        rows[1].geometry = rows[0].geometry.clone();
+        stacked.features = rows.into();
+        crate::io::write_path(&stacked, &path).unwrap();
+        let dbf_path = path.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
         let table = crate::dbf::raw_table(&dbf).unwrap();
         let header = usize::from(u16::from_le_bytes([dbf[8], dbf[9]]));
-        let at = header + 1 + usize::from(table.columns[0].len) + usize::from(table.columns[1].len);
-        dbf[at..at + 18].fill(b'*');
-        std::fs::write(path.with_extension("dbf"), &dbf).unwrap();
+        let stride = usize::from(u16::from_le_bytes([dbf[10], dbf[11]]));
+        // UNITS, an N(18,0) column, in the first record.
+        let at = |row: usize| header + row * stride + 1 + usize::from(table.columns[0].len) + usize::from(table.columns[1].len);
+        dbf[at(0)..at(0) + 18].fill(b'*');
+        std::fs::write(&dbf_path, &dbf).unwrap();
         let (mut ds, sync) = read(&path);
-        assert_eq!(ds.features.first().unwrap().attrs[2], Value::Null);
+        assert_eq!(ds.value(0, 2), &Value::Null);
         let mut rows: Vec<_> = ds.features.iter().cloned().collect();
         rows[1].attrs[0] = Value::Text("Jonas".into());
         ds.features = rows.into();
-        let error = shapefile(&ds, &path, &sync).err().expect("overflow marker must be refused").to_string();
-        assert!(error.contains("table wouldn't be the same") && error.contains("UNITS") && error.contains("***"), "{error}");
-        assert!(sync.files.changed(&path).unwrap().is_empty());
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+        assert_eq!(&std::fs::read(&dbf_path).unwrap()[at(0)..at(0) + 18], &[b'*'; 18]);
+
+        let (mut ds, sync) = read(&path);
+        assert_eq!(ds.value(0, 2), &Value::Null);
+        let mut rows: Vec<_> = ds.features.iter().cloned().collect();
+        rows[0].attrs[2] = Value::Int(7);
+        ds.features = rows.into();
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+        assert_eq!(&std::fs::read(&dbf_path).unwrap()[at(0)..at(0) + 18], format!("{:>18}", 7).as_bytes());
+        assert_eq!(crate::io::read_path(&path).unwrap().0.value(0, 2).as_f64(), Some(7.0));
     }
 
     /// A number past what an `f64` holds exactly, in a column that wasn't edited, is refused

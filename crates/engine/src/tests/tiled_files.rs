@@ -1236,7 +1236,7 @@ fn indices_over_a_file_too_large_to_read_whole_run_a_block_at_a_time() {
         let control = rustgis_analysis::control::Control::cancelled_at_look(n);
         let (id, made) = run(&mut s, &ndvi, &control);
         match made {
-            Err(e) => assert!(e.starts_with("Indices was cancelled"), "check {n}: {e}"),
+            Err(e) => assert!(e.starts_with("[error.operation-cancelled] Indices was cancelled"), "check {n}: {e}"),
             Ok(m) => {
                 assert!(control.looked() < n, "check {n} of {}: not cancelled", control.looked());
                 drop(m);
@@ -1966,6 +1966,79 @@ fn line_of_sight_and_profiles_read_the_file_along_their_line() {
     assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
 }
 
+/// Each profile command run by the app has the part of the file under its line read on a thread of
+/// its own before it runs on the window's thread, as Line Of Sight does (#4740): the wall only the
+/// file has tops each profile, and no overview is said. Run there without that read, each reads the
+/// overview the layer holds, and says so under its own name.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn profiles_run_by_the_app_read_the_file_along_their_lines() {
+    let d = dir("4740-profiles");
+    // The ground at 100 m and a wall 150 m high down columns 513 and 514 of 10 m cells, which the
+    // layer's overview averages with the ground beside it.
+    const W: u32 = 1025;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| if matches!(i % W, 513 | 514) { 150.0 } else { 100.0 }).collect();
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let ll = |x: f64, y: f64| {
+        let c = r.transformer().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        json!([c.x, c.y])
+    };
+    let at = |col: u32| ll(500_005.0 + 10.0 * f64::from(col), 5_444_875.0);
+    let path = d.join("dem.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let route = d.join("route.geojson");
+    let line = json!({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {},
+        "geometry": {"type": "LineString", "coordinates": [at(100), at(900)]}}]});
+    std::fs::write(&route, line.to_string()).unwrap();
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    s.run("layer.addData", &json!({"path": route.display().to_string(), "name": "route"})).unwrap();
+    assert_eq!(raster(&s, "dem").data.as_ref().unwrap().overview, Some((W, H)), "the layer holds an overview");
+    s.map_mut().layers.iter_mut().find(|l| l.name == "route").unwrap().selection = vec![0];
+    let losses = |s: &Session, mark: u64| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // The wall's top in a profile, the first of those Profile Along Selected Lines answers.
+    let top = |out: &Value| out.get(0).unwrap_or(out)["max"].as_f64().unwrap();
+    let runs = [
+        ("profile.create", "Create Profile", json!({"layer": "dem", "points": [at(100), at(900)], "samples": 2048})),
+        ("profile.autoComplete", "Auto-complete Profile", json!({"layer": "dem", "points": [at(100), at(300)], "samples": 2048})),
+        // Across a line running north-south up the wall: 2 km east-west over it.
+        (
+            "profile.crossSection",
+            "Cross Section",
+            json!({"layer": "dem", "points": [ll(505_140.0, 5_446_000.0), ll(505_140.0, 5_444_000.0)], "width": 2000, "samples": 2048}),
+        ),
+        ("profile.alongLine", "Profile Along a Line", json!({"layer": "dem", "lines": "route", "samples": 2048})),
+        ("profile.alongSelected", "Profile Along Selected Lines", json!({"layer": "dem", "lines": "route", "samples": 2048})),
+    ];
+    // This is the window's thread, which doesn't wait for a file.
+    s.statistics_need_read_ahead(true);
+    for (command, name, p) in &runs {
+        let mark = s.notice_mark();
+        let read = crate::cmd::reads::read_ahead(&mut s, command, p).unwrap().run(&crate::analysis::control::Control::new()).unwrap();
+        let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(top(&out) > 140.0, "{command}, read ahead: the file's wall tops it: {}", top(&out));
+        assert_eq!(losses(&s, mark), Vec::<String>::new(), "{command}, read ahead");
+        let mark = s.notice_mark();
+        let out = s.run(command, p).unwrap();
+        assert!(top(&out) < 140.0, "{command}, run here: {}", top(&out));
+        let said = losses(&s, mark);
+        let why = ", as the app's window doesn't wait for its file";
+        assert!(
+            said.len() == 1 && said[0].starts_with(&format!("{name}: dem read at the ")) && said[0].contains(why),
+            "{command}: {said:?}"
+        );
+    }
+}
+
 /// `raster.measure` on a layer read in place reads the file under its points, as Line Of Sight does
 /// (#4740): a distance, a height and a volume give what the same raster held whole gives, with
 /// nothing said. On the app's window thread, which doesn't wait for a file, each reads the overview
@@ -2118,6 +2191,64 @@ fn volume_measurement_stops_when_cancelled() {
     assert!(control.looked() > 0, "volume scan must look at Cancel");
     let after = s.run("raster.measurements", &Value::Null).unwrap().as_array().unwrap().len();
     assert_eq!(after, before, "cancelled volume measurement must not record a result");
+}
+
+/// Edit Pixels on a layer read in place is refused (#4928): it would make the edit on the overview
+/// the layer holds and replace the layer with it, a smaller raster that no longer says it is an
+/// overview. The layer is left as it was, and the same edit on a layer held whole is made.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn editing_pixels_of_a_layer_read_in_place_is_refused_and_leaves_it_as_it_was() {
+    let d = dir("4928");
+    const W: u32 = 1025;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| 100.0 + (i % W) as f32 * 0.05).collect();
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let ll = |x: f64, y: f64| {
+        let c = r.transformer().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        json!([c.x, c.y])
+    };
+    let path = d.join("dem.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let edit = json!({"layer": "dem", "value": 0, "polygon": [
+        ll(505_100.0, 5_445_000.0), ll(505_200.0, 5_445_000.0), ll(505_200.0, 5_444_900.0), ll(505_100.0, 5_444_900.0)]});
+    let open = || {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        s
+    };
+    // Held whole: the edit is made.
+    {
+        let _held = HeldWhole::at(100_000_000);
+        let mut s = open();
+        assert_eq!(s.run("raster.editPixels", &edit).unwrap()["pixels"], 100);
+        let held = raster(&s, "dem").data.clone().unwrap();
+        assert_eq!((held.width, held.height, held.overview), (W, H, None));
+    }
+    // Read in place: refused, naming the layer, the overview and the raster, and how to go on.
+    let _held = HeldWhole::at(1000);
+    let mut s = open();
+    let before = raster(&s, "dem").data.clone().unwrap();
+    assert_eq!((before.width, before.overview), (513, Some((W, H))));
+    let mark = s.notice_mark();
+    let err = s.run("raster.editPixels", &edit).unwrap_err();
+    assert!(
+        err.contains("dem")
+            && err.contains("read in place")
+            && err.contains("513 × 513 overview")
+            && err.contains("1025 × 1025")
+            && err.contains("raster.process"),
+        "{err}"
+    );
+    let after = raster(&s, "dem").data.clone().unwrap();
+    assert_eq!((after.width, after.height, after.overview), (513, 513, Some((W, H))), "the layer is as it was");
+    // The refusal is all that is recorded: no loss notice, and nothing about an edit made.
+    assert!(
+        s.notices_since(mark).iter().all(|n| n.text == err && n.loss().is_none()),
+        "{:?}",
+        s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>()
+    );
 }
 
 /// A raster read in place that goes all the way round from 0° to 360°: a line in western
@@ -2338,6 +2469,152 @@ fn a_line_from_180_on_a_grid_that_repeats_its_first_column_reads_its_file() {
     assert!(z.iter().enumerate().all(|(i, z)| (z - 8.0 * i as f64).abs() < 1e-3), "{z:?}");
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.is_empty(), "{said:?}");
+}
+
+/// A world grid whose last column repeats its first, with no data down one of the two, gives the
+/// same ground at 180° as at -180°, the same line the same answer, and held whole or read in place
+/// the heights the grid with both columns gives (#4853). A part of the file holds one of the two
+/// columns only, so the other is read for it. A cell with no data away from the edge stays without
+/// elevation, and that is said.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_line_at_180_reads_the_repeated_column_that_has_data() {
+    const W: u32 = 5761;
+    const H: u32 = 1601;
+    let gt = GeoTransform { origin_x: -180.03125, origin_y: 50.03125, pixel_width: 0.0625, pixel_height: -0.0625 };
+    // Between the cells' centres too, what the grid with both columns gives (the first of these).
+    let between = [(179.9, 180.02), (-180.02, -179.9), (174.97, 180.0)];
+    let mut both = Vec::new();
+    for empty in [W, W - 1, 0] {
+        let d = dir(&format!("4853-{empty}"));
+        // Cells of 1/16°, each with its column's number for a height, the last with the first's; one
+        // column of the two has no data, nor has the one at 172°.
+        let column = |c: u32| if c == empty || c == 5632 { -9999.0 } else { (c % (W - 1)) as f32 };
+        let z: Vec<f32> = (0..W * H).map(|i| column(i % W)).collect();
+        let r = Raster::new("node", W, H, vec![z], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let path = d.join("node.tif");
+        rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+        for held in [100_000_000, 1000] {
+            let _held = HeldWhole::at(held);
+            let mut s = Session::new(Project::default());
+            s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+            assert_eq!(raster(&s, "node").tiled, held == 1000);
+            let mut heights = |from: f64, to: f64| {
+                let what = format!("column {empty} empty, held {held}, {from}° to {to}°");
+                let mark = s.notice_mark();
+                let p = s.run("profile.create", &json!({"layer": "node", "points": [[from, 0.0], [to, 0.0]], "samples": 11})).unwrap();
+                let z: Vec<Option<f64>> = p["samples"].as_array().unwrap().iter().map(|x| x["elevation"].as_f64()).collect();
+                let los = s.run("analysis.lineOfSight", &json!({"layer": "node", "from": [from, 0.0], "to": [to, 0.0]})).unwrap();
+                // The observer stands on the ground the profile starts on; what is said below tells
+                // whether any other point of the line has none.
+                assert_eq!(los["profile"][0]["elevation"].as_f64(), z[0], "{what}");
+                let height =
+                    s.run("raster.measure", &json!({"layer": "node", "kind": "height", "points": [[from, 0.0], [to, 0.0]]})).unwrap();
+                assert_eq!((height["base"].as_f64(), height["top"].as_f64()), (z[0], z[10]), "{what}");
+                (z, said(&s, mark), what)
+            };
+            // Eight columns a sample, from the one at 180°.
+            let east: Vec<Option<f64>> = (0..11).map(|i| Some(8.0 * f64::from(i))).collect();
+            for (from, to) in [(180.0, 185.0), (-180.0, -175.0)] {
+                let (z, said, what) = heights(from, to);
+                assert_eq!((z, said), (east.clone(), Vec::new()), "{what}");
+            }
+            let west: Vec<Option<f64>> = (0..11).map(|i| Some(if i == 0 { 0.0 } else { 5760.0 - 8.0 * f64::from(i) })).collect();
+            for (from, to) in [(180.0, 175.0), (-180.0, -185.0)] {
+                let (z, said, what) = heights(from, to);
+                assert_eq!((z, said), (west.clone(), Vec::new()), "{what}");
+            }
+            // 170° to 180°: none at 172°, a degree a sample.
+            let (z, told, what) = heights(170.0, 180.0);
+            let want: Vec<Option<f64>> =
+                (0..11).map(|i| (i != 2).then_some(if i == 10 { 0.0 } else { 5600.0 + 16.0 * f64::from(i) })).collect();
+            assert_eq!(z, want, "{what}");
+            assert!(
+                told.len() == 2 && told[0].contains("1 of 11 points along the line are off the elevation raster node"),
+                "{what}: {told:?}"
+            );
+            for (i, (from, to)) in between.into_iter().enumerate() {
+                let (z, told, what) = heights(from, to);
+                assert!(z.iter().all(Option::is_some) && told.is_empty(), "{what}: {z:?} {told:?}");
+                // To a millionth: a part of the file places its columns from its own corner.
+                let z: Vec<_> = z.into_iter().flatten().map(|z| (z * 1e6).round()).collect();
+                if both.len() <= i {
+                    both.push(z.clone());
+                }
+                assert_eq!(z, both[i], "{what}");
+            }
+            // Across 180°, a layer read in place reads its overview, which has ground at 180° too
+            // (though none at 179.8° with the last column empty: the overview's last is wider).
+            let p = s.run("profile.create", &json!({"layer": "node", "points": [[179.0, 0.0], [181.0, 0.0]], "samples": 11})).unwrap();
+            assert!(p["samples"][5]["elevation"].is_number(), "column {empty} empty, held {held}, across 180°: {p}");
+            // A volume over the column at 180° counts its cells, whichever way the raster is read.
+            let ring = json!([[179.9, -0.1], [180.02, -0.1], [180.02, 0.1], [179.9, 0.1]]);
+            let mark = s.notice_mark();
+            let volume = s.run("raster.measure", &json!({"layer": "node", "kind": "volume", "base": 0, "points": ring})).unwrap();
+            assert_eq!(volume["cells"], 6, "held {held}: {volume}");
+            assert!(said(&s, mark).is_empty(), "held {held}: {:?}", said(&s, mark));
+            // One over both columns counts the ground they share once: 3 rows of 5,760 columns, less
+            // the one at 172°. (Read in place, so wide a polygon reads the overview.)
+            if empty < W && held > 1000 {
+                let ring = json!([[-180.02, -0.1], [180.02, -0.1], [180.02, 0.1], [-180.02, 0.1]]);
+                let mark = s.notice_mark();
+                let volume = s.run("raster.measure", &json!({"layer": "node", "kind": "volume", "base": 0, "points": ring})).unwrap();
+                assert_eq!(volume["cells"], 3 * 5759, "column {empty} empty, held {held}: {volume}");
+                let told = said(&s, mark);
+                assert!(told.len() == 1 && told[0].contains(": 3 of 17280 cells of the elevation raster node"), "held {held}: {told:?}");
+            }
+        }
+    }
+}
+
+/// Filling empty cells of a repeated edge column from the opposite column counts physical-unit
+/// scaling losses only for the empty cells filled, not for rows that already had data.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn repeated_column_fill_counts_scaling_losses_only_for_filled_cells() {
+    const W: u32 = 361;
+    const H: u32 = 33;
+    let gt = GeoTransform { origin_x: -180.5, origin_y: 16.5, pixel_width: 1.0, pixel_height: -1.0 };
+    let pam = r#"<PAMDataset><PAMRasterBand band="1"><Scale>2</Scale></PAMRasterBand></PAMDataset>"#;
+    for (label, row15_col0, want_landed) in [("clean", 100.0_f32, 0usize), ("landed", -4999.5_f32, 1usize)] {
+        let d = dir(&format!("4853-scale-{label}"));
+        let mut z = vec![50.0_f32; (W * H) as usize];
+        // Column 360 (180°) has no-data only on rows 15 and 17; row 16 between them already has data.
+        z[(15 * W + (W - 1)) as usize] = -9999.0;
+        z[(17 * W + (W - 1)) as usize] = -9999.0;
+        // Column 0 (-180°) has a value on row 16 that scales onto nodata (-4999.5 * 2 = -9999.0),
+        // which must not be counted because row 16 is already populated in column 360.
+        z[(15 * W) as usize] = row15_col0;
+        z[(16 * W) as usize] = -4999.5;
+        z[(17 * W) as usize] = 100.0;
+        let r = Raster::new("scaled", W, H, vec![z], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let path = d.join("scaled.tif");
+        rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+        std::fs::write(path.with_extension("tif.aux.xml"), pam).unwrap();
+        let _held = HeldWhole::at(1000);
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        assert!(raster(&s, "scaled").tiled);
+        let mark = s.notice_mark();
+        let p = s.run("profile.create", &json!({"layer": "scaled", "points": [[175.0, -1.0], [180.0, -1.0]], "samples": 6})).unwrap();
+        let last = p["samples"].as_array().unwrap().last().unwrap()["elevation"].as_f64();
+        assert_eq!(last, Some(200.0), "{label}: row 17 at 180° should take scaled col 0 value (100 * 2)");
+        let dropped: Vec<String> = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedValue))
+            .map(|n| n.text.clone())
+            .collect();
+        if want_landed == 0 {
+            assert!(dropped.is_empty(), "{label}: unused row 16 must not be counted: {dropped:?}");
+        } else {
+            assert_eq!(dropped.len(), 1, "{label}: {dropped:?}");
+            assert!(
+                dropped[0].contains("1 value(s) scaled onto the no-data value"),
+                "{label}: expected only row 15 to be counted, got: {dropped:?}"
+            );
+        }
+    }
 }
 
 /// A part of a file read at a coarser level than the file's still holds both cells either side of

@@ -761,6 +761,39 @@ pub trait FeatureSource: Send + Sync {
     ) -> Option<Result<Batch>> {
         self.visit_whole_rows(check_workspace, visit)
     }
+    /// Whether [`FeatureSource::visit_every_kind`] gives every type, asked before a read so that a
+    /// source that can't is read only once. A source that can't keeps the first type and says so.
+    #[doc(hidden)]
+    fn splits_kinds(&self) -> bool {
+        false
+    }
+    /// Whether [`split::materialize`] reads by type at once, rather than after an ordinary read
+    /// says parts were lost: a database table, where each read is another full statement.
+    #[doc(hidden)]
+    fn splits_in_one_read(&self) -> bool {
+        false
+    }
+    /// Whole-file collection import for sources (such as indexed GeoJSON) that skip multi-member
+    /// collections during open-time indexing. Returns `Ok(None)` when the ordinary
+    /// [`split::materialize`] path should run instead.
+    #[doc(hidden)]
+    fn materialize_collections(&self) -> Result<Option<(Dataset, ReadReport)>> {
+        Ok(None)
+    }
+    /// For [`split::materialize`], where [`FeatureSource::splits_kinds`] says so: like
+    /// `visit_whole_rows_with_workspace`, but a feature whose geometry mixes types (a collection of
+    /// a point and a polygon) is given as a row for each type, next to each other, with its id and
+    /// attributes in each, and counted in `mixed`.
+    #[doc(hidden)]
+    fn visit_every_kind(
+        &self,
+        _check_workspace: &dyn Fn(usize) -> Result<()>,
+        _workspace_left: &dyn Fn() -> usize,
+        _mixed: &std::cell::Cell<usize>,
+        _visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        None
+    }
     /// Whether [`FeatureSource::visit_whole_fields_with_workspace`] reads only the fields it is
     /// given, leaving the others and the geometry unread.
     fn reads_fields_alone(&self) -> bool {
@@ -1537,7 +1570,7 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
 /// A complete read. A caller's own limit includes its refusal text and covers sources that can
 /// only be walked by extent, and sources that must be measured after a read at once.
 fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Result<(Dataset, ReadReport)> {
-    let (batch, held) = if src.visits_chunks() || (limit.is_some() && src.visits_extent_chunks()) {
+    let (batch, held, scratch) = if src.visits_chunks() || (limit.is_some() && src.visits_extent_chunks()) {
         // Held until the read ends, so a read starting meanwhile plans for what is left.
         let (reserved, text);
         let (budget, refusal) = match limit {
@@ -1549,7 +1582,7 @@ fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Re
             }
         };
         let (batch, held) = read_chunks(src, budget, refusal)?;
-        (batch, Some(held))
+        (batch, Some(held), None)
     } else {
         // An extent-only source can supply its rows directly while retaining the row cap
         // it had when read at once. Its export and view routing still use the old capability.
@@ -1559,21 +1592,25 @@ fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Re
             let reserved = read_budget::reserve();
             let budget = usize::try_from(reserved.bytes()).unwrap_or(usize::MAX);
             let too_large = || DataError::Format(whole_read_refusal(src.info(), budget as u64, reserved.cap()));
-            if let Some(result) = read_whole_rows(src, builder, budget, too_large) {
+            if let Some(result) = read_whole_rows(src, builder, budget, too_large, None) {
                 let (batch, held) = result?;
                 check_read_at_once_summary(src.info(), &batch, held.len())?;
-                return materialize_batch(src, batch, Some(held));
+                return materialize_batch(src, batch, Some(held), None);
             }
         }
         let batch = read_at_once(src)?;
-        if let Some((budget, refusal)) = limit
-            && (chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64) > budget
-        {
-            return Err(DataError::Format(refusal.to_string()));
+        let mut scratch = None;
+        if let Some((budget, refusal)) = limit {
+            let estimate = chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64;
+            if estimate > budget {
+                return Err(DataError::Format(refusal.to_string()));
+            }
+            // Typing a part's numbers needs their buffers while its values are still held.
+            scratch = Some(usize::try_from(budget - estimate).unwrap_or(usize::MAX));
         }
-        (batch, None)
+        (batch, None, scratch)
     };
-    materialize_batch(src, batch, held)
+    materialize_batch(src, batch, held, scratch)
 }
 
 /// Reads every matching feature and any rows without geometry, within the row and memory caps.
@@ -1647,22 +1684,36 @@ fn finish_extent(src: &dyn FeatureSource, batch: Batch, budget: u64, smaller: &s
     if !batch.complete || batch.features.len() > MAX_LIMIT {
         return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)));
     }
-    if chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64 > budget {
+    let estimate = chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64;
+    if estimate > budget {
         return Err(DataError::Format(format!("{}: {AREA_OVER_BUDGET}; use a smaller {smaller}", src.info().name)));
     }
-    materialize_batch(src, batch, None)
+    // Typing a part's numbers needs their buffers while its values are still held.
+    let scratch = usize::try_from(budget - estimate).unwrap_or(usize::MAX);
+    materialize_batch(src, batch, None, Some(scratch))
 }
 
-fn materialize_batch(src: &dyn FeatureSource, mut batch: Batch, held: Option<crate::Features>) -> Result<(Dataset, ReadReport)> {
-    let ds = batch_dataset(src, std::mem::take(&mut batch.features), held)?;
+fn materialize_batch(
+    src: &dyn FeatureSource,
+    mut batch: Batch,
+    held: Option<crate::Features>,
+    scratch: Option<usize>,
+) -> Result<(Dataset, ReadReport)> {
+    let ds = batch_dataset(src, std::mem::take(&mut batch.features), held, scratch)?;
+    let report = finish_batch(src, &ds, batch)?;
+    Ok((ds, report))
+}
+
+/// The report of a whole read of `ds`.
+fn finish_batch(src: &dyn FeatureSource, ds: &Dataset, batch: Batch) -> Result<ReadReport> {
     let mut report = batch_report(src, batch);
     // The features kept with a place that can't be given in longitude/latitude, said once, as a
     // file read whole says them; a source that said them when it was opened isn't counted again.
     if !src.says_unplaced_at_open() {
         let notes = ds.kept_unplaced_notes().map_err(DataError::of_conversion)?;
-        report.messages.extend(notes.into_iter().map(|n| n.prefixed(&src.info().name)));
+        report.messages.extend(notes.into_iter().map(|n| n.prefixed(&ds.name)));
     }
-    Ok((ds, report))
+    Ok(report)
 }
 
 /// [`materialize_extent`] a piece at a time ([`FeatureSource::visit_complete_extent`]), for a
@@ -1685,7 +1736,7 @@ pub fn visit_extent(
     } else {
         src.visit_complete_extent(req, bytes, &mut |features| {
             visited = true;
-            let ds = batch_dataset(src.as_ref(), features, None)?;
+            let ds = batch_dataset(src.as_ref(), features, None, None)?;
             if !src.says_unplaced_at_open()
                 && let Some(counted) = ds.unplaced_places().map_err(DataError::of_conversion)?
             {
@@ -1720,12 +1771,17 @@ pub fn visit_extent(
 /// The dataset of an area read's `features` ([`visit_extent`]), named and typed as the source
 /// says, in its own system: with none, what a piece of it looks like.
 pub fn extent_dataset(src: &dyn FeatureSource, features: Vec<Feature>) -> Result<Dataset> {
-    batch_dataset(src, features, None)
+    batch_dataset(src, features, None, None)
 }
 
 /// The dataset of a read's `features` (or the rows `held` for them), named and typed as the
-/// source says, in its own system.
-fn batch_dataset(src: &dyn FeatureSource, features: Vec<Feature>, held: Option<crate::Features>) -> Result<Dataset> {
+/// source says, in its own system, its numbers typed within `scratch` bytes (if given).
+fn batch_dataset(
+    src: &dyn FeatureSource,
+    features: Vec<Feature>,
+    held: Option<crate::Features>,
+    scratch: Option<usize>,
+) -> Result<Dataset> {
     let info = src.info();
     let mut ds = Dataset::new(info.name.clone(), info.geometry_type, info.fields.clone());
     ds.crs = info.coordinate_system();
@@ -1739,7 +1795,7 @@ fn batch_dataset(src: &dyn FeatureSource, features: Vec<Feature>, held: Option<c
         None => {
             let width = features.iter().map(|f| f.attrs.len()).max().unwrap_or(0);
             let mut held = crate::Features::default();
-            held.try_extend_read(features, width)
+            held.try_extend_read(features, width, scratch)
                 .map_err(|_| DataError::Format(format!("{}: not enough memory to read the whole layer", info.name)))?;
             held
         }
@@ -1769,6 +1825,7 @@ fn batch_report(src: &dyn FeatureSource, batch: Batch) -> ReadReport {
         rounded_dates: rounded.clone(),
         extrusion: None,
         columns_lacking: None,
+        split: Vec::new(),
     };
     let null_text = null_text_note(&info.fields, &null_text);
     let not_utf8 = not_utf8_note(&info.fields, &not_utf8, src.text_encoding());
@@ -1831,7 +1888,7 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     }
     let builder = crate::columns::ReadBuilder::new(&info.fields);
     let limit = usize::try_from(budget).unwrap_or(usize::MAX);
-    if let Some(result) = read_whole_rows(src, builder, limit, too_large) {
+    if let Some(result) = read_whole_rows(src, builder, limit, too_large, None) {
         return result;
     }
     // Each chunk is kept as columns as it comes (#2431), so the rows a chunk was read as are freed
@@ -1851,10 +1908,13 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
             n.saturating_add(chunk_memory::feature_bytes(f) as u64).saturating_add(pad)
         });
         let needed = features.len().saturating_add(chunk.len());
-        if held.saturating_add((needed as u64).saturating_mul(row_bytes)) > budget {
+        let estimate = held.saturating_add((needed as u64).saturating_mul(row_bytes));
+        if estimate > budget {
             return Err(too_large());
         }
-        features.try_extend_read(chunk, width).map_err(|_| no_memory())?;
+        // Typing a part's numbers needs their buffers while its values are still held.
+        let scratch = usize::try_from(budget - estimate).unwrap_or(usize::MAX);
+        features.try_extend_read(chunk, width, Some(scratch)).map_err(|_| no_memory())?;
         Ok(())
     })?;
     Ok((Batch { features: Vec::new(), ..batch }, features))
@@ -1890,22 +1950,30 @@ fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> Strin
     format!("{}: the whole-read budget is {limit}{lowered}. {WHOLE_READ_ADVICE}, or change the cap in {change}.", info.name)
 }
 
+/// Reads the rows a source gives one at a time; with `mixed`, as [`FeatureSource::visit_every_kind`]
+/// gives them.
 fn read_whole_rows(
     src: &dyn FeatureSource,
     mut builder: crate::columns::ReadBuilder,
     budget: usize,
     too_large: impl Fn() -> DataError,
+    mixed: Option<&std::cell::Cell<usize>>,
 ) -> Option<Result<(Batch, crate::Features)>> {
     let held = std::cell::Cell::new(builder.held_bytes());
     let check_workspace = |scratch: usize| {
         if held.get().saturating_add(scratch) > budget { Err(too_large()) } else { Ok(()) }
     };
     let workspace_left = || budget.saturating_sub(held.get());
-    let result = src.visit_whole_rows_with_workspace(&check_workspace, &workspace_left, &mut |row, decoder| {
+    let mut push = |row: Feature, decoder: usize| {
         builder.push(row.id, row.geometry, row.attrs, budget.saturating_sub(decoder), &too_large)?;
         held.set(builder.held_bytes());
         Ok(())
-    })?;
+    };
+    let result = match mixed {
+        Some(_) if !src.splits_kinds() => None,
+        Some(mixed) => src.visit_every_kind(&check_workspace, &workspace_left, mixed, &mut push),
+        None => src.visit_whole_rows_with_workspace(&check_workspace, &workspace_left, &mut push),
+    }?;
     Some(result.and_then(|batch| {
         use crate::memory::allocation_block as block;
 
@@ -2629,3 +2697,4 @@ pub(crate) mod tests;
 pub mod chunk_memory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spill;
+pub mod split;

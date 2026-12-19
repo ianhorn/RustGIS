@@ -138,11 +138,11 @@ Cells of a raster were left without a value in a result because they lie outside
 
 ### `dropped.calculation-result` { #dropped.calculation-result }
 
-A calculation gave no result for some rows, or for some points of an elevation profile, so the field or the elevation was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a profile's point may be off its raster or on no-data.
+A calculation gave no result for some rows, or for some points along a line over an elevation raster, so the field or the elevation was left empty there, or a total the notice gives leaves them out or takes the ground there as level. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a point may be off the raster or on no-data.
 
-**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Dissolve on lines, for repeated pieces it can't measure; an elevation profile (`profile.*`) with points off the raster or on no-data, which its minimum, maximum, gain and loss leave out; Profile Along Selected Lines, for lines it can't place; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
+**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Dissolve on lines, for repeated pieces it can't measure; an elevation profile (`profile.*`) with points off the raster or on no-data, which its minimum, maximum, gain and loss leave out; a distance over the surface (`raster.measure`) with such points, where it takes the ground as level, and a volume with cells of no data, which it leaves out; Profile Along Selected Lines, for lines it can't place; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
 
-**What to do:** Check the rows the notice names (or its expression, for a calculated field). For an elevation profile, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data).
+**What to do:** Check the rows the notice names (or its expression, for a calculated field). For an elevation profile or a distance over the surface, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data).
 
 ### `dropped.zm` { #dropped.zm }
 
@@ -174,7 +174,7 @@ A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: 
 
 A coordinate system gives a vertical system for heights that RustGIS does not keep, so heights are read as they are, without it.
 
-**Where you see it:** reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, without a compound system around the two; publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced. An edit published in the file's own system keeps its `.prj` as it is.
+**Where you see it:** reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, without a compound system around the two, or a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), which is read as its horizontal part (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced. An edit published in the file's own system keeps its `.prj` as it is.
 
 **What to do:** Nothing changes in x and y. Where heights matter, note the vertical system the file names, and compare heights only with data in the same one.
 
@@ -190,7 +190,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON `"features"` member.
 
-**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
+**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -209,6 +209,14 @@ A layer's mask was cleared because the destination map has no compatible mask la
 **Where you see it:** Paste Layers and Add Layer File.
 
 **What to do:** Copy or add the mask layer with the layer it masks.
+
+### `dropped.mask-coverage` { #dropped.mask-coverage }
+
+Part of a mask lies past the squares of a raster that have four valid cell centres (outside the raster's edge or on no-data), so the contours stop short of the mask's boundary there.
+
+**Where you see it:** Contour (`contour`), when a `mask` polygon layer reaches past the squares of four valid cell centres (past half a cell inside the raster's edge, or across no-data cells). The notice gives how much of the mask's area has no contour coverage.
+
+**What to do:** Use a raster that covers the whole mask (with at least a half-cell margin outside its boundary), fill its no-data cells first (Fill No Data), or shrink the mask to the valued area.
 
 ### `dropped.color-table` { #dropped.color-table }
 
@@ -247,7 +255,7 @@ A picture's EXIF held a GPS position that was not used: the picture was read as 
 
 RustGIS included only part of the data because it is past a size limit.
 
-**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project with more layouts than are held; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries.
+**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project with more layouts than are held; importing a QGIS project or style with label rules past the first 64 (or past 256 read or nested more than 32 deep), diagram categories past the first 16, annotations past the first 100,000, or print layouts or pages past the 200 layouts an import makes; opening a project, or importing a map, layer or style file, with label classes past the 64 a layer holds; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries; adding a feature service layer whose server sends only its first features (its record limit) or one page of them, or whose pages reach RustGIS's own limit on rows, linked pages or memory.
 
 Opening a project or importing a map, layer, group or style also reports line strokes past the
 16 held in each stack, including class-specific stacks.
@@ -517,7 +525,7 @@ drawn without it.
 repels, for a label with a line; opening a project whose label class holds a callout line setting that is
 not two field names; deleting `FROM_X` or `FROM_Y` from an annotation; or applying a style or
 pasting symbology onto a layer without the annotation fields (repairing a data source without them,
-or with them as text, is refused instead). Refreshing a service, replacing a GeoPackage table's
+or with them as text, is refused instead). Refreshing a service, discarding edits on a PostGIS layer (`pg.discardEdits`), replacing a GeoPackage table's
 contents, opening a project, importing maps or adding a layer file whose layer lacks the fields
 keeps the setting and says so: the labels are drawn without a line, and the lines come back when
 the fields do. So does turning labels on (`labels.enable`, `labels.field`, or `labels.by` when the class has a
@@ -530,7 +538,7 @@ latitude, or draw the line yourself; for a saved setting, convert the layer's la
 
 A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but can give labels no number: its fields are gone or hold dates when a project is opened, labels are turned on or the layer's source gives other fields, or a refreshed service gives text in them. Labels it gives no number come after any it gives one.
 
-**Where you see it:** deleting a field (`edit.deleteField`) that a label class's priority reads; or applying a saved style (`style.apply`) or pasting symbology onto a layer that can't rank by its priority (with the copied labels on, a paste whose priority doesn't read there is refused instead). Opening a project, importing maps or adding a layer file whose layer lacks the priority's field keeps the priority and says so, as do turning labels on, refreshing a service, replacing a GeoPackage table's contents, and reading a source that gives dates in what was a text field: it ranks again when the field gives numbers again.
+**Where you see it:** deleting a field (`edit.deleteField`) that a label class's priority reads; or applying a saved style (`style.apply`) or pasting symbology onto a layer that can't rank by its priority (with the copied labels on, a paste whose priority doesn't read there is refused instead). Opening a project, importing maps or adding a layer file whose layer lacks the priority's field keeps the priority and says so, as do turning labels on, refreshing a service, discarding edits on a PostGIS layer (`pg.discardEdits`), replacing a GeoPackage table's contents, and reading a source that gives dates in what was a text field: it ranks again when the field gives numbers again.
 
 **What to do:** Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.
 
@@ -580,6 +588,14 @@ Elevation tiles that were asked for couldn't be read or were not heights, or hel
 
 **What to do:** Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles.
 
+### `dropped.display-filter` { #dropped.display-filter }
+
+Display filters that could not be read on a layer's reloaded fields were removed.
+
+**Where you see it:** refreshing a service layer (`service.refresh`), when one or more of a layer's display filters name a field the reloaded service no longer has or fail to parse. Readable display filters on the same layer are kept.
+
+**What to do:** Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
@@ -603,7 +619,9 @@ A value a file held that RustGIS can't use, such as a size out of range, a repea
 labels or map frames needed a repair; setting line strokes, or reading saved line strokes
 whose widths, offsets, dash patterns or marker settings needed to be brought into range; opening
 a project or importing a map whose terrain exaggeration is outside 0 to 20, which is drawn at the
-nearest limit.
+nearest limit; opening a project, or importing a map, layer or style file, whose label settings
+were out of range or didn't read and were adjusted, read as off or dropped, or that dropped a
+label class with no name or the name of an earlier class.
 
 **What to do:** Check what the notice names, and correct it in the file or set it again.
 
@@ -635,7 +653,7 @@ A field name was changed to fit the format it was written to, or prefixed with a
 
 Text, or a list a file gave, was cut short to fit a format or a limit.
 
-**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits.
+**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits; opening a project, or importing a map, layer or style file, with label class names longer than a class name holds.
 
 **What to do:** Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
 
@@ -702,6 +720,14 @@ Polygons or lines were written as the boolean overlay gave them: coordinates rou
 **Where you see it:** Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split, for an output polygon or line feature (the part of one the tool cut, or the union of one of several polygons) whose own vertices it could not put back: doing so would have left a polygon invalid or a stretch of line with one vertex, or the feature's coordinates could not be indexed.
 
 **What to do:** Where shared borders or ends must match, snap the output to the input layer's vertices, or check it with a topology tool.
+
+### `changed.invalid-geometry` { #changed.invalid-geometry }
+
+A valid polygon feature became invalid after simplifying (for example, rings that cross or parts that overlap), because Douglas-Peucker simplification does not preserve topology.
+
+**Where you see it:** Simplify (`simplify`), Mobile Map Package (`map.package` with `"mobile": true`), and Publication Layout (`layout.publication` when building a globe locator), when simplifying turns a valid polygon feature into an invalid one. The notice counts the affected features by Check Geometry problem code.
+
+**What to do:** Run Repair Geometry on the output (its default Shells Minus Holes rule joins overlapping parts; Even-Odd excludes the overlap), or simplify again with a smaller tolerance.
 
 ### `changed.position` { #changed.position }
 
@@ -883,7 +909,7 @@ A terrain result measured a Mercator elevation model's cells as they are stored,
 
 **Where you see it:** slope, percent slope or hillshade (`raster.function`, `raster.functionChain`, the Function Editor) on an elevation model in Web Mercator (EPSG:3857) or another Mercator system (World Mercator EPSG:3395, ESRI:54004), whose cells are shorter on the ground by about the cosine of the latitude (or longer, in a custom definition with a `+lat_ts` farther from the equator than the model, or a `+k_0` below the cosine of the model's latitude). One notice lists each raster and function with that factor at the raster's centre latitude, and how many steps it covers. Aspect isn't affected, and a geographic or other projected model gets no notice.
 
-**What to do:** Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it.
+**What to do:** Pass `"method": "ground"` (removing any Mercator scale correction from `zFactor` while keeping elevation unit conversions) to scale each row's (or column's, for north-first Mercator definitions) cells by latitude on the ground, or project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it.
 
 ### `approximated.resampled` { #approximated.resampled }
 
@@ -975,6 +1001,22 @@ crowded names on; the names then keep the lines they have and go on being moved 
 
 **What to do:** Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where many are crowded, zoom in, or filter the layer so that fewer of them are drawn.
 
+### `approximated.label-obstacles` { #approximated.label-obstacles }
+
+Points, lines or polygons in view were left out of the obstacles that labels keep clear of, because a frame holds only as many obstacles as memory allows and walks only so much of its lines, outlines and fills.
+
+**Where you see it:** drawing or exporting a map (or running `labels.report`) when layers marked as label obstacles have more features, line samples or polygon rings in view than a frame's obstacle budget holds.
+
+**What to do:** Zoom in, filter the layer, or set its obstacle weight to zero if labels may overlap its features.
+
+### `approximated.label-report` { #approximated.label-report }
+
+A label report placed names approximately: either the map also shows layers read in place whose features weren't read from their sources (only rows already in memory were drawn, so their names and obstacles may differ from the full layers), or the layout's map frame has a non-rectangular shape and the report counts pre-clip placement inside its bounding box.
+
+**Where you see it:** running `labels.report` when the map shows another visible vector layer that is read in place (not among the layers counted, since a counted layer read in place is refused), or when reporting a layout map frame with a non-rectangular shape (circle, ellipse, polygon, or layer shape).
+
+**What to do:** Load layers read in place whole first (`layer.loadAll`) or hide them before running `labels.report`; for a shaped map frame, check the rendered page to see which labels the frame's shape clips.
+
 ## Assumed
 
 Assumed means RustGIS had to guess something the data did not say, so the result may be wrong if the guess is.
@@ -998,6 +1040,14 @@ The output of a GeoLibre tool is taken to be in the coordinate system of the too
 **Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, the output of a GeoLibre tool, PostGIS or SQL Server data, Zarr stores, GrADS grids and point-cloud files.
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
+
+### `assumed.engineering-crs` { #assumed.engineering-crs }
+
+The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.
+
+**Where you see it:** reading a coordinate system given as WKT (a .prj file, a GeoPackage's definition, a command's crs) that names a local system without a unit; a plugin tool's result, run on a local engineering drawing, that names no coordinate system.
+
+**What to do:** If the coordinates are in another unit, or have a place on the globe, give the coordinate system ("crs" when adding the data, or Define Projection).
 
 ### `assumed.band-colours` { #assumed.band-colours }
 
@@ -1025,11 +1075,11 @@ A DXF entity was placed using a fallback extrusion direction because the supplie
 
 ### `assumed.no-query` { #assumed.no-query }
 
-A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.
+A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query; other operations ignore it for that operation.
 
-**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Validate Topology, Route, Neighborhood, Simulate Points and the AlphaEarth similarity's reference layer, when a layer's saved query names a field it no longer has or does not parse.
+**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Validate Topology, Route, Neighborhood, Simulate Points, the AlphaEarth similarity's reference layer, refreshing a service layer (`service.refresh`) and discarding edits on a PostGIS layer (`pg.discardEdits`), when a layer's saved query names a field it no longer has or does not parse.
 
-**What to do:** Fix or clear the layer's definition query (Data › Definition Query).
+**What to do:** Fix or clear the layer's definition query (Data › Definition Query). After a service refresh, re-add the query when the field returns.
 
 ### `assumed.time-zone` { #assumed.time-zone }
 

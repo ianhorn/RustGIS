@@ -13,7 +13,7 @@ use crate::columns::{CellBytes, ReadBuilder};
 use crate::formats::{CrsSupport, by_extension};
 use crate::memory::allocation_block;
 use crate::raster::{Crs, planetary};
-use crate::{Coord, DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
+use crate::{Coord, DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value, ValueRef};
 
 pub use crate::dbf::{CPG_SPELLINGS, DBF_SPELLINGS};
 
@@ -24,6 +24,7 @@ pub use vector_read::{ReadInput, ReadOptions, ReadSource, read};
 pub(crate) mod vector_write;
 use vector_write::{ByteWriter, Losses, PathInput, PathWriter, TextInput, TextWriter};
 
+mod shapefile_encode;
 #[cfg(not(target_arch = "wasm32"))]
 mod shapefile_export;
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,7 +48,7 @@ pub const BYTES_CEILING: u64 = 4 << 30;
 ///   7.75.
 ///
 /// Planned at 8: at the limit, even the costliest measured takes about a quarter of the memory.
-const MEMORY_PER_BYTE: u64 = 8;
+pub(crate) const MEMORY_PER_BYTE: u64 = 8;
 
 /// Largest file read into memory on this computer (#2408): on the desktop as much as a quarter of
 /// its memory holds at [`MEMORY_PER_BYTE`] a byte, from [`BYTES_FLOOR`] up to [`BYTES_CEILING`],
@@ -282,7 +283,7 @@ fn read_city_member(file_name: &str, bytes: &[u8], crs: Option<Crs>) -> Result<V
 /// LandXML, RSS, Atom, GeoRSS, XML that isn't a city model) stays within [`BYTES_FLOOR`], as
 /// before #2408; the others take [`max_bytes`].
 pub fn read_layers(file_name: &str, bytes: &[u8]) -> Result<Vec<LayerRead>> {
-    vector_read::read_named(ReadInput::bytes(file_name, bytes), Mode::Layers)
+    vector_read::read_named(ReadInput::bytes(file_name, bytes).for_import(), Mode::Layers)
 }
 
 /// The extension of a file from its first bytes, for a download whose address doesn't say:
@@ -348,6 +349,12 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<(Dataset, ReadReport)
 /// Reads an upload, optionally choosing the encoding for dBASE text in a table or ZIP.
 pub fn read_bytes_with_encoding(file_name: &str, bytes: &[u8], encoding: Option<&str>) -> Result<(Dataset, ReadReport)> {
     vector_read::first(ReadInput::bytes(file_name, bytes).with_encoding(encoding))
+}
+
+/// Reads a whole file for Add Data. Other geometry types from a mixed JSON feature are kept
+/// in the report's split datasets so the caller can add them together.
+pub fn read_import(input: ReadInput<'_>) -> Result<(Dataset, ReadReport)> {
+    vector_read::first(input.for_import())
 }
 
 /// Reads owned vector bytes, letting a provider take the allocation if it needs to retain them.
@@ -440,6 +447,11 @@ pub fn csv_system_note(path: &str, geometry_type: GeometryType, crs: Crs) -> Opt
 /// others ([`default_export_note`] says which system is written instead).
 pub fn default_export_crs(ds: &Dataset, ext: &str) -> Crs {
     let ext = ext.to_ascii_lowercase();
+    // A local engineering drawing has nothing else to be written in (#1971): a CSV's x and y
+    // columns keep its metres too ([`csv_system_note`] says the file can't name them).
+    if ds.coord_crs() == Crs::Engineering && export_loss_kind(&ext) == Losses::Csv {
+        return Crs::Engineering;
+    }
     ds.crs.filter(|&c| PROJECTED_FORMATS.contains(&ext.as_str()) && check_projected(&ext, c).is_ok()).unwrap_or(Crs::LonLat)
 }
 
@@ -510,6 +522,7 @@ pub fn project(ds: &Dataset, crs: Crs) -> Result<Dataset> {
     if crs == from {
         return Ok(ds.clone());
     }
+    ds.engineering_line(crs).map_err(DataError::Format)?;
     let mut out = ds.clone();
     let to = from.to(crs).map_err(DataError::Format)?;
     out.features.with_geometry_rows(|rows| project_features(rows, &to))?;
@@ -538,6 +551,8 @@ fn project_leaving_out_placed(ds: &Dataset, crs: Crs) -> Result<(Dataset, usize,
     if crs == from {
         return Ok((ds.clone(), 0, None));
     }
+    // A local engineering drawing is written only in its own metres (#1971).
+    ds.engineering_line(crs).map_err(DataError::Format)?;
     let mut out = ds.clone();
     let to = from.to(crs).map_err(DataError::Format)?;
     crate::progress::begin(out.features.len());
@@ -897,6 +912,8 @@ pub fn write_bytes_noted_within(
         let notes = shapefile_export_values_notes(ds, &ext, name, crate::progress::check)?;
         return Ok((bytes, left_out, notes, ds.lonlat_extent()));
     }
+    // A local engineering drawing is written only in its own metres (#1971).
+    ds.engineering_line(crs).map_err(DataError::Format)?;
     if limit.bounded() {
         if let Some(ByteWriter::Text(writer)) = write_spec(&ext).map(|write| write.bytes) {
             let to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
@@ -1009,7 +1026,7 @@ impl<'a> Row<'a> {
     }
 
     /// Its value in field `field`, or Null where it has none.
-    pub(crate) fn value(&self, field: usize) -> &'a Value {
+    pub(crate) fn value(&self, field: usize) -> ValueRef<'a> {
         self.row.value(field)
     }
 
@@ -1328,7 +1345,9 @@ fn write_path_as(
     let target = path.to_string_lossy();
     let notes = || {
         let mut notes: Vec<_> = unplaced_export_note(&target, &ds.name, unplaced, crs).into_iter().collect();
-        if leaving_out {
+        // A desktop `.shp` export counts its dBase value losses as it writes the rows.
+        let counted_in_writer = !cfg!(target_arch = "wasm32") && ext == "shp";
+        if leaving_out && !counted_in_writer {
             // The file is in place: Cancel can't take it back, nor its notices.
             notes.extend(shapefile_export_values_notes(ds, &ext, &target, || Ok(())).unwrap_or_default());
         }
@@ -1463,12 +1482,7 @@ fn save_shapefile(
     // Streamed parts can spend a full source pass in staging after copying the old modes.
     #[cfg(unix)]
     for (_, part) in &staged {
-        if destination_permissions(part.destination())? != part.destination_permissions {
-            return Err(DataError::Format(format!(
-                "{}: permissions changed during Shapefile export. Try the export again",
-                part.destination().display()
-            )));
-        }
+        part.check_destination_mode()?;
     }
     let staged: Vec<_> = staged.iter_mut().filter_map(|(_, part)| part.tmp.take().map(|tmp| (tmp, part.path.clone()))).collect();
     let (kept, stale_left) = place_shapefile(files.file(), &staged, &stale)?;
@@ -1666,12 +1680,14 @@ pub(crate) fn place_shapefile(
             }
             if let Err(e) = std::fs::rename(target, &bak) {
                 let _ = std::fs::remove_file(&bak);
+                #[cfg(windows)]
+                let e = classify_windows_directory_replace_error(e, target);
                 result = Err(e);
                 break;
             }
             backups.push((bak, target.clone()));
         }
-        if let Err(e) = std::fs::rename(tmp, target) {
+        if let Err(e) = rename_file(tmp, target) {
             result = Err(e);
             break;
         }
@@ -1915,6 +1931,19 @@ pub fn write_atomic_with<T, E: From<std::io::Error>>(
     atomic_write_at(path, write)
 }
 
+/// [`write_atomic_with`], opening the temporary file owner-only (`0600`) on Unix even for a new
+/// destination, without calling `chmod`. A new destination keeps that owner-only mode when
+/// installed (a replaced file keeps its existing mode); on Windows it inherits the folder's access
+/// rules.
+pub fn write_atomic_private_with<T, E: From<std::io::Error>>(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    crate::open_guard::check(path)?;
+    let path = link_target(path)?;
+    atomic_write_at_with(path, StagePrivacy::Always, write)
+}
+
 /// Opens an app-managed file used only to lock on, read and write, creating it empty when
 /// `create` is set: never through a symbolic link (on Unix the open itself refuses one, so none
 /// can be swapped in between a check and the open) and only a regular file; elsewhere a link or
@@ -2073,13 +2102,32 @@ fn unreserve(path: Option<std::path::PathBuf>, folder: Option<std::path::PathBuf
     }
 }
 
+/// When [`open_staged_with`] opens a temporary file with owner-only (`0600`) mode on Unix.
+#[derive(Clone, Copy)]
+enum StagePrivacy {
+    /// Use the process umask at open time.
+    Default,
+    /// Owner-only (`0600`) while replacing an existing file; [`StagedWrite::commit`] restores its mode.
+    ReplaceOnly,
+    /// Owner-only (`0600`) at open time for new files as well as replacements, with no `chmod` on new files.
+    Always,
+}
+
 /// Stages and installs a write, retaining the old file on error or cancellation.
 fn atomic_write_at<T, E: From<std::io::Error>>(
     path: std::path::PathBuf,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
     // Owner-only while written: [`StagedWrite::commit`] gives it the destination's mode.
-    let (staged, mut out) = open_staged_with(path, 8 << 10, true)?;
+    atomic_write_at_with(path, StagePrivacy::ReplaceOnly, write)
+}
+
+fn atomic_write_at_with<T, E: From<std::io::Error>>(
+    path: std::path::PathBuf,
+    privacy: StagePrivacy,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let (staged, mut out) = open_staged_mode(path, 8 << 10, privacy)?;
     let value = write(&mut out)?;
     sync_staged(out)?;
     staged.commit()?;
@@ -2100,16 +2148,26 @@ fn stage_at<T, E: From<std::io::Error>>(
 }
 
 fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
-    open_staged_with(path, buffer, false)
+    open_staged_mode(path, buffer, StagePrivacy::Default)
 }
 
-/// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`]) makes a
-/// file replacing another owner-only (0600) while it is written, as a long write leaves time for
-/// the destination's mode to be narrowed meanwhile, and `commit` gives it the mode it has then.
+/// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`] or after
+/// [`StagedWrite::take_destination_mode`], which give it the destination's mode) makes a file
+/// replacing another owner-only (0600) while it is written, as a long write leaves time for the
+/// destination's mode to be narrowed meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
 fn open_staged_with(
     path: std::path::PathBuf,
     buffer: usize,
     private: bool,
+) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
+    open_staged_mode(path, buffer, if private { StagePrivacy::ReplaceOnly } else { StagePrivacy::Default })
+}
+
+fn open_staged_mode(
+    path: std::path::PathBuf,
+    buffer: usize,
+    privacy: StagePrivacy,
 ) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
     #[cfg(unix)]
     let destination_permissions = destination_permissions(&path)?;
@@ -2117,9 +2175,13 @@ fn open_staged_with(
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(not(unix))]
-    let _ = private;
+    let _ = privacy;
     #[cfg(unix)]
-    let private = private && destination_permissions.is_some();
+    let private = match privacy {
+        StagePrivacy::Default => false,
+        StagePrivacy::ReplaceOnly => destination_permissions.is_some(),
+        StagePrivacy::Always => true,
+    };
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2186,6 +2248,38 @@ impl StagedWrite {
         &self.path
     }
 
+    /// Refuses a Shapefile's part whose destination was given another mode since it was staged.
+    #[cfg(unix)]
+    fn check_destination_mode(&self) -> Result<()> {
+        if destination_permissions(&self.path)? != self.destination_permissions {
+            return Err(DataError::Format(format!(
+                "{}: permissions changed during Shapefile export. Try the export again",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Gives `file`, this part written owner-only ([`open_staged_with`]), the mode of the one it
+    /// replaces, unless that changed meanwhile. By its handle: in a folder others can write to, its
+    /// name could lead to another file by now. Mounts that can't chmod need no call when it
+    /// already has the mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_destination_mode(&self, file: &std::fs::File) -> Result<()> {
+        #[cfg(unix)]
+        {
+            self.check_destination_mode()?;
+            if let Some(mode) = &self.destination_permissions
+                && file.metadata()?.permissions() != *mode
+            {
+                file.set_permissions(mode.clone())?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+        Ok(())
+    }
+
     /// The synced output after its writer closed. On Windows this is when its last-write
     /// time is available. The destination has not been replaced yet.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2209,13 +2303,31 @@ impl StagedWrite {
             {
                 std::fs::set_permissions(tmp, mode)?;
             }
-            std::fs::rename(tmp, &self.path)?;
+            rename_file(tmp, &self.path)?;
             self.tmp = None;
             (self.reserved, self.folder) = (None, None);
             sync_folder(&self.path);
         }
         Ok(())
     }
+}
+
+/// Installs a staged regular file at `to`. On Windows, renaming a file over an existing directory
+/// fails with `ERROR_ACCESS_DENIED` (`PermissionDenied`); reclassify that case as
+/// [`std::io::ErrorKind::IsADirectory`] so callers do not report it as a permission refusal.
+pub(crate) fn rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let result = std::fs::rename(from, to);
+    #[cfg(windows)]
+    let result = result.map_err(|error| classify_windows_directory_replace_error(error, to));
+    result
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_directory_replace_error(error: std::io::Error, path: &Path) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::PermissionDenied && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return std::io::Error::new(std::io::ErrorKind::IsADirectory, format!("destination is a directory ({error})"));
+    }
+    error
 }
 
 impl Drop for StagedWrite {
@@ -2230,7 +2342,7 @@ impl Drop for StagedWrite {
 /// The file a write to `path` replaces: `path` itself, or, when it is a symbolic link, the file
 /// its chain of links ends at (which need not exist yet). A link's relative target counts from
 /// the link's folder. More than [`MAX_LINKS`] links in a row, as in a loop, is an error.
-pub(crate) fn link_target(path: &Path) -> std::io::Result<std::path::PathBuf> {
+pub fn link_target(path: &Path) -> std::io::Result<std::path::PathBuf> {
     let mut at = path.to_path_buf();
     for _ in 0..=MAX_LINKS {
         match std::fs::symlink_metadata(&at) {
@@ -2380,10 +2492,60 @@ pub fn read_geojson_with_limit(text: &str, name: &str, bytes: usize) -> Result<(
     read_geojson_budget(text, name, Some(bytes))
 }
 
+#[derive(Clone, Copy, Default)]
+struct GeoJsonBudget {
+    paste: Option<usize>,
+    max_limit: Option<usize>,
+}
+
+impl GeoJsonBudget {
+    fn planned(self) -> u64 {
+        let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
+        self.max_limit.map_or(planned, |limit| planned.min(limit as u64))
+    }
+
+    fn limit(self) -> usize {
+        usize::try_from(self.planned()).unwrap_or(usize::MAX).min(self.paste.unwrap_or(usize::MAX))
+    }
+}
+
 fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<(Dataset, ReadReport)> {
-    let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
-    let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
-    let mut scan = CollectionScan { start: text.as_ptr() as usize, limit, paste_budget: budget, ..CollectionScan::default() };
+    read_geojson_impl(text, name, GeoJsonBudget { paste: budget, max_limit: None }, false).map(|(ds, report, _)| (ds, report))
+}
+
+/// Whole imports can give a collection's geometry types separate layers. Retry only when the
+/// ordinary read skipped a GeometryCollection, and retain its loss report when the split exceeds
+/// the budget.
+pub(crate) fn read_geojson_for_import(text: &str, name: &str) -> Result<(Dataset, ReadReport)> {
+    let (ds, report, skipped_collection) = read_geojson_impl(text, name, GeoJsonBudget::default(), false)?;
+    if !skipped_collection {
+        return Ok((ds, report));
+    }
+    drop((ds, report));
+    match read_geojson_collections(text, name) {
+        Err(DataError::Cancelled) => Err(DataError::Cancelled),
+        Err(_) => read_geojson(text, name),
+        read => read,
+    }
+}
+
+/// Reads GeoJSON with multi-member collections preserved and split by geometry type,
+/// without falling back to the single-dataset reader on budget refusal.
+pub(crate) fn read_geojson_collections(text: &str, name: &str) -> Result<(Dataset, ReadReport)> {
+    read_geojson_impl(text, name, GeoJsonBudget::default(), true).map(|(ds, report, _)| (ds, report))
+}
+
+/// [`read_geojson_collections`], further bounded by `limit` bytes of working and decoded memory
+/// (such as a source whole-read budget).
+pub(crate) fn read_geojson_collections_within(text: &str, name: &str, limit: usize) -> Result<(Dataset, ReadReport)> {
+    read_geojson_impl(text, name, GeoJsonBudget { paste: None, max_limit: Some(limit) }, true).map(|(ds, report, _)| (ds, report))
+}
+
+fn read_geojson_impl(text: &str, name: &str, budget: GeoJsonBudget, collections: bool) -> Result<(Dataset, ReadReport, bool)> {
+    let limit = budget.limit();
+    let summary = CollectionSummary { collections, ..Default::default() };
+    let mut scan =
+        CollectionScan { start: text.as_ptr() as usize, limit, summary, paste_budget: budget.paste, ..CollectionScan::default() };
     match stream_features(text, &mut scan) {
         Ok((rest, members)) => match rest.get("type").and_then(Json::as_str) {
             Some("FeatureCollection") => {
@@ -2401,16 +2563,18 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                 }
                 if let DirectGeoJson::Building(columns) = scan.direct {
                     let mut report = geojson_report(scan.summary.skipped, &scan.summary.members);
+                    let skipped_collection = scan.summary.skipped_collection;
                     drop(scan.summary);
                     drop(scan.ranges);
                     let mut ds = Dataset::new(
-                        copy_read_text(name).map_err(|_| geojson_workspace_error(budget))?,
+                        copy_read_text(name).map_err(|_| geojson_workspace_error(budget.paste))?,
                         GeometryType::None,
                         columns.fields,
                     );
                     ds.features = columns.builder.finish();
                     let declared = declared_crs(&rest, &mut report.messages)?;
-                    return settle_geojson(ds, report, declared, columns.zm);
+                    let (ds, report) = settle_geojson(ds, report, declared, columns.zm)?;
+                    return Ok((ds, report, skipped_collection));
                 }
                 let staging = crate::memory::allocation_block(scan.ranges.capacity().saturating_mul(size_of::<(usize, usize)>()));
                 let rows = scan.ranges.into_iter().map(|(start, end)| {
@@ -2418,11 +2582,13 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                         .map(|value| (GeoJsonRow::Raw(value), 0))
                         .ok_or_else(|| DataError::Format("GeoJSON: a feature could not be read a second time".into()))
                 });
-                finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)
+                let skipped_collection = scan.summary.skipped_collection;
+                let (ds, report) = finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)?;
+                Ok((ds, report, skipped_collection))
             }
             Some(_) => {
                 drop(scan);
-                read_geojson_value_budget(Json::Object(rest), name, budget, Some(text))
+                read_geojson_value_budget(Json::Object(rest), name, budget, Some(text), collections)
             }
             None => Err(DataError::Format("GeoJSON: missing \"type\"".into())),
         },
@@ -2515,6 +2681,10 @@ fn legacy_crs(decl: &Json) -> std::result::Result<Option<(Crs, crate::raster::Tr
         return Err("only named coordinate systems are supported".into());
     }
     let name = decl.get("properties").and_then(|p| p.get("name")).and_then(Json::as_str).ok_or("it has no properties.name")?;
+    // A local engineering drawing in metres (#1971), as RustGIS writes it for plugins.
+    if name.trim().eq_ignore_ascii_case("ENGINEERING") {
+        return Ok(Some((Crs::Engineering, Crs::Engineering.transformer()?)));
+    }
     // Only the forms below, anchored (not any text holding "EPSG"), and no other text for
     // `Crs::parse`, which also takes WKT and PROJ strings (and registers a system for them).
     if name.len() > CRS_NAME_MAX || !is_epsg_or_crs84_name(name) {
@@ -3687,6 +3857,44 @@ pub fn geojson_zm_positions(mut g: &Json) -> usize {
     }
 }
 
+/// Decodes a collection without losing members. The JSON tree is already depth-limited, and
+/// the caller has planned for its geometry workspace. Unreadable members refuse the collection.
+fn geojson_collection(row: &Json) -> Result<Option<(Geometry, Vec<Geometry>, [bool; 3])>> {
+    fn visit(g: &Json, depth: usize, by_kind: &mut [Vec<Geometry>; 3], zm: &mut [bool; 3]) -> Result<bool> {
+        crate::progress::check()?;
+        if depth >= 64 {
+            return Ok(false);
+        }
+        if g.get("type").and_then(Json::as_str) == Some("GeometryCollection") {
+            let Some(members) = g.get("geometries").and_then(Json::as_array) else { return Ok(false) };
+            for member in members {
+                if !visit(member, depth + 1, by_kind, zm)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(!members.is_empty());
+        }
+        let Some(geometry) = geometry_from_geojson(g) else { return Ok(false) };
+        if let Some(slot) = crate::source::split::KINDS.iter().position(|kind| *kind == geometry.kind())
+            && let (Some(parts), Some(had_z)) = (by_kind.get_mut(slot), zm.get_mut(slot))
+        {
+            *had_z |= geojson_zm_positions(g) > 0;
+            parts.push(geometry);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    let Some(g) = row.get("geometry") else { return Ok(None) };
+    let mut by_kind = [Vec::new(), Vec::new(), Vec::new()];
+    let mut zm = [false; 3];
+    if !visit(g, 0, &mut by_kind, &mut zm)? {
+        return Ok(None);
+    }
+    let mut geometries = by_kind.into_iter().filter_map(crate::wkb::merge);
+    Ok(geometries.next().map(|first| (first, geometries.collect(), zm)))
+}
+
 /// A feature's geometry: `Ok(None)` for none, `Err` for one that can't be read.
 pub(crate) fn geojson_geometry(f: &Json) -> std::result::Result<Option<Geometry>, ()> {
     match f.get("geometry").filter(|g| !g.is_null()) {
@@ -3827,6 +4035,8 @@ struct CollectionSummary {
     kept: usize,
     skipped: usize,
     members: FeatureMembers,
+    collections: bool,
+    skipped_collection: bool,
 }
 
 impl CollectionSummary {
@@ -3857,7 +4067,18 @@ impl CollectionSummary {
             self.schema.see_checked(key, value, check, paste_budget)?;
         }
         check(self.schema.bytes().saturating_add(geometry_workspace))?;
-        let geometry = geojson_geometry(feature).ok();
+        let geometry = match geojson_geometry(feature) {
+            Ok(geom) => Some(geom),
+            Err(()) => {
+                let collection = feature.pointer("/geometry/type").and_then(Json::as_str) == Some("GeometryCollection");
+                if self.collections && collection {
+                    Some(None)
+                } else {
+                    self.skipped_collection |= collection;
+                    None
+                }
+            }
+        };
         let valid = geometry.is_some();
         self.kept += usize::from(valid);
         self.skipped += usize::from(!valid);
@@ -3938,12 +4159,14 @@ impl CollectionScan {
 
 impl FeatureSink for CollectionScan {
     fn restart(&mut self) {
-        let direct = if self.paste_budget.is_none() { DirectGeoJson::Start } else { DirectGeoJson::Off };
+        let collections = self.summary.collections;
+        let direct = if self.paste_budget.is_none() && !collections { DirectGeoJson::Start } else { DirectGeoJson::Off };
         *self = Self {
             start: self.start,
             limit: self.limit,
             root_bytes: self.root_bytes,
             paste_budget: self.paste_budget,
+            summary: CollectionSummary { collections, ..Default::default() },
             direct,
             ..Self::default()
         };
@@ -4004,13 +4227,12 @@ fn finish_geojson<'a>(
     name: &str,
     root: &Map<String, Json>,
     summary: CollectionSummary,
-    budget: Option<usize>,
+    budget: GeoJsonBudget,
     staging: usize,
     initial_rows: usize,
     rows: impl Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>,
 ) -> Result<(Dataset, ReadReport)> {
-    let CollectionSummary { schema, kept, skipped, members } = summary;
-    let mut report = geojson_report(skipped, &members);
+    let CollectionSummary { schema, kept, mut skipped, members, collections, skipped_collection: _ } = summary;
     let width = schema.order.len();
     // Every feature gets a cell for every field, those it lacks too: many features with
     // properties spread over many fields would take far more than the file. Refused when the
@@ -4019,7 +4241,7 @@ fn finish_geojson<'a>(
     // guards the desktop, and the browser no less than before #2408.
     let cells = (kept as u64).saturating_mul(width as u64);
     let table = cells.saturating_mul(std::mem::size_of::<Value>() as u64);
-    if let Some(budget) = budget {
+    if let Some(budget) = budget.paste {
         let rows = (kept as u64).saturating_mul(std::mem::size_of::<crate::Feature>() as u64);
         let schema = (width as u64).saturating_mul(PASTE_SCHEMA_BYTES_PER_FIELD as u64);
         if table.saturating_add(rows).saturating_add(schema) > budget as u64 {
@@ -4028,9 +4250,9 @@ fn finish_geojson<'a>(
             )));
         }
     }
-    let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
+    let planned = budget.planned();
     let too_large = || {
-        DataError::Format(if let Some(budget) = budget {
+        DataError::Format(if let Some(budget) = budget.paste {
             format!("{name}: the expanded features exceed {budget} bytes of paste preparation; paste fewer features or fields at a time")
         } else {
             format!("{name}: the expanded GeoJSON features exceed the planned memory; use fewer fields or split the file")
@@ -4047,7 +4269,7 @@ fn finish_geojson<'a>(
     }
     let Schema { order, index, .. } = schema;
     drop(index);
-    let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+    let limit = budget.limit();
     let scratch = staging.saturating_add(geojson_object_bytes(root));
     let schema_slots = allocation_block(width.saturating_mul(size_of::<Field>())).saturating_add(allocation_block(name.len()));
     let mut schema_peak = scratch
@@ -4067,9 +4289,9 @@ fn finish_geojson<'a>(
     let mut ds = Dataset::new(copy_read_text(name).map_err(|_| too_large())?, GeometryType::None, fields);
     let mut builder = ReadBuilder::new(&ds.fields);
     let left = limit.checked_sub(scratch.saturating_add(read_schema_bytes(&ds))).ok_or_else(too_large)?;
-    let declared = declared_crs(root, &mut report.messages)?;
-    // Only features kept count toward the heights dropped.
-    let mut zm = 0usize;
+    // Only features kept count toward the heights dropped. Split rows share the input row ID.
+    let (mut zm, mut mixed, mut id) = (0usize, 0usize, 0u64);
+    let mut zm_by_kind = [false; 3];
     for row in rows {
         crate::progress::check()?;
         let (row, staged_rows) = row?;
@@ -4091,17 +4313,63 @@ fn finish_geojson<'a>(
         if builder.held_bytes().saturating_add(geometry_workspace) > conversion {
             return Err(too_large());
         }
-        let Ok(geom) = geojson_geometry(&row) else { continue };
-        let had_z = geom.is_some() && geojson_has_z(&row);
-        let fixed = builder.held_bytes().saturating_add(geom.heap_bytes(&allocation_block));
+        let (geom, others, row_zm) = match geojson_geometry(&row) {
+            Ok(geom) => {
+                let had_z = geom.is_some() && geojson_has_z(&row);
+                let by_kind = crate::source::split::KINDS.map(|kind| had_z && geom.as_ref().is_some_and(|g| g.kind() == kind));
+                (geom, Vec::new(), by_kind)
+            }
+            Err(()) if collections && row.pointer("/geometry/type").and_then(Json::as_str) == Some("GeometryCollection") => {
+                let Some((first, others, by_kind)) = geojson_collection(&row)? else {
+                    // Only a collection retried here still needs to be counted as skipped.
+                    skipped += 1;
+                    continue;
+                };
+                (Some(first), others, by_kind)
+            }
+            Err(()) => continue,
+        };
+        let other_bytes = others.iter().map(|g| g.heap_bytes(&allocation_block)).fold(0usize, usize::saturating_add);
+        let fixed = builder.held_bytes().saturating_add(geom.heap_bytes(&allocation_block)).saturating_add(other_bytes);
         let attrs =
             geojson_attrs(&mut row, &ds.fields, |bytes| if fixed.saturating_add(bytes) > conversion { Err(too_large()) } else { Ok(()) })?;
         drop(row);
-        zm += usize::from(had_z);
-        builder.push_next(geom, attrs, row_limit, too_large)?;
+        id += 1;
+        zm += usize::from(row_zm.into_iter().any(|lost| lost));
+        for (seen, lost) in zm_by_kind.iter_mut().zip(row_zm) {
+            *seen |= lost;
+        }
+        mixed += usize::from(!others.is_empty());
+        if !others.is_empty() {
+            let mut pending = other_bytes.saturating_add(geom.heap_bytes(&allocation_block));
+            let attrs_bytes = attrs.iter().fold(allocation_block(attrs.capacity().saturating_mul(size_of::<Value>())), |n, v| {
+                n.saturating_add(v.heap_bytes(&allocation_block))
+            });
+            for other in others {
+                pending = pending.saturating_sub(other.heap_bytes(&allocation_block));
+                let available = row_limit.checked_sub(pending.saturating_add(attrs_bytes)).ok_or_else(too_large)?;
+                if builder.held_bytes().saturating_add(attrs_bytes) > available {
+                    return Err(too_large());
+                }
+                builder.push(id, Some(other), attrs.clone(), available, too_large)?;
+            }
+        }
+        builder.push(id, geom, attrs, row_limit, too_large)?;
     }
     ds.features = builder.finish();
-    settle_geojson(ds, report, declared, zm)
+    let mut report = geojson_report(skipped, &members);
+    let declared = declared_crs(root, &mut report.messages)?;
+    let (mut ds, mut report) = settle_geojson(ds, report, declared, zm)?;
+    if collections && mixed > 0 {
+        report.split = crate::source::split::split(&mut ds, left).map(|split| split.ok_or_else(too_large))??;
+        for layer in std::iter::once(&mut ds).chain(&mut report.split) {
+            layer.zm_dropped = crate::source::split::KINDS.iter().zip(zm_by_kind).any(|(kind, lost)| *kind == layer.geometry_type && lost);
+        }
+        // Selection and rename use the original object name until the layers are added.
+        ds.name = name.to_string();
+        report.messages.push(crate::source::split::mixed_note(mixed));
+    }
+    Ok((ds, report))
 }
 
 fn geojson_report(skipped: usize, members: &FeatureMembers) -> ReadReport {
@@ -4154,7 +4422,13 @@ fn settle_geojson(
 /// Reads a GeoJSON document already parsed: a FeatureCollection, Feature or bare geometry. Only a
 /// FeatureCollection's `crs` is read (a Feature's or a geometry's isn't part of the legacy text).
 /// `text`, the document's, gives a Feature's keys their order.
-fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, text: Option<&str>) -> Result<(Dataset, ReadReport)> {
+fn read_geojson_value_budget(
+    mut root: Json,
+    name: &str,
+    budget: GeoJsonBudget,
+    text: Option<&str>,
+    collections: bool,
+) -> Result<(Dataset, ReadReport, bool)> {
     let mut feature_text = None;
     let mut top = Map::new();
     let rows = match root.get("type").and_then(Json::as_str) {
@@ -4187,13 +4461,13 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, 
         }
         None => return Err(DataError::Format("GeoJSON: missing \"type\"".into())),
     };
-    let mut summary = CollectionSummary::default();
+    let mut summary = CollectionSummary { collections, ..Default::default() };
     let mut decoded = allocation_block(rows.capacity().saturating_mul(size_of::<Json>()));
     for row in &rows {
         crate::progress::check()?;
         decoded = decoded.saturating_add(geojson_decoded_bytes(row));
     }
-    let limit = usize::try_from(max_bytes().saturating_mul(MEMORY_PER_BYTE)).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+    let limit = budget.limit();
     let fixed = decoded.saturating_add(geojson_object_bytes(&top));
     for row in &rows {
         crate::progress::check()?;
@@ -4201,8 +4475,8 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, 
             row,
             feature_text,
             geojson_geometry_workspace(row),
-            &mut |bytes| check_geojson_limit(limit, fixed.saturating_add(bytes), budget),
-            budget,
+            &mut |bytes| check_geojson_limit(limit, fixed.saturating_add(bytes), budget.paste),
+            budget.paste,
         )?;
     }
     let initial_rows = decoded;
@@ -4210,7 +4484,9 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, 
         decoded = decoded.saturating_sub(geojson_decoded_bytes(&row));
         Ok((GeoJsonRow::Parsed(row), decoded))
     });
-    finish_geojson(name, &top, summary, budget, 0, initial_rows, rows)
+    let skipped_collection = summary.skipped_collection;
+    let (ds, report) = finish_geojson(name, &top, summary, budget, 0, initial_rows, rows)?;
+    Ok((ds, report, skipped_collection))
 }
 
 fn json_type(v: &Json) -> Option<FieldType> {
@@ -4285,7 +4561,10 @@ pub fn to_geojson_text(ds: &Dataset) -> Result<String> {
 /// bytes at a time. The features are written as they are walked, so a sink that refuses a write
 /// ([`crate::capped::Limit::file`]) stops it there.
 pub fn write_geojson(ds: &Dataset, out: &mut (impl std::io::Write + ?Sized)) -> Result<()> {
-    write_geojson_of(ds, Walk::held(ds).rows(None), false, out)
+    // A local engineering drawing's coordinates, its own metres, are named so, as
+    // [`read_geojson`] reads them back (#1971).
+    let crs = (ds.coord_crs() == crate::raster::Crs::Engineering).then_some("ENGINEERING");
+    write_geojson_of(ds, Walk::held(ds).rows(None), false, crs, out)
 }
 
 /// [`write_geojson`] for the copy of `ds` in longitude/latitude
@@ -4305,18 +4584,20 @@ fn geojson_in_lonlat(ds: &Dataset, items: bool, out: &mut (impl std::io::Write +
     let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
     crate::progress::check()?;
     let tally = Cell::default();
-    write_geojson_of(ds, Walk::in_lonlat(ds, &to).rows(Some(&tally)), items, out)?;
+    write_geojson_of(ds, Walk::in_lonlat(ds, &to).rows(Some(&tally)), items, None, out)?;
     Ok(tally.get().unplaced)
 }
 
-/// `ds`'s collection of `rows`; with `items`, saying how many it returns.
+/// `ds`'s collection of `rows`; with `items`, saying how many it returns, and with `crs`, a legacy
+/// `crs` member naming that system.
 fn write_geojson_of<'a>(
     ds: &Dataset,
     rows: impl Iterator<Item = Row<'a>>,
     items: bool,
+    crs: Option<&str>,
     out: &mut (impl std::io::Write + ?Sized),
 ) -> Result<()> {
-    let mut writer = GeoJsonWriter::new(std::io::BufWriter::new(out), &ds.name, &ds.fields)?;
+    let mut writer = GeoJsonWriter::with_crs(std::io::BufWriter::new(out), &ds.name, crs, &ds.fields)?;
     for row in rows {
         writer.write_row(&row)?;
     }
@@ -4393,19 +4674,19 @@ impl Serialize for Properties<'_> {
 }
 
 /// An attribute value as a GeoJSON property: what [`Value::to_json`] gives, its text not copied.
-struct Property<'a>(&'a Value);
+struct Property<'a>(ValueRef<'a>);
 
 impl Serialize for Property<'_> {
     /// A date or date-time is written as its text.
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         match self.0 {
-            Value::Null => s.serialize_unit(),
-            Value::Int(i) => s.serialize_i64(*i),
+            ValueRef::Null => s.serialize_unit(),
+            ValueRef::Int(i) => s.serialize_i64(i),
             // JSON writes a number that isn't finite as null.
-            Value::Float(f) => s.serialize_f64(*f),
-            Value::Text(t) => s.serialize_str(t),
-            Value::Bool(b) => s.serialize_bool(*b),
-            v @ (Value::Date(_) | Value::DateTime(_)) => s.collect_str(v),
+            ValueRef::Float(f) => s.serialize_f64(f),
+            ValueRef::Text(t) => s.serialize_str(t),
+            ValueRef::Bool(b) => s.serialize_bool(b),
+            v @ (ValueRef::Date(_) | ValueRef::DateTime(_)) => s.collect_str(&v),
         }
     }
 }
@@ -4428,9 +4709,19 @@ pub(crate) struct GeoJsonWriter<'a, W: std::io::Write> {
 
 impl<'a, W: std::io::Write> GeoJsonWriter<'a, W> {
     /// Starts the collection named `name`, its features' attributes named by `fields`.
-    pub(crate) fn new(mut out: W, name: &str, fields: &'a [Field]) -> Result<Self> {
+    pub(crate) fn new(out: W, name: &str, fields: &'a [Field]) -> Result<Self> {
+        Self::with_crs(out, name, None, fields)
+    }
+
+    /// [`GeoJsonWriter::new`], with a legacy `crs` member naming `crs` when given.
+    fn with_crs(mut out: W, name: &str, crs: Option<&str>, fields: &'a [Field]) -> Result<Self> {
         out.write_all(br#"{"type":"FeatureCollection","name":"#)?;
         serde_json::to_writer(&mut out, name).map_err(geojson_write_error)?;
+        if let Some(crs) = crs {
+            out.write_all(br#","crs":{"type":"name","properties":{"name":"#)?;
+            serde_json::to_writer(&mut out, crs).map_err(geojson_write_error)?;
+            out.write_all(b"}}")?;
+        }
         out.write_all(br#","features":["#)?;
         Ok(GeoJsonWriter { out, names: geojson_names(fields), first: true })
     }
@@ -4607,7 +4898,7 @@ const LAT_WORLD: &[&str] = &[
 const X_NAMES: &[&str] = &["easting", "point_x", "xcoord", "x_coord"];
 const Y_NAMES: &[&str] = &["northing", "point_y", "ycoord", "y_coord"];
 /// Columns that may hold WKT geometry.
-const WKT_NAMES: &[&str] = &["wkt", "geometry", "geom", "the_geom", "wkb_geometry", "shape", "ewkt"];
+const WKT_NAMES: &[&str] = &["wkt", "wkt_geom", "geometry", "geom", "the_geom", "wkb_geometry", "shape", "ewkt"];
 
 /// How to read a delimited text file; everything left out is found from the file.
 #[derive(Clone, Debug, Default)]
@@ -6343,7 +6634,7 @@ pub(crate) fn type_text_columns_keeping(ds: &mut Dataset, keep: impl Fn(usize, &
             continue;
         }
         let ty = text_type(ds.features.rows().filter_map(|f| match f.get(i) {
-            Some(Value::Text(t)) => Some(t.as_str()),
+            Some(ValueRef::Text(t)) => Some(t),
             _ => None,
         }));
         if ty == FieldType::Text {
@@ -6407,9 +6698,9 @@ pub(crate) fn csv_needs_guard(text: &str) -> bool {
 
 /// What goes before a cell's file text, an apostrophe when the spreadsheet guard applies, and
 /// that text.
-pub(crate) fn csv_cell(v: &Value) -> (&'static str, Cow<'_, str>) {
+pub(crate) fn csv_cell(v: ValueRef<'_>) -> (&'static str, Cow<'_, str>) {
     let guard = match v {
-        Value::Text(t) if csv_needs_guard(t) => "'",
+        ValueRef::Text(t) if csv_needs_guard(t) => "'",
         _ => "",
     };
     (guard, v.file_text())
@@ -7613,22 +7904,14 @@ fn charge_retained_with<'a>(layers: impl IntoIterator<Item = &'a Dataset>, extra
     Ok(())
 }
 
-/// What a layer read whole keeps, for [`charge_retained`].
+/// What a layer read whole keeps, for [`charge_retained`]: each value as it is kept, so a number
+/// kept typed counts its 8 bytes.
 fn retained_cost(ds: &Dataset) -> usize {
     let fields = ds.fields.iter().fold(0usize, |sum, f| sum.saturating_add(std::mem::size_of::<Field>()).saturating_add(f.name.capacity()));
     ds.features.rows().fold(fields.saturating_mul(2), |sum, f| {
         let coords = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(std::mem::size_of::<crate::Coord>()));
-        let row = f.values().fold(
-            std::mem::size_of::<crate::Feature>()
-                .saturating_add(coords)
-                .saturating_add(f.values().len().saturating_mul(std::mem::size_of::<Value>())),
-            |row, value| {
-                row.saturating_add(match value {
-                    Value::Text(s) => s.capacity(),
-                    _ => 0,
-                })
-            },
-        );
+        let row = (0..f.values().len())
+            .fold(std::mem::size_of::<crate::Feature>().saturating_add(coords), |row, i| row.saturating_add(f.kept_bytes(i)));
         sum.saturating_add(row.saturating_mul(2))
     })
 }
@@ -7781,7 +8064,7 @@ fn read_dbf(
     ds.features = builder.finish();
     report.messages.extend(deleted_records_note(name, left_out, false));
     dbf_notices(&ds, &mut report, &counts);
-    integral_numeric_to_integer(&mut ds, &decimals);
+    integral_numeric_to_integer(&mut ds, &decimals, Some(*budget));
     match report.skipped {
         0 => {}
         1 => report.messages.push(crate::loss::Note::loss(
@@ -8235,7 +8518,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     if ds.geometry_type == GeometryType::None {
         ds.geometry_type = if not_numbers > 0 && source_kind != GeometryType::None { source_kind } else { header_kind };
     }
-    integral_numeric_to_integer(&mut ds, &decimals);
+    integral_numeric_to_integer(&mut ds, &decimals, None);
     // Held in its own system when it has one RustGIS converts; only coordinates read as
     // longitude/latitude are checked for being so.
     if let Some(c) = ds.crs.filter(|_| to_lonlat.is_some()) {
@@ -8314,8 +8597,9 @@ pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Resul
 
 /// A dBASE Numeric column with no decimals declared whose values are all whole numbers
 /// within ±9.0e15 is read as Integer. A column with decimals declared (decimals > 0)
-/// remains Double.
-fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
+/// remains Double. The values changed are typed again within `scratch` bytes (if given): what the
+/// read has left.
+fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8], scratch: Option<usize>) {
     const LIMIT: f64 = 9.0e15;
     for fi in 0..ds.fields.len() {
         if ds.fields.get(fi).map(|f| f.ty) != Some(FieldType::Double) {
@@ -8326,10 +8610,10 @@ fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
             continue;
         }
         let whole = ds.features.rows().all(|f| match f.get(fi) {
-            Some(Value::Float(v)) => v.fract() == 0.0 && v.abs() < LIMIT,
+            Some(ValueRef::Float(v)) => v.fract() == 0.0 && v.abs() < LIMIT,
             _ => true,
         });
-        let any = ds.features.rows().any(|f| matches!(f.get(fi), Some(Value::Float(_))));
+        let any = ds.features.rows().any(|f| matches!(f.get(fi), Some(ValueRef::Float(_))));
         if !whole || !any {
             continue;
         }
@@ -8337,7 +8621,7 @@ fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
             f.ty = FieldType::Integer;
         }
         ds.features
-            .try_each_value_mut(fi, |_, v| {
+            .try_each_value_mut_within(fi, scratch, |_, v| {
                 if let Value::Float(x) = *v {
                     *v = Value::Int(x as i64);
                 }
@@ -8350,11 +8634,10 @@ fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
 /// WGS 84 as ESRI WKT, for a Shapefile's `.prj`.
 pub(crate) const WGS84_PRJ: &str = "GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]";
 
-/// The longest prefix of `s` whose text takes at most `max` bytes in `encoding`, cut at a
+/// The longest prefix of `s` whose text takes at most `max` bytes in `encoder`'s code page, cut at a
 /// character boundary: what a `.dbf` in that code page holds of it.
-fn cut_encoded<'a>(s: &'a str, max: usize, encoding: &crate::dbf::DbfEncoding) -> &'a str {
+fn cut_encoded<'a>(s: &'a str, max: usize, encoder: &shapefile::dbase::encoding::DynEncoding) -> &'a str {
     use shapefile::dbase::encoding::Encoding;
-    let encoder = encoding.decoder();
     let fits = |t: &str| encoder.encode(t).map_or(t.len(), |b| b.len()) <= max;
     if fits(s) {
         return s;
@@ -8525,12 +8808,13 @@ pub fn dates_as_text_note(fields: &[Field], target: &str) -> Option<String> {
 /// Counts, for each field, the date-times at an offset other than UTC's (`+02:00`), which a
 /// GeoPackage holds in UTC: the moment is kept, the offset it was shown at isn't.
 pub fn offset_dates<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field]) -> Vec<usize> {
-    let offset = |v: &Value| matches!(v, Value::DateTime(t) if t.offset().is_some_and(|o| o != 0));
+    let offset = |v: ValueRef<'_>| matches!(v, ValueRef::DateTime(t) if t.offset().is_some_and(|o| o != 0));
     let mut counts = vec![0usize; fields.len()];
     for f in features {
         for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
             // Text in a date field that reads as a date is written as that date (as a read takes it).
-            let text = matches!(v, Value::Text(t) if field.ty.is_temporal() && offset(&Value::parse_stored_counted(t, field.ty).0));
+            let text =
+                matches!(v, ValueRef::Text(t) if field.ty.is_temporal() && offset(Value::parse_stored_counted(t, field.ty).0.view()));
             if offset(v) || text {
                 *n += 1;
             }
@@ -8542,17 +8826,17 @@ pub fn offset_dates<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, f
 /// Whether a value written to a date field of type `ty` has digits past the millisecond, which a
 /// GeoPackage's DATETIME doesn't keep (text that reads as a date-time counts as that, digits past
 /// the microsecond included).
-pub(crate) fn past_millisecond(v: &Value, ty: FieldType) -> bool {
+pub(crate) fn past_millisecond(v: ValueRef<'_>, ty: FieldType) -> bool {
     // A moment in a date field is written as it is, and reads as null ([`text_in_dates`] counts
     // it); in any other field a date-time is written to the millisecond.
     if ty == FieldType::Date {
         return false;
     }
-    let fine = |v: &Value| matches!(v, Value::DateTime(t) if t.micros().rem_euclid(1000) != 0);
+    let fine = |v: ValueRef<'_>| matches!(v, ValueRef::DateTime(t) if t.micros().rem_euclid(1000) != 0);
     fine(v)
-        || matches!(v, Value::Text(t) if ty.is_temporal() && {
+        || matches!(v, ValueRef::Text(t) if ty.is_temporal() && {
             let (d, cut) = Value::parse_stored_counted(t, ty);
-            cut || fine(&d)
+            cut || fine(d.view())
         })
 }
 
@@ -8638,9 +8922,9 @@ pub fn text_in_dates<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, 
     let mut counts = vec![0usize; fields.len()];
     for f in features {
         for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
-            let text = matches!(v, Value::Text(t) if !v.asks_null() && Value::parse_stored_counted(t, field.ty).0.is_null());
-            let moment = field.ty == FieldType::Date && matches!(v, Value::DateTime(t) if !t.is_date());
-            let other = matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_));
+            let text = matches!(v, ValueRef::Text(t) if !v.asks_null() && Value::parse_stored_counted(t, field.ty).0.is_null());
+            let moment = field.ty == FieldType::Date && matches!(v, ValueRef::DateTime(t) if !t.is_date());
+            let other = matches!(v, ValueRef::Int(_) | ValueRef::Float(_) | ValueRef::Bool(_));
             if field.ty.is_temporal() && (text || moment || other) {
                 *n += 1;
             }
@@ -8803,16 +9087,8 @@ fn count_dbf_losses(row: crate::RowRef<'_>, fields: &[Field], decimals: &[usize]
             FieldType::Date if !value.asks_null() && dbf_date(value).is_none() => loss.empty += 1,
             FieldType::Integer | FieldType::Double => {
                 let d = decimals.get(k).copied().unwrap_or(0);
-                match dbf_number(value, field.ty, d, if field.ty == FieldType::Integer { 18 } else { 24 }) {
-                    None => loss.empty += 1,
-                    Some(number) => {
-                        // The writer uses fixed decimal text, including ties rounded to even.
-                        let written = format!("{number:.d$}").parse::<f64>().ok();
-                        if written != value.as_f64() {
-                            loss.rounded += 1;
-                        }
-                    }
-                }
+                let width = if field.ty == FieldType::Integer { 18 } else { 24 };
+                shapefile_encode::count_dbf_number_loss(value, field.ty, d, width, loss);
             }
             FieldType::Boolean if dbf_boolean(value).is_none() => loss.empty += 1,
             _ => {}
@@ -8921,7 +9197,7 @@ fn shapefile_decimals(ds: &Dataset, check: fn() -> Result<()>) -> Result<Vec<usi
             continue;
         }
         for (k, max) in &mut maxima {
-            if let Some(v) = row.values().nth(*k).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            if let Some(v) = row.values().nth(*k).and_then(ValueRef::as_f64).filter(|v| v.is_finite()) {
                 *max = max.max(v.abs());
             }
         }
@@ -8943,11 +9219,11 @@ fn dbf_decimals(max: f64) -> usize {
 /// The number a `.dbf` numeric field of type `ty` with `d` decimals holds for `v`: none for a
 /// value that isn't a number, or one rejected by the selected column's `width` and precision.
 /// Rejected numbers are left empty rather than cut short.
-fn dbf_number(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<f64> {
+fn dbf_number(v: ValueRef<'_>, ty: FieldType, d: usize, width: usize) -> Option<f64> {
     let x = v.as_f64().filter(|x| {
         // A whole number past 2^53 would be held only rounded (dBase's decimal text goes through
         // f64), and one too small for the field's decimals would read 0.
-        let exact = !(matches!(v, Value::Int(i) if i.unsigned_abs() > 1 << 53)
+        let exact = !(matches!(v, ValueRef::Int(i) if i.unsigned_abs() > 1 << 53)
             || ty == FieldType::Double && *x != 0.0 && x.abs() < 0.5 * 10f64.powi(-(d as i32)));
         exact && format!("{x:.d$}").len() <= width
     })?;
@@ -8960,8 +9236,8 @@ fn dbf_number(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<f64> {
 /// `None` when the fixed-point text holds it, when the exponent text doesn't fit or doesn't read
 /// back as `v`, or when `v` is a whole number (`Value::Int`) past 2^53, which it would hold only
 /// rounded.
-fn dbf_float_exponent(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<String> {
-    if matches!(v, Value::Int(i) if i.unsigned_abs() > 1 << 53) {
+fn dbf_float_exponent(v: ValueRef<'_>, ty: FieldType, d: usize, width: usize) -> Option<String> {
+    if matches!(v, ValueRef::Int(i) if i.unsigned_abs() > 1 << 53) {
         return None;
     }
     let x = v.as_f64().filter(|x| matches!(ty, FieldType::Double | FieldType::Integer) && x.is_finite())?;
@@ -8979,11 +9255,11 @@ fn dbf_float_exponent(v: &Value, ty: FieldType, d: usize, width: usize) -> Optio
 
 /// The day a `.dbf` date field holds for `v`: a date, a date-time at midnight without a zone, or
 /// text that is one. Anything else is left empty.
-fn dbf_date(v: &Value) -> Option<crate::date::Date> {
+fn dbf_date(v: ValueRef<'_>) -> Option<crate::date::Date> {
     match v {
-        Value::Date(d) => Some(*d),
-        Value::DateTime(t) if t.is_date() => Some(t.date()),
-        Value::Text(t) => match Value::parse_stored(t, FieldType::Date) {
+        ValueRef::Date(d) => Some(d),
+        ValueRef::DateTime(t) if t.is_date() => Some(t.date()),
+        ValueRef::Text(t) => match Value::parse_stored(t, FieldType::Date) {
             Value::Date(d) => Some(d),
             _ => None,
         },
@@ -8992,10 +9268,10 @@ fn dbf_date(v: &Value) -> Option<crate::date::Date> {
 }
 
 /// The Boolean values the dBase writer accepts; an incompatible value is left empty.
-fn dbf_boolean(value: &Value) -> Option<bool> {
+fn dbf_boolean(value: ValueRef<'_>) -> Option<bool> {
     match value {
-        Value::Bool(b) => Some(*b),
-        Value::Int(i) => Some(*i != 0),
+        ValueRef::Bool(b) => Some(b),
+        ValueRef::Int(i) => Some(i != 0),
         _ => None,
     }
 }
@@ -9063,7 +9339,7 @@ impl CsvLosses {
     /// Adds `feature`'s losses, its point written where `place` puts it.
     fn count(&mut self, feature: &Row<'_>, gt: GeometryType, place: &dyn Fn(Coord) -> Option<Coord>) {
         for (count, value) in self.guarded.iter_mut().zip(feature.values()) {
-            *count += usize::from(matches!(value, Value::Text(text) if csv_needs_guard(text)));
+            *count += usize::from(matches!(value, ValueRef::Text(text) if csv_needs_guard(text)));
         }
         let geometry = feature.geometry.as_deref();
         let point = if self.points { geometry.and_then(Geometry::label_point) } else { None };
@@ -9372,33 +9648,21 @@ impl TextLosses {
                         column.add(text);
                     }
                 }
-                let Value::Text(s) = v else { continue };
+                let ValueRef::Text(s) = v else { continue };
                 // A value is counted once, however many copies of it are written (a KML name
                 // field's extended data, a GPX multipoint's waypoints): by its first copy, the
                 // name, whose loss is never less than the extended data's.
                 if let Some(read) = reads.first() {
-                    // dBase keeps only the text before a NUL in the 254 bytes a Character column
-                    // keeps: counted apart, and what's kept then loses its trailing spaces as
-                    // other text does; a blank one, read as null, the NUL's notice says (#2415).
-                    let mut s = s.as_str();
-                    if *read == TextRead::Dbf
-                        && let Some(at) = s.bytes().take(254).position(|b| b == 0)
-                    {
-                        loss.nul += 1;
-                        s = s.get(..at).unwrap_or_default();
-                        if s.trim_end_matches(' ').is_empty() {
-                            continue;
-                        }
+                    if *read == TextRead::Dbf {
+                        shapefile_encode::count_dbf_text_loss(s, loss);
+                        continue;
                     }
                     let trimmed = s.trim();
                     let count = match read {
                         TextRead::Cell if s.is_empty() => &mut loss.blank,
-                        TextRead::Cell | TextRead::Dbf if Value::is_null_marker(s) => &mut loss.markers,
+                        TextRead::Cell if Value::is_null_marker(s) => &mut loss.markers,
                         TextRead::Cell if s.strip_prefix('\'').is_some_and(|rest| rest.starts_with(FORMULA_START)) => &mut loss.apostrophe,
                         TextRead::Cell if trimmed.is_empty() => &mut loss.blank_in_numbers,
-                        // A Character column; text cut to 254 bytes is said as cut.
-                        TextRead::Dbf if s.len() <= 254 && s.trim_end_matches(' ').is_empty() => &mut loss.blank,
-                        TextRead::Dbf if s.len() <= 254 && s.ends_with(' ') => &mut loss.padded,
                         TextRead::Name if trimmed.is_empty() => &mut loss.blank,
                         TextRead::Name if trimmed.len() < s.len() => &mut loss.name_padded,
                         TextRead::Data if s.is_empty() => &mut loss.blank_in_numbers,
@@ -10099,7 +10363,7 @@ fn kept_column(ds: &Dataset, k: usize, name: &str, style: &DbfStyle, new: Spec) 
     let kept = Spec { ty, len: was.len, decimals: was.decimals };
     let encoding = style.encoding.decoder();
     // Bytes of a value's text in the file's code page.
-    let encoded_len = |v: &Value| {
+    let encoded_len = |v: ValueRef<'_>| {
         use shapefile::dbase::encoding::Encoding;
         let text = v.to_string();
         encoding.encode(&text).map_or(text.len(), |b| b.len())
@@ -10113,7 +10377,8 @@ fn kept_column(ds: &Dataset, k: usize, name: &str, style: &DbfStyle, new: Spec) 
                 text.len() <= usize::from(was.len) && text.parse::<f64>().ok() == v.as_f64()
             }) || ty == b'F' && dbf_float_exponent(v, field.ty, d, usize::from(was.len)).is_some()
         }),
-        (FieldType::Boolean, b'L') | (FieldType::Date, b'D') => true,
+        // A width these kinds don't have isn't kept: the header gives their own.
+        (FieldType::Boolean, b'L') | (FieldType::Date, b'D') => return (new, None),
         (FieldType::Text | FieldType::DateTime, b'C') => values().all(|v| encoded_len(v) <= usize::from(was.len)),
         // Another kind of field now: say how its physical column changes too.
         _ => return (new, Some(format!("'{}' {kept} to {new}", dbf_notice_name(&field.name)))),
@@ -10151,6 +10416,9 @@ fn shapefile_parts_within(
     style: Option<&DbfStyle>,
     limit: &Limit,
 ) -> Result<(Vec<(&'static str, Vec<u8>)>, usize, Vec<String>)> {
+    use shapefile_encode as encode;
+    use std::io::Write as _;
+
     let names = dbf_names(&ds.fields);
     let decimals = shapefile_decimals(ds, crate::progress::check)?;
     let mut widened = Vec::new();
@@ -10168,92 +10436,64 @@ fn shapefile_parts_within(
             }
         })
         .collect();
-    let table = shapefile_table(&names, &specs, style)?;
+    let layout = encode::DbfLayout::new(&ds.fields, &specs);
+    let encoding = style.map(|s| s.encoding.decoder());
     // The room the `.shp` and `.shx` hold of the limit, asked while the writer has them.
     let (shp_room, shx_room) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (mut shp, mut shx, mut dbf) = (limit.watched_buffer(&shp_room), limit.watched_buffer(&shx_room), limit.buffer());
-    let mut left_out = 0;
-    let mut written = 0;
-    {
-        let mut shapes = shapefile::ShapeWriter::with_shx(&mut shp, &mut shx);
-        let mut table = table.build_with_dest(&mut dbf);
-        let multi_points = ds.features.rows().any(|f| matches!(f.geometry(), Some(Geometry::MultiPoint(_))));
-        // What the `.shp` and `.shx` come to with each shape: their headers, then the records.
-        let (mut shp_bytes, mut shx_bytes) = (SHAPEFILE_HEADER, SHAPEFILE_HEADER);
-        for f in &ds.features {
-            crate::progress::step(1)?;
-            // A shape is copied to be written: one whose record can't fit beside what the three
-            // files hold is refused first.
-            if limit.bounded()
-                && let Some(g) = f.geometry()
-                && let Some(bytes) = shapefile_record_bytes(g, ds.geometry_type, multi_points)
-            {
-                shp_bytes = shp_bytes.saturating_add(bytes);
-                shx_bytes = shx_bytes.saturating_add(SHX_RECORD);
-                // Only what passes the room the `.shp` and `.shx` already hold is more to hold.
-                let more = |bytes: usize, room: &AtomicUsize| bytes.saturating_sub(room.load(std::sync::atomic::Ordering::Relaxed));
-                limit.fits_more(more(shp_bytes, &shp_room).saturating_add(more(shx_bytes, &shx_room)))?;
-            }
-            if write_shape(&mut shapes, f.geometry(), ds.geometry_type, multi_points)? {
-                let record = shapefile_record(f, &ds.fields, &names, &specs, style);
-                table.write_record(&record).map_err(shapefile_error)?;
-                written += 1;
-            } else {
-                left_out += 1;
-            }
+    // Their headers are filled in once the records are written.
+    shp.write_all(&[0; SHAPEFILE_HEADER])?;
+    shx.write_all(&[0; SHAPEFILE_HEADER])?;
+    dbf.write_all(&encode::dbf_header(&names, &specs, style)?)?;
+    let multi_points = ds.features.rows().any(|f| matches!(f.geometry(), Some(Geometry::MultiPoint(_))));
+    let (mut left_out, mut written, mut bounds) = (0, 0, encode::ShpBox::EMPTY);
+    // What the `.shp` and `.shx` come to with each shape: their headers, then the records.
+    let (mut shp_bytes, mut shx_bytes) = (SHAPEFILE_HEADER, SHAPEFILE_HEADER);
+    let (mut shape, mut record) = (Vec::new(), Vec::new());
+    for f in &ds.features {
+        crate::progress::step(1)?;
+        // A shape is copied to be written: one whose record can't fit beside what the three
+        // files hold is refused first.
+        if limit.bounded()
+            && let Some(g) = f.geometry()
+            && let Some(bytes) = shapefile_record_bytes(g, ds.geometry_type, multi_points)
+        {
+            // Only what passes the room the `.shp` and `.shx` already hold is more to hold.
+            let more = |bytes: usize, room: &AtomicUsize| bytes.saturating_sub(room.load(std::sync::atomic::Ordering::Relaxed));
+            let (shp_after, shx_after) = (shp_bytes.saturating_add(bytes), shx_bytes.saturating_add(SHX_RECORD));
+            limit.fits_more(more(shp_after, &shp_room).saturating_add(more(shx_after, &shx_room)))?;
         }
-        check_shapes_written(written, ds.geometry_type)?;
-        shapes.finalize().map_err(shapefile_error)?;
-        table.finalize().map_err(shapefile_error)?;
+        shape.clear();
+        let Some(encoded) = encode::encode_shape(&mut shape, f.geometry(), ds.geometry_type, multi_points)? else {
+            left_out += 1;
+            continue;
+        };
+        written += 1;
+        encode::number_record(&mut shape, 0, written)?;
+        shx.write_all(&encode::words(shp_bytes as u64)?.to_be_bytes())?;
+        shx.write_all(&encoded.words.to_be_bytes())?;
+        shp.write_all(&shape)?;
+        shp_bytes = shp_bytes.saturating_add(shape.len());
+        shx_bytes = shx_bytes.saturating_add(SHX_RECORD);
+        bounds.add_box(encoded.bounds);
+        record.clear();
+        encode::encode_dbf_record(&mut record, f, &layout, encoding.as_ref(), None)?;
+        dbf.write_all(&record)?;
+    }
+    check_shapes_written(written, ds.geometry_type)?;
+    dbf.write_all(&[encode::DBF_EOF])?;
+    let (mut shp, mut shx, mut dbf) = (shp.into_inner(), shx.into_inner(), dbf.into_inner());
+    let shape_type = encode::shape_type_code(ds.geometry_type, multi_points);
+    for (file, bytes) in [(&mut shp, shp_bytes), (&mut shx, shx_bytes)] {
+        if let Some(header) = file.get_mut(..SHAPEFILE_HEADER) {
+            header.copy_from_slice(&encode::shp_header(shape_type, bytes as u64, bounds)?);
+        }
+    }
+    if let Some(count) = dbf.get_mut(encode::DBF_COUNT_AT..encode::DBF_COUNT_AT + 4) {
+        count.copy_from_slice(&encode::dbf_count(written)?);
     }
     let prj = shapefile_prj(crs);
-    let mut dbf = dbf.into_inner();
-    if let Some(style) = style {
-        // The file's language driver, whatever `dbase` takes the encoding for, and its float
-        // columns marked `F` again.
-        if let Some(b) = dbf.get_mut(29) {
-            *b = style.ldid;
-        }
-        for (k, spec) in specs.iter().enumerate() {
-            if spec.ty == b'F'
-                && let Some(b) = dbf.get_mut(32 + k * 32 + 11)
-            {
-                *b = b'F';
-            }
-        }
-    }
-    if specs.iter().any(|spec| spec.ty == b'F') {
-        // A number a kept float column holds only in exponent notation, which `dbase` doesn't
-        // write, goes into its cell now, right-aligned as numbers are: after the header, its
-        // record's deletion flag and the columns before it. The records are the features
-        // `write_shape` kept, counted again rather than held, so nothing is kept per cell.
-        let le16 = |at: usize| dbf.get(at..at + 2).and_then(|b| <[u8; 2]>::try_from(b).ok()).map(|b| usize::from(u16::from_le_bytes(b)));
-        let (Some(header), Some(stride)) = (le16(8), le16(10)) else {
-            return Err(shapefile_error("the written table has no header"));
-        };
-        let starts: Vec<usize> = specs
-            .iter()
-            .scan(1usize, |at, spec| {
-                let start = *at;
-                *at += usize::from(spec.len);
-                Some(start)
-            })
-            .collect();
-        let kept = ds.features.rows().filter(|f| shapefile_keeps(f.geometry(), ds.geometry_type));
-        for (record, f) in kept.enumerate() {
-            crate::progress::check()?;
-            for (k, (field, spec)) in ds.fields.iter().zip(&specs).enumerate().filter(|(_, (_, spec))| spec.ty == b'F') {
-                let (d, width) = (usize::from(spec.decimals), usize::from(spec.len));
-                let Some(text) = dbf_float_exponent(f.value(k), field.ty, d, width) else { continue };
-                // `dbase` left this cell empty: one missed would publish a blank number.
-                let start = starts.get(k).copied().ok_or_else(|| shapefile_error("a number's column is missing from the written table"))?;
-                let at = header + record * stride + start;
-                let cell = dbf.get_mut(at..at + width).ok_or_else(|| shapefile_error("a number's cell is past the written table"))?;
-                cell.copy_from_slice(format!("{text:>width$}").as_bytes());
-            }
-        }
-    }
-    let mut parts = vec![("shp", shp.into_inner()), ("shx", shx.into_inner()), ("dbf", dbf)];
+    let mut parts = vec![("shp", shp), ("shx", shx), ("dbf", dbf)];
     parts.extend(prj.map(|p| ("prj", p.into_bytes())));
     parts.push(("cpg", b"UTF-8".to_vec()));
     Ok((parts, left_out, widened))
@@ -10295,97 +10535,6 @@ fn shapefile_table(names: &[String], specs: &[Spec], style: Option<&DbfStyle>) -
         };
     }
     Ok(table)
-}
-
-fn shapefile_record(
-    r: crate::RowRef<'_>,
-    fields: &[Field],
-    names: &[String],
-    specs: &[Spec],
-    style: Option<&DbfStyle>,
-) -> shapefile::dbase::Record {
-    use shapefile::dbase::{FieldValue, Record};
-    let mut rec = Record::default();
-    for (k, (f, n)) in fields.iter().zip(names).enumerate() {
-        let v = r.value(k);
-        let decimals = specs.get(k).map_or(0, |s| usize::from(s.decimals));
-        let width = specs.get(k).map_or(0, |s| usize::from(s.len));
-        let value = match f.ty {
-            FieldType::Integer | FieldType::Double => FieldValue::Numeric(dbf_number(v, f.ty, decimals, width)),
-            FieldType::Boolean => FieldValue::Logical(dbf_boolean(v)),
-            FieldType::Date => FieldValue::Date(dbf_date(v).and_then(|d| {
-                let (y, m, d) = d.ymd();
-                shapefile::dbase::Date::new(u32::try_from(d).ok()?, u32::try_from(m).ok()?, u32::try_from(y).ok()?).ok()
-            })),
-            FieldType::Text | FieldType::DateTime => FieldValue::Character((!v.is_null()).then(|| match style {
-                Some(style) => cut_encoded(&v.shown_text(), 254, &style.encoding).to_string(),
-                None => cut(&v.shown_text(), 254).to_string(),
-            })),
-        };
-        rec.insert(n.clone(), value);
-    }
-    rec
-}
-
-fn write_shape(
-    writer: &mut shapefile::ShapeWriter<impl std::io::Write + std::io::Seek>,
-    geometry: Option<&Geometry>,
-    gt: GeometryType,
-    multi_points: bool,
-) -> Result<bool> {
-    let pt = |c: &Coord| shapefile::Point::new(c.x, c.y);
-    let finite = |c: &&Coord| c.x.is_finite() && c.y.is_finite();
-    let written = match (geometry, gt) {
-        (Some(Geometry::Point(c)), GeometryType::Point) if !multi_points && finite(&c) => {
-            writer.write_shape(&pt(c)).map_err(shapefile_error)?;
-            true
-        }
-        (Some(g @ (Geometry::Point(_) | Geometry::MultiPoint(_))), GeometryType::Point) => {
-            let mut pts = Vec::new();
-            // The finite ones alone, whose record the limit has been checked for.
-            g.for_each_coord(|c| {
-                if finite(&&c) {
-                    pts.push(pt(&c));
-                }
-            });
-            if pts.is_empty() {
-                false
-            } else {
-                writer.write_shape(&shapefile::Multipoint::new(pts)).map_err(shapefile_error)?;
-                true
-            }
-        }
-        (Some(Geometry::Line(parts)), GeometryType::Polyline) => {
-            let parts: Vec<Vec<shapefile::Point>> =
-                parts.iter().map(|p| p.iter().filter(finite).map(pt).collect::<Vec<_>>()).filter(|p| p.len() >= 2).collect();
-            if parts.is_empty() {
-                false
-            } else {
-                writer.write_shape(&shapefile::Polyline::with_parts(parts)).map_err(shapefile_error)?;
-                true
-            }
-        }
-        (Some(Geometry::Polygon(polys)), GeometryType::Polygon) => {
-            let mut rings = Vec::new();
-            for poly in polys {
-                let mut it = poly.iter().map(|r| r.iter().filter(finite).map(pt).collect::<Vec<_>>()).filter(|r| r.len() >= 3);
-                // A polygon whose outer ring is gone loses its holes too.
-                let outer_kept = poly.first().is_some_and(|r| r.iter().filter(finite).count() >= 3);
-                if let Some(outer) = it.next().filter(|_| outer_kept) {
-                    rings.push(shapefile::PolygonRing::Outer(outer));
-                    rings.extend(it.map(shapefile::PolygonRing::Inner));
-                }
-            }
-            if rings.is_empty() {
-                false
-            } else {
-                writer.write_shape(&shapefile::Polygon::with_rings(rings)).map_err(shapefile_error)?;
-                true
-            }
-        }
-        _ => false,
-    };
-    Ok(written)
 }
 
 /// The bytes of a `.shp` file's header, and of a `.shx` file's.
@@ -10572,6 +10721,23 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_private_opens_new_files_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.tif");
+        write_atomic_private_with(&path, |out| {
+            let staged = std::fs::read_dir(dir.path())?.flatten().next().map(|e| e.path());
+            let staged = staged.ok_or_else(|| std::io::Error::other("no staged file"))?;
+            assert_eq!(std::fs::metadata(staged)?.permissions().mode() & 0o777, 0o600, "owner-only at creation");
+            out.write_all(b"secret")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
@@ -10997,6 +11163,83 @@ mod tests {
         assert_eq!(e, file_size_error("a.gml", 8));
     }
 
+    /// When splitting a mixed GeoJSON collection exceeds the planned memory budget, whole import
+    /// falls back to the ordinary loss report (`DroppedFeature`, no split layers). Non-import
+    /// `read_geojson` still reports a multi-member collection as `DroppedFeature`, and a file
+    /// with only non-collection unreadable features does not report a skipped collection.
+    #[test]
+    fn geojson_import_falls_back_to_loss_report_when_split_exceeds_budget() {
+        let payload = "x".repeat(1024);
+        let collection_feature = format!(
+            r#"{{"type":"Feature","properties":{{"a":"{payload}"}},"geometry":{{"type":"GeometryCollection","geometries":[
+                {{"type":"Point","coordinates":[1,2]}},
+                {{"type":"LineString","coordinates":[[2,3],[3,4]]}},
+                {{"type":"Polygon","coordinates":[[[4,4],[5,4],[5,5],[4,4]]]}}
+            ]}}}}"#
+        );
+        let mut features =
+            vec![r#"{"type":"Feature","properties":{"a":"ok"},"geometry":{"type":"Point","coordinates":[0,0]}}"#.to_string()];
+        features.extend(std::iter::repeat_n(collection_feature, 32));
+        let mixed = format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","));
+        // Non-import read skips the valid multi-member collections with DroppedFeature.
+        let (ordinary_ds, ordinary_report) = read_geojson(&mixed, "sites").unwrap();
+        assert_eq!(ordinary_ds.features.len(), 1);
+        assert_eq!(ordinary_report.skipped, 32);
+        assert_eq!(
+            ordinary_report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedFeature)).count(),
+            1,
+            "{:?}",
+            ordinary_report.messages
+        );
+        // A tight budget fits the ordinary read (which skips the collection rows one at a time)
+        // but refuses the expanded/split rows, so `read_geojson_for_import` falls back to the loss report.
+        let tight = 4096u64;
+        assert!(with_max_bytes(tight, || read_geojson(&mixed, "sites")).is_ok());
+        assert!(with_max_bytes(tight, || read_geojson_collections(&mixed, "sites")).is_err());
+        let (ds, report) = with_max_bytes(tight, || read_geojson_for_import(&mixed, "sites")).unwrap();
+        assert!(report.split.is_empty());
+        assert_eq!(ds.features.len(), 1);
+        assert_eq!(report.skipped, 32);
+        assert_eq!(
+            report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedFeature)).count(),
+            1,
+            "{:?}",
+            report.messages
+        );
+        // With room to spare, the same input splits into 3 layers with no loss notices.
+        let (ds, report) = read_geojson_for_import(&mixed, "sites").unwrap();
+        assert_eq!(report.split.len(), 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.messages.iter().all(|m| m.loss.is_none()), "{:?}", report.messages);
+        assert_eq!(ds.features.len(), 33);
+
+        // An unreadable non-collection feature does not mark `skipped_collection`, avoiding a
+        // redundant second pass.
+        let bad_point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"note":"GeometryCollection"},"geometry":{"type":"Point","coordinates":["x",2]}}]}"#;
+        let (_, bad_report, skipped_collection) = read_geojson_impl(bad_point, "sites", GeoJsonBudget::default(), false).unwrap();
+        assert_eq!(bad_report.skipped, 1);
+        assert!(!skipped_collection);
+        let (_, bad_import) = read_geojson_for_import(bad_point, "sites").unwrap();
+        assert_eq!(bad_import.skipped, 1);
+        assert_eq!(bad_import.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedFeature)).count(), 1);
+    }
+
+    #[test]
+    fn geojson_split_marks_only_geometry_types_with_heights() {
+        let mixed = r#"{"type":"GeometryCollection","geometries":[
+            {"type":"Point","coordinates":[1,2,3]},
+            {"type":"Polygon","coordinates":[[[4,4],[5,4],[5,5],[4,4]]]}]}"#;
+        let (ds, report) = read_geojson_for_import(mixed, "sites").unwrap();
+        assert_eq!(report.split.len(), 1);
+        for layer in std::iter::once(&ds).chain(&report.split) {
+            assert_eq!(crate::zm_export_note([layer], "export").is_some(), layer.geometry_type == GeometryType::Point);
+        }
+        let loss = crate::loss::LossCode::DroppedZm;
+        let notices: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(loss)).collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].as_str(), crate::zm_note(Some(1)));
+    }
+
     /// A whole-valued Double is read as Integer only when the header declares no decimals for it;
     /// when the header doesn't give its decimals at all, it stays Double.
     #[test]
@@ -11007,20 +11250,20 @@ mod tests {
             ds
         };
         let mut missing = layer();
-        integral_numeric_to_integer(&mut missing, &[]);
+        integral_numeric_to_integer(&mut missing, &[], None);
         assert_eq!(missing.fields[0].ty, FieldType::Double);
         let mut none_declared = layer();
-        integral_numeric_to_integer(&mut none_declared, &[0]);
+        integral_numeric_to_integer(&mut none_declared, &[0], None);
         assert_eq!(none_declared.fields[0].ty, FieldType::Integer);
     }
 
     /// Text is cut to what its code page holds in the bytes given, at a character boundary.
     #[test]
     fn text_is_cut_to_its_code_page_bytes() {
-        let cp1252 = crate::dbf::DbfEncoding::Standard(encoding_rs::WINDOWS_1252);
+        let cp1252 = crate::dbf::DbfEncoding::Standard(encoding_rs::WINDOWS_1252).decoder();
         let e = "é".repeat(300);
         assert_eq!(cut_encoded(&e, 254, &cp1252).chars().count(), 254);
-        assert_eq!(cut_encoded(&e, 254, &crate::dbf::DbfEncoding::Utf8).chars().count(), 127);
+        assert_eq!(cut_encoded(&e, 254, &crate::dbf::DbfEncoding::Utf8.decoder()).chars().count(), 127);
         assert_eq!(cut_encoded("short", 254, &cp1252), "short");
         assert_eq!(cut_encoded("ab", 0, &cp1252), "");
     }
@@ -11143,16 +11386,47 @@ mod tests {
         let before = files();
         let mut visits = 0;
         let features = [crate::Feature::new(1, Some(Geometry::Point(Coord::new(3.0, 4.0))), vec![Value::Text("new".into())])];
-        let result = write_shapefile_chunks(&ds, ds.geometry_type, &path, Crs::LonLat, &mut |write| {
+        let result = write_shapefile_chunks(&ds, ds.geometry_type, &path, Crs::LonLat, Some(1), false, &mut |_, write| {
             visits += 1;
             if visits == 2 {
+                let staged: Vec<_> = files().into_iter().map(|(_, p)| p).filter(|p| !before.iter().any(|(_, b)| b == p)).collect();
+                assert_eq!(staged.len(), 3);
+                for part in staged {
+                    assert_eq!(std::fs::metadata(&part)?.permissions().mode() & 0o777, 0o600, "{part:?} is readable by others");
+                }
                 std::fs::set_permissions(&dbf, std::fs::Permissions::from_mode(0o600))?;
             }
-            write(&features)
+            write(features.to_vec())
         });
         assert!(matches!(result, Err(e) if e.to_string().contains("permissions changed")));
-        assert_eq!(std::fs::metadata(&dbf).unwrap().permissions().mode() & 0o777, 0o600);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dbf), 0o600);
         assert_eq!(files(), before);
+
+        // One that goes through leaves each part the mode it had.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_path(&ds, &path).unwrap();
+        assert_eq!((mode(&path), mode(&dbf)), (0o640, 0o600));
+    }
+
+    /// A logical or date column whose width isn't its kind's (a planted `L(2)`) is written at its
+    /// kind's, in the header and the records alike.
+    #[test]
+    fn a_column_of_another_width_than_its_kinds_is_written_at_its_kinds() {
+        let fields = vec![Field::new("YES", FieldType::Boolean), Field::new("DAY", FieldType::Date), Field::new("NAME", FieldType::Text)];
+        let mut ds = Dataset::new("a", GeometryType::Point, fields);
+        let day = Value::parse_stored("2026-12-17", FieldType::Date);
+        ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Bool(true), day, Value::Text("abc".into())]);
+        let column = |name: &str, ty, len| crate::dbf::Column { name: name.as_bytes().to_vec(), ty, len, decimals: 0 };
+        let style = DbfStyle {
+            encoding: crate::dbf::DbfEncoding::Utf8,
+            ldid: 0,
+            columns: vec![column("YES", b'L', 2), column("DAY", b'D', 10), column("NAME", b'C', 3)],
+        };
+        let (parts, _, _) = shapefile_parts_styled(&ds, Crs::LonLat, Some(&style)).unwrap();
+        let dbf = &parts.iter().find(|(ext, _)| *ext == "dbf").unwrap().1;
+        let raw = crate::dbf::raw_table(dbf).expect("records as long as the header says");
+        assert_eq!(raw.records, [[&b"t"[..], b"20261217", b"abc"]]);
     }
 
     /// Placing a Shapefile's parts: old parts whose copies can't be removed once the new ones land
@@ -11565,9 +11839,48 @@ mod tests {
         std::fs::create_dir(&destination)?;
         let marker = destination.join("keep.txt");
         std::fs::write(&marker, b"keep destination contents")?;
-        assert!(write_atomic(&destination, b"must not replace directory").is_err());
+        let error = write_atomic(&destination, b"must not replace directory").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory, "{error}");
+        assert_eq!(crate::error::ErrorCode::of_io(&error), None, "{error}");
         assert_eq!(std::fs::read(marker)?, b"keep destination contents");
         assert_eq!(std::fs::read_dir(&root)?.count(), 1, "failed install left a staging file");
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn windows_directory_replace_permission_denied_is_reclassified_as_is_a_directory() -> std::io::Result<()> {
+        use crate::error::ErrorCode;
+        use std::io::{Error, ErrorKind};
+
+        let root = temp_beside(&std::env::temp_dir().join("rustgis-win-dir-replace"))?;
+        std::fs::create_dir(&root)?;
+        let directory = root.join("folder.tif");
+        std::fs::create_dir(&directory)?;
+        let file = root.join("file.tif");
+        std::fs::write(&file, b"kept")?;
+        let missing = root.join("missing.tif");
+
+        let denied = || Error::new(ErrorKind::PermissionDenied, "Access is denied. (os error 5)");
+
+        let dir_err = classify_windows_directory_replace_error(denied(), &directory);
+        assert_eq!(dir_err.kind(), ErrorKind::IsADirectory, "{dir_err}");
+        assert_eq!(ErrorCode::of_io(&dir_err), None, "{dir_err}");
+        assert!(dir_err.to_string().contains("directory"), "{dir_err}");
+        assert!(dir_err.to_string().contains("Access is denied"), "{dir_err}");
+
+        let file_err = classify_windows_directory_replace_error(denied(), &file);
+        assert_eq!(file_err.kind(), ErrorKind::PermissionDenied, "{file_err}");
+        assert_eq!(ErrorCode::of_io(&file_err), Some(ErrorCode::PermissionDenied), "{file_err}");
+
+        let missing_err = classify_windows_directory_replace_error(denied(), &missing);
+        assert_eq!(missing_err.kind(), ErrorKind::PermissionDenied, "{missing_err}");
+        assert_eq!(ErrorCode::of_io(&missing_err), Some(ErrorCode::PermissionDenied), "{missing_err}");
+
+        let full = Error::new(ErrorKind::StorageFull, "disk full");
+        let full_err = classify_windows_directory_replace_error(full, &directory);
+        assert_eq!(full_err.kind(), ErrorKind::StorageFull, "{full_err}");
+        assert_eq!(ErrorCode::of_io(&full_err), Some(ErrorCode::StorageFull), "{full_err}");
+
         std::fs::remove_dir_all(root)
     }
 
@@ -12290,6 +12603,29 @@ mod tests {
         assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["v"]);
     }
 
+    /// `wkt_geom` is the WKT column's name in features copied as text from QGIS, and in files made from them (#5012).
+    #[test]
+    fn a_wkt_geom_column_places_the_features() {
+        use crate::raster::Crs;
+        // As data.gov.tw publishes it (dataset 73231): a byte-order mark, CRLF and TWD97 / TM2 metres.
+        let text = "\u{feff}wkt_geom,MARKID\r\nPoint (305701.83600000012665987 2773003.04199999943375587),A0000011326\r\n";
+        let crs = Crs::parse("EPSG:3826").unwrap();
+        assert_eq!(csv_columns(text, None, Some(crs)).unwrap().wkt.as_deref(), Some("wkt_geom"));
+        let (ds, rep) = read_csv_with(text, "t", &CsvOptions { crs: Some(crs), ..CsvOptions::default() }).unwrap();
+        assert!(rep.messages.is_empty(), "{:?}", rep.messages);
+        assert_eq!(ds.geometry_type, GeometryType::Point);
+        assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["MARKID"]);
+        let ds = ds.in_lonlat().unwrap().into_owned();
+        let Some(Geometry::Point(c)) = &ds.features[0].geometry else { panic!() };
+        assert!((c.x - 121.552113).abs() < 1e-6 && (c.y - 25.064208).abs() < 1e-6, "{c:?}");
+        // Tab-separated, as the clipboard holds it.
+        let (ds, _) = read_csv("wkt_geom\tid\nPoint (5 6)\t9\n", "t").unwrap();
+        assert_eq!(ds.geometry_type, GeometryType::Point);
+        // The name alone isn't enough: other text stays a field of a table.
+        let (ds, _) = read_csv("wkt_geom,id\nsee the map,9\n", "t").unwrap();
+        assert_eq!((ds.geometry_type, ds.fields.len()), (GeometryType::None, 2));
+    }
+
     /// Counts affected input values once, even when loss happens at several nesting levels.
     #[test]
     fn wkt_collection_losses_are_said_without_changing_retained_data() {
@@ -12765,7 +13101,7 @@ mod tests {
         assert!(rep.messages.iter().any(|m| m.contains("UTF-16") && m.contains("replacement")), "{:?}", rep.messages);
         // A UTF-8 byte-order mark before a Latin-1 byte doesn't end up in the first header.
         let (ds, _) = read_bytes("t.csv", b"\xef\xbb\xbfnome;n\nS\xe3o;1\n").unwrap();
-        assert_eq!((ds.fields[0].name.as_str(), ds.value(0, 0)), ("nome", &Value::Text("São".into())));
+        assert_eq!((ds.fields[0].name.as_str(), ds.value(0, 0)), ("nome", crate::ValueRef::Text("São")));
         // UTF-8 says nothing; binary data named .csv is refused.
         assert!(read_bytes("t.csv", "nome,n\nJosé,1\n".as_bytes()).unwrap().1.messages.is_empty());
         assert!(read_bytes("t.csv", b"a,b\n\x00\xff\x01,2\n").is_err());
@@ -13423,7 +13759,7 @@ mod tests {
         assert_eq!(layers.len(), 1);
         let back = &layers[0].dataset;
         assert_eq!(back.features.len(), 1);
-        assert_eq!(back.field_index("note").map(|i| back.value(0, i).clone()), Some(Value::Null));
+        assert_eq!(back.field_index("note").map(|i| back.value(0, i).to_value()), Some(Value::Null));
         // GPX doesn't write the empty multipoint (said as left out); the other two it skips.
         assert_eq!(text_notes(&ds, "gpx"), [unread("2 features are")]);
         let (bytes, _) = write_bytes(&ds, "gpx").unwrap();
@@ -13505,7 +13841,7 @@ mod tests {
         let csv = "name,lon,lat,affected\nA,0.5,0.5,\"12,345\"\nB,2.5,0.5,\"1,234,567\"\nC,4.5,0.5,900\n";
         let (ds, report) = read_csv(csv, "points").unwrap();
         assert_eq!(ds.fields[3].ty, FieldType::Integer);
-        let column: Vec<_> = (0..3).map(|r| ds.value(r, 3).clone()).collect();
+        let column: Vec<_> = (0..3).map(|r| ds.value(r, 3).to_value()).collect();
         assert_eq!(column, [Value::Int(12345), Value::Int(1234567), Value::Int(900)]);
         assert_eq!(grouped_notes(&report), ["'affected': read as numbers, ',' taken as thousands separator (3 values)"]);
         assert!(report.messages.iter().all(|n| n.loss.is_none()));
@@ -13516,7 +13852,7 @@ mod tests {
         let csv = "id,n\na,\"1.234.567\"\nb,\"12,5\"\nc,7\n";
         let (ds, report) = read_csv(csv, "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Double);
-        let column: Vec<_> = (0..3).map(|r| ds.value(r, 1).clone()).collect();
+        let column: Vec<_> = (0..3).map(|r| ds.value(r, 1).to_value()).collect();
         assert_eq!(column, [Value::Float(1234567.0), Value::Float(12.5), Value::Float(7.0)]);
         assert_eq!(grouped_notes(&report), ["'n': read as numbers, '.' taken as thousands separator (3 values)"]);
     }
@@ -13526,7 +13862,7 @@ mod tests {
         let csv = "id,n\na,\"-1,234,567\"\nb,\n c ,\" +2,000.5 \"\nd,<Null>\n";
         let (ds, report) = read_csv(csv, "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Double);
-        let column: Vec<_> = (0..4).map(|r| ds.value(r, 1).clone()).collect();
+        let column: Vec<_> = (0..4).map(|r| ds.value(r, 1).to_value()).collect();
         assert_eq!(column, [Value::Float(-1234567.0), Value::Null, Value::Float(2000.5), Value::Null]);
         assert!(
             grouped_notes(&report).contains(&"'n': read as numbers, ',' taken as thousands separator (2 values)"),
@@ -13571,11 +13907,11 @@ mod tests {
     fn csv_reads_a_column_by_the_grouping_its_other_values_rule_out() {
         let (ds, report) = read_csv("id,n\na,\"1,234\"\nb,\"1.5\"\n", "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Double);
-        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (&Value::Float(1234.0), &Value::Float(1.5)));
+        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (crate::ValueRef::Float(1234.0), crate::ValueRef::Float(1.5)));
         assert_eq!(grouped_notes(&report), ["'n': read as numbers, ',' taken as thousands separator (2 values)"]);
         // The mirror: `12,5` can only be a decimal comma, so `1,234` is 1.234.
         let (ds, _) = read_csv("id,n\na,\"1,234\"\nb,\"12,5\"\n", "t").unwrap();
-        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (&Value::Float(1.234), &Value::Float(12.5)));
+        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (crate::ValueRef::Float(1.234), crate::ValueRef::Float(12.5)));
     }
 
     /// Dotted codes are not thousands separators unless the column also has a decimal comma.
@@ -13623,7 +13959,7 @@ mod tests {
     fn csv_reads_grouped_columns_by_position_among_other_columns() {
         let csv = "a,t,b,u,c\n\"1,234,567\",x,\"2,500.5\",y,3\n\"8,000,000\",z,,w,\"4,000,000\"\n";
         let (ds, report) = read_csv(csv, "t").unwrap();
-        let row = |r: usize| (0..5).map(|c| ds.value(r, c).clone()).collect::<Vec<_>>();
+        let row = |r: usize| (0..5).map(|c| ds.value(r, c).to_value()).collect::<Vec<_>>();
         let text = |s: &str| Value::Text(s.into());
         assert_eq!(row(0), [Value::Int(1234567), text("x"), Value::Float(2500.5), text("y"), Value::Int(3)]);
         assert_eq!(row(1), [Value::Int(8000000), text("z"), Value::Null, text("w"), Value::Int(4000000)]);
@@ -14132,7 +14468,7 @@ mod tests {
         assert_eq!(ds.value(1, 4), &Value::Float(1e300));
         // A number written to 17 digits, as `%.17g` writes 0.1, is a Double.
         let (ds, _) = read_csv("v\n0.10000000000000001\n2.5\n", "t").unwrap();
-        assert_eq!((ds.fields[0].ty, ds.value(0, 0)), (FieldType::Double, &Value::Float(0.1)));
+        assert_eq!((ds.fields[0].ty, ds.value(0, 0)), (FieldType::Double, crate::ValueRef::Float(0.1)));
         // So is one written out exactly, however many digits that takes.
         assert!(double_holds("0.00000000023283064365386962890625") && !double_holds(&"1".repeat(800)));
         // A whole number past i64 with trailing zeros is held only if exactly.
@@ -14315,7 +14651,7 @@ mod tests {
         let mut bytes = std::fs::read(&dbf).unwrap();
         bytes[1..4].copy_from_slice(&[0, 0, 0]);
         std::fs::write(&dbf, &bytes).unwrap();
-        let names = |ds: &Dataset| (0..ds.features.len()).map(|r| ds.value(r, 0).clone()).collect::<Vec<_>>();
+        let names = |ds: &Dataset| (0..ds.features.len()).map(|r| ds.value(r, 0).to_value()).collect::<Vec<_>>();
         let rows = vec![Value::Text("a".into()), Value::Text("b".into())];
         let (ds, rep) = read_path(&shp).unwrap();
         assert_eq!(names(&ds), rows);
@@ -14777,12 +15113,12 @@ mod tests {
         assert_eq!(ds.features.len(), crate::columns::PART + 1);
         assert_eq!(ds.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), [FieldType::Text, FieldType::Double, FieldType::Text]);
         let first = ds.features.row(0).unwrap();
-        assert_eq!(first.get(0), Some(&Value::Text("12".into())));
-        assert_eq!(first.get(1), Some(&Value::Float(1.0)));
+        assert_eq!(first.get(0), Some(crate::ValueRef::Text("12")));
+        assert_eq!(first.get(1), Some(crate::ValueRef::Float(1.0)));
         let last = ds.features.row(crate::columns::PART).unwrap();
         assert_eq!(last.id(), (crate::columns::PART + 1) as u64);
-        assert_eq!(last.get(0), Some(&Value::Text("008".into())));
-        assert_eq!(last.get(2), Some(&Value::Null));
+        assert_eq!(last.get(0), Some(crate::ValueRef::Text("008")));
+        assert_eq!(last.get(2), Some(crate::ValueRef::Null));
         assert_eq!(last.geometry(), Some(&Geometry::Point(Coord::new(2.0, 3.0))));
         assert!(report.messages.iter().any(|note| {
             note.loss == Some(crate::loss::LossCode::DroppedExtraAttributes)
@@ -14834,6 +15170,21 @@ mod tests {
         let allowance = retained_cost(&rows_only) + 1024;
         let e = read_zip_budget("books.zip", &zip, None, &mut { allowance }).unwrap_err().to_string();
         assert!(e.contains("a.xlsx") && e.contains("memory budget"), "{e}");
+    }
+
+    /// A layer's numbers kept typed count 8 bytes each against a zip's allowance, not a value's 24,
+    /// and a column with an empty row its bit a row.
+    #[test]
+    fn retained_cost_counts_numbers_as_they_are_kept() {
+        let n = crate::columns::PART;
+        let fields = vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Double)];
+        let mut ds = Dataset::new("n", GeometryType::None, fields.clone());
+        let a = |i: usize| if i == 0 { Value::Null } else { Value::Int(i as i64) };
+        ds.features = crate::Features::from(
+            (0..n).map(|i| crate::Feature::new(i as u64 + 1, None, vec![a(i), Value::Float(i as f64)])).collect::<Vec<_>>(),
+        );
+        let schema = fields.iter().map(|f| size_of::<Field>() + f.name.capacity()).sum::<usize>() * 2;
+        assert_eq!(retained_cost(&ds), schema + (n * (size_of::<crate::Feature>() + 2 * size_of::<i64>()) + n / 8) * 2);
     }
 
     /// A zipped workbook of several sheets names the member and says how to pick another sheet

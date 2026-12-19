@@ -241,7 +241,13 @@ fn names_super_journal(journal: &std::ffi::OsStr) -> bool {
 
 pub(crate) fn open_db(path: &Path) -> Result<Connection> {
     crate::open_guard::check_sqlite(path)?;
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(err)?;
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| {
+        // SQLite says only that it couldn't open the file: one that isn't there is said as such.
+        match std::fs::metadata(path) {
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => DataError::Io(missing),
+            _ => err(e),
+        }
+    })?;
     crate::provenance::sqlite(path);
     // A cap on SQLite's page cache, so a huge database can't take all the memory; and the file is
     // hostile: nothing it defines (views, triggers, generated columns) may call functions, and
@@ -1143,12 +1149,32 @@ impl FeatureSource for GpkgSource {
         self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks), None, None)
     }
 
+    fn splits_kinds(&self) -> bool {
+        // A table opened for editing has no file to traverse.
+        self.file.is_some()
+    }
+
+    fn visit_every_kind(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        mixed: &std::cell::Cell<usize>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) },
+            Some(workspace_left),
+            None,
+        ))
+    }
+
     fn visit_whole_rows(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, None, None))
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None }, None, None))
     }
 
     fn visit_whole_rows_with_workspace(
@@ -1157,7 +1183,12 @@ impl FeatureSource for GpkgSource {
         workspace_left: &dyn Fn() -> usize,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), None))
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None },
+            Some(workspace_left),
+            None,
+        ))
     }
 
     /// Only where the read names its order ([`GpkgSource::order_by`]): without an ORDER BY, SQLite
@@ -1181,7 +1212,12 @@ impl FeatureSource for GpkgSource {
             return None;
         }
         let fields: Vec<Field> = keep.iter().filter_map(|&k| self.info.fields.get(k).cloned()).collect();
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), Some(&fields)))
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None },
+            Some(workspace_left),
+            Some(&fields),
+        ))
     }
 }
 
@@ -1381,15 +1417,18 @@ impl GpkgSource {
             match self.feature(r, fields, keep_geometry, false, native.as_ref(), &req, &mut out)? {
                 Row::Feature(f, part) => {
                     out.matched += 1;
-                    part_kept += usize::from(part);
-                    sink.push(f, || decoder)?;
+                    let body = match r.get_ref(1) {
+                        Ok(ValueRef::Blob(blob)) if part => split_blob(blob).map(|(_, body)| body),
+                        _ => None,
+                    };
+                    part_kept += usize::from(super::split::push(&mut sink, f, part, body, decoder)?);
                 }
                 Row::Skip => {}
                 Row::Bad => out.skipped += 1,
             }
         }
         sink.finish()?;
-        out.notes.extend(super::part_kept_note(part_kept));
+        out.notes.extend(super::split::lost_note(&sink, part_kept));
         Ok(out)
     }
 }
@@ -1931,8 +1970,8 @@ fn page_size(fields: &[Field], first: &[crate::RowRef<'_>]) -> Option<usize> {
             // The geometry with its blob header, and about what each value takes.
             let geometry = f.geometry().map_or(0, |g| 40 + wkb::wkb_size(g));
             let values = f.values().take(fields.len()).map(|v| match v {
-                Value::Null => 1,
-                Value::Text(s) => 2 + s.len(),
+                crate::ValueRef::Null => 1,
+                crate::ValueRef::Text(s) => 2 + s.len(),
                 _ => 9,
             });
             geometry.saturating_add(values.sum())
@@ -2156,7 +2195,9 @@ fn insert<'a>(
         match st.execute(params_from_iter(row)) {
             Ok(_) => {}
             // The id is taken: the table's only key.
-            Err(rusqlite::Error::SqliteFailure(e, _)) if keep_ids && e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if keep_ids && e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+            {
                 return Ok(Some(Redo::Renumber));
             }
             Err(e) => return Err(err(e)),
@@ -2357,31 +2398,31 @@ fn register(conn: &Connection, layout: &Layout, extent: Extent, pinned: Option<i
 
 /// The SQLite value written for `v` in a column of a `ty` field: numbers and yes/no as numbers,
 /// dates as GeoPackage's ISO 8601 text ([`gpkg_datetime`]), text kept as it is.
-fn sql_value(v: &Value, ty: FieldType) -> rusqlite::types::Value {
+fn sql_value(v: crate::ValueRef<'_>, ty: FieldType) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
     match (v, ty) {
-        (Value::Null, _) => Sql::Null,
+        (crate::ValueRef::Null, _) => Sql::Null,
         // A yes/no field holds a yes/no value, read as a yes/no field reads one; other values are
         // null, as `io::unheld_yes_no` counts them.
         (v, FieldType::Boolean) => v.as_yes_no().map_or(Sql::Null, |b| Sql::Integer(i64::from(b))),
-        (Value::Int(x), _) => Sql::Integer(*x),
-        (Value::Float(x), _) if x.is_finite() => Sql::Real(*x),
-        (Value::Float(_), _) => Sql::Null,
-        (Value::Bool(b), _) => Sql::Integer(i64::from(*b)),
-        (Value::Text(s), FieldType::Text) => Sql::Text(s.clone()),
-        (Value::Date(d), FieldType::DateTime) => Sql::Text(gpkg_datetime(crate::date::DateTime::from_date(*d))),
-        (Value::Date(d), _) => Sql::Text(d.to_string()),
-        (Value::DateTime(t), FieldType::Date) if t.is_date() => Sql::Text(t.date().to_string()),
+        (crate::ValueRef::Int(x), _) => Sql::Integer(x),
+        (crate::ValueRef::Float(x), _) if x.is_finite() => Sql::Real(x),
+        (crate::ValueRef::Float(_), _) => Sql::Null,
+        (crate::ValueRef::Bool(b), _) => Sql::Integer(i64::from(b)),
+        (crate::ValueRef::Text(s), FieldType::Text) => Sql::Text(s.to_owned()),
+        (crate::ValueRef::Date(d), FieldType::DateTime) => Sql::Text(gpkg_datetime(crate::date::DateTime::from_date(d))),
+        (crate::ValueRef::Date(d), _) => Sql::Text(d.to_string()),
+        (crate::ValueRef::DateTime(t), FieldType::Date) if t.is_date() => Sql::Text(t.date().to_string()),
         // A moment in a date field isn't a day: written as it is, not rounded into a midnight a
         // read would take as one; it reads as null, as `io::text_in_dates` counts it.
-        (Value::DateTime(t), FieldType::Date) => Sql::Text(t.to_string()),
-        (Value::DateTime(t), _) => Sql::Text(gpkg_datetime(*t)),
+        (crate::ValueRef::DateTime(t), FieldType::Date) => Sql::Text(t.to_string()),
+        (crate::ValueRef::DateTime(t), _) => Sql::Text(gpkg_datetime(t)),
         // Text that reads as a date is written as that date, as a read takes it (digits past the
         // microsecond rounded); other text is kept as it is, though a read finds it isn't a date
         // and gives null.
-        (Value::Text(s), FieldType::Date | FieldType::DateTime) => match Value::parse_stored_counted(s, ty).0 {
-            Value::Null => Sql::Text(s.clone()),
-            date => sql_value(&date, ty),
+        (crate::ValueRef::Text(s), FieldType::Date | FieldType::DateTime) => match Value::parse_stored_counted(s, ty).0 {
+            Value::Null => Sql::Text(s.to_owned()),
+            date => sql_value(date.view(), ty),
         },
         (v, ty) => match Value::parse_source(&v.to_string(), ty) {
             Value::Int(x) => Sql::Integer(x),

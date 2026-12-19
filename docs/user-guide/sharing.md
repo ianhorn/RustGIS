@@ -91,7 +91,7 @@ To export a standalone table, such as a Summary Statistics result, right-click i
 choose **Export Table…**, or run **Export Table** from Command Search and pick the table. The dialog offers
 the formats above that can hold it: for a table without geometry, CSV, GeoJSON, GeoPackage and GeoParquet
 (no GeoPackage in the web app, which downloads the file). Scripts and the command line use
-`share.exportTable`.
+`share.exportTable`, which applies the table's definition query and reports how many rows it leaves out.
 
 The browser can't write to a folder, so in the web app a command given a `path` (from the Script
 pane, the Assistant or a plugin) downloads the file under the name the path ends in, once the
@@ -209,6 +209,8 @@ command's result gives it as `table`:
 rustgis-cli run --data permits.geojson \
   --cmd 'share.exportLayer={"layer":"permits","path":"county.gpkg","mode":"addTable"}'
 ```
+
+To write a layer to a new table of a PostGIS database instead, use `pg.exportLayer`, described under [Exporting a layer to a new PostGIS table](data.md#exporting-a-layer-to-a-new-postgis-table).
 
 Packages and project item files are described under [Project items](data.md#project-items).
 

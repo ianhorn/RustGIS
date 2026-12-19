@@ -138,7 +138,7 @@ fn fetch_items(root: &str, keys: &[(String, String)], anonymous: bool) -> Result
     // the hold never saw.
     let store = {
         use crate::render::rustgis_tiles::cache::ceiling_for;
-        ceiling_for(root).min(ceiling_for(&format!("{root}/")))
+        ceiling_for(root).narrow(ceiling_for(&format!("{root}/")))
     };
     let work = || {
         crate::render::rustgis_tiles::cache::with_optional_still(still.clone(), || {
@@ -524,7 +524,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         let mut r = raster::read_bytes("zarr.tif", &tif).map_err(|e| e.to_string())?;
         r.source = Some(root.clone());
         let name = ps(p, "name").map(str::to_string).unwrap_or_else(|| layer_name(&root, &sel, &[]));
-        let mut layer = RasterLayer::from_bytes(r, format!("{}.tif", store_name(&root)), tif);
+        let mut layer = RasterLayer::from_shared(r, format!("{}.tif", store_name(&root)), tif);
         // The layer is its GeoTIFF's bytes (`from_bytes`: no path), so it's never read again from
         // the store and `subdataset` only names it: a slice by its variable and steps, a summary
         // (said by the app that worked it out) by nothing, so it isn't taken for a slice.

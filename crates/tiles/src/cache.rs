@@ -299,6 +299,22 @@ impl Cache {
         });
         self.bytes = self.bytes.saturating_sub(dropped);
     }
+
+    /// Removes pending slots whose captured epoch fell below `floor` after archive-epoch
+    /// reclamation, so an unrelated in-flight read rejected by [`if_archive_current`] never
+    /// leaves its slot wedged in `Entry::Pending`.
+    fn forget_stale_pending(&mut self, floor: u64) {
+        let mut dropped = 0;
+        self.slots.retain(|_, slot| {
+            if matches!(slot.entry, Entry::Pending) && slot.epoch < floor {
+                dropped += slot.bytes();
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes = self.bytes.saturating_sub(dropped);
+    }
 }
 
 fn cache() -> &'static Mutex<Cache> {
@@ -317,12 +333,65 @@ static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 /// asked for before it is not kept ([`land`]).
 static SIGNED_OUT: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum per-resource archive epochs kept before reclaiming the oldest half into `floor`.
+pub(crate) const MAX_ARCHIVE_EPOCHS: usize = 4096;
+
+#[derive(Default)]
+struct ArchiveEpochs {
+    /// Per-resource reload epoch, always keyed by [`resource_of`].
+    entries: HashMap<String, u64>,
+    /// Minimum epoch reported for resources not in `entries`: reclaiming raises `floor` to the
+    /// highest evicted epoch so any in-flight completion captured before a reclaimed reload stays
+    /// rejected by [`if_archive_current`] (#2642).
+    floor: u64,
+}
+
+impl ArchiveEpochs {
+    fn get(&self, url: &str) -> u64 {
+        self.entries.get(resource_of(url)).copied().unwrap_or(self.floor)
+    }
+
+    /// Records `rev` for `url`, returning `Some(new_floor)` if reclamation advanced `floor`.
+    fn bump(&mut self, url: &str, rev: u64) -> Option<u64> {
+        self.entries.insert(resource_of(url).to_string(), rev);
+        if self.entries.len() > MAX_ARCHIVE_EPOCHS {
+            let before = self.floor;
+            self.reclaim();
+            if self.floor > before {
+                return Some(self.floor);
+            }
+        }
+        None
+    }
+
+    /// Bounds epoch memory to `MAX_ARCHIVE_EPOCHS` entries by raising `floor` past the median
+    /// revision (`cutoff + 1`) and retaining only entries strictly newer than `cutoff`. Every
+    /// evicted entry and untracked archive therefore observes a strictly higher effective epoch,
+    /// so abandoned loads at `cutoff` can never publish over fresh reads; `Entry::Pending` cache
+    /// slots and untracked PMTiles archive/leaf entries are discarded on floor advance (Ready
+    /// cache slots and MBTiles infos survive). This only occurs after more than
+    /// `MAX_ARCHIVE_EPOCHS` distinct reloaded resources in one session, trading rare re-reads for
+    /// bounded memory.
+    fn reclaim(&mut self) {
+        let keep = MAX_ARCHIVE_EPOCHS / 2;
+        if self.entries.len() <= keep {
+            return;
+        }
+        let mut revs: Vec<u64> = self.entries.values().copied().collect();
+        let drop_count = revs.len() - keep;
+        let (_, nth, _) = revs.select_nth_unstable(drop_count - 1);
+        let cutoff = *nth;
+        self.floor = self.floor.max(cutoff.saturating_add(1));
+        self.entries.retain(|_, rev| *rev > cutoff);
+    }
+}
+
 /// Source revisions are locked before any retained cache. Publication and reload share this
 /// lock. [`if_archive_current`] runs its `f` while holding it (`land`, `keep` and
 /// `remember_info` run there), so such a callback must not do I/O or call back into code that
 /// takes this lock; any other I/O runs after releasing it.
-fn archive_epochs() -> &'static Mutex<HashMap<String, u64>> {
-    static E: std::sync::LazyLock<Mutex<HashMap<String, u64>>> = std::sync::LazyLock::new(Mutex::default);
+fn archive_epochs() -> &'static Mutex<ArchiveEpochs> {
+    static E: std::sync::LazyLock<Mutex<ArchiveEpochs>> = std::sync::LazyLock::new(Mutex::default);
     &E
 }
 
@@ -333,16 +402,16 @@ pub fn archive_revision<'a>(archives: impl IntoIterator<Item = &'a str>) -> u64 
     let mut archives = archives.into_iter();
     let Some(first) = archives.next() else { return 0 };
     let epochs = archive_epochs().lock().unwrap_or_else(|e| e.into_inner());
-    std::iter::once(first).chain(archives).filter_map(|url| epochs.get(url).copied()).max().unwrap_or(0)
+    std::iter::once(first).chain(archives).map(|url| epochs.get(url)).max().unwrap_or(0)
 }
 
 pub(crate) fn archive_epoch(url: &str) -> u64 {
-    archive_epochs().lock().unwrap_or_else(|e| e.into_inner()).get(resource_of(url)).copied().unwrap_or(0)
+    archive_epochs().lock().unwrap_or_else(|e| e.into_inner()).get(url)
 }
 
 pub(crate) fn if_archive_current<T>(url: &str, epoch: u64, f: impl FnOnce() -> T) -> Option<T> {
     let epochs = archive_epochs().lock().unwrap_or_else(|e| e.into_inner());
-    if epochs.get(resource_of(url)).copied().unwrap_or(0) != epoch {
+    if epochs.get(url) != epoch {
         drop(epochs);
         return None;
     }
@@ -402,7 +471,7 @@ pub fn set_fetcher_with_origin(f: impl Fn(String, crate::address::Reach, Fetched
             Box::new(move |result| {
                 done(result.and_then(|fetched| {
                     crate::address::check_reach(&fetched.origin.url, ceiling)?;
-                    if fetched.origin.reach > ceiling {
+                    if !fetched.origin.reach.within(ceiling) {
                         return Err("the fetched answer exceeds its request's network reach".into());
                     }
                     Ok(fetched)
@@ -455,6 +524,31 @@ impl PublicTemplate {
         scheme == self.scheme
             && glob_matches(&authority.to_ascii_lowercase(), &self.authority_parts)
             && glob_matches(tail, &self.tail_parts)
+    }
+
+    fn could_overlap(&self, other: &Self) -> bool {
+        if self.scheme != other.scheme {
+            return false;
+        }
+        match (self.authority_parts.as_slice(), other.authority_parts.as_slice()) {
+            ([a], [b]) => a == b,
+            ([a], parts) => glob_matches(a, parts),
+            (parts, [b]) => glob_matches(b, parts),
+            (a, b) => {
+                // Both authorities contain placeholders: two globs can only match a common
+                // authority if one's fixed prefix is a prefix of the other's and one's fixed
+                // suffix is a suffix of the other's.
+                let prefix_ok = match (a.first(), b.first()) {
+                    (Some(pa), Some(pb)) => pa.starts_with(pb.as_str()) || pb.starts_with(pa.as_str()),
+                    _ => true,
+                };
+                let suffix_ok = match (a.last(), b.last()) {
+                    (Some(sa), Some(sb)) => sa.ends_with(sb.as_str()) || sb.ends_with(sa.as_str()),
+                    _ => true,
+                };
+                prefix_ok && suffix_ok
+            }
+        }
     }
 }
 
@@ -526,17 +620,229 @@ fn glob_matches(candidate: &str, parts: &[String]) -> bool {
     }
 }
 
+/// Fixed-size Bloom filter for overflowed public-only restrictions: never has false negatives
+/// (a restricted URL is never silently widened back to `Local`), keeps memory bounded, and avoids
+/// locking every unrelated URL into `Reach::Public` when the exact or template tables fill (#2642).
+struct Bloom<const WORDS: usize> {
+    bits: [u64; WORDS],
+    set_bits: usize,
+}
+
+impl<const WORDS: usize> Bloom<WORDS> {
+    fn new() -> Self {
+        Self { bits: [0u64; WORDS], set_bits: 0 }
+    }
+
+    fn hashes_parts(parts: &[&[u8]]) -> [usize; 4] {
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+        for part in parts {
+            for &b in *part {
+                h1 ^= u64::from(b);
+                h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+                h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+            }
+        }
+        let mix = |mut x: u64| {
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        let a = mix(h1);
+        let b = mix(h2) | 1;
+        let total = (WORDS * 64) as u64;
+        [
+            (a % total) as usize,
+            (a.wrapping_add(b) % total) as usize,
+            (a.wrapping_add(b.wrapping_mul(2)) % total) as usize,
+            (a.wrapping_add(b.wrapping_mul(3)) % total) as usize,
+        ]
+    }
+
+    fn insert_parts(&mut self, parts: &[&[u8]]) {
+        for bit in Self::hashes_parts(parts) {
+            if let Some(word) = self.bits.get_mut(bit / 64) {
+                let mask = 1u64 << (bit % 64);
+                if (*word & mask) == 0 {
+                    *word |= mask;
+                    self.set_bits += 1;
+                }
+            }
+        }
+    }
+
+    fn contains_parts(&self, parts: &[&[u8]]) -> bool {
+        Self::hashes_parts(parts).into_iter().all(|bit| self.bits.get(bit / 64).is_some_and(|w| (*w & (1u64 << (bit % 64))) != 0))
+    }
+
+    fn insert(&mut self, key: &[u8]) {
+        self.insert_parts(&[key]);
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        self.contains_parts(&[key])
+    }
+
+    /// True once more than half the filter's bits are set.
+    fn is_dense(&self) -> bool {
+        self.set_bits > WORDS * 32
+    }
+}
+
 #[derive(Default)]
 struct PublicOnly {
+    seq: u64,
     exact: std::collections::HashSet<String>,
-    templates: Vec<PublicTemplate>,
+    templates: Vec<(PublicTemplate, u64)>,
     named_order: std::collections::VecDeque<String>,
     named_local: std::collections::HashSet<String>,
-    /// Once capacity is reached, active public restrictions are never evicted; unknown URLs fail
-    /// closed to [`crate::address::Reach::Public`] unless explicitly user-named via [`allow_named`].
+    /// User-named tile templates (`allow_named`) with insertion sequence so relative precedence
+    /// against public templates is preserved (#2642).
+    named_templates: std::collections::VecDeque<(PublicTemplate, u64)>,
+    /// Overflow Bloom filter for exact URLs once `exact` reaches [`MAX_PUBLIC_ONLY`].
+    overflow_exact: Option<Box<Bloom<8192>>>,
+    /// Overflow Bloom filter for concrete-authority templates (`scheme\0authority`) once
+    /// `templates` reaches [`MAX_PUBLIC_TEMPLATES`].
+    overflow_origins: Option<Box<Bloom<4096>>>,
+    /// Overflow Bloom filter for wildcard-authority template domain suffixes (`scheme\0.suffix`).
+    overflow_suffixes: Option<Box<Bloom<2048>>>,
+    /// Longest suffix byte length inserted into `overflow_suffixes`, bounding probes in
+    /// [`Self::overflow_templates_match`] by stored suffix length rather than authority length.
+    overflow_suffix_max_len: usize,
+    /// Whether exact or template restrictions have spilled into an approximate overflow Bloom
+    /// filter (reported once via [`take_public_only_spilled`]).
+    spilled: bool,
+    /// Whether [`take_public_only_spilled`] has reported the overflow spill.
+    said_spilled: bool,
+    /// Number of oldest user-named templates evicted when `named_templates` reached
+    /// [`MAX_NAMED_LOCAL`] (reported via [`take_named_templates_dropped`]).
+    named_templates_dropped: u32,
+    /// Number of oldest concrete user-named local addresses evicted when `named_order` reached
+    /// [`MAX_NAMED_LOCAL`] (reported via [`take_named_local_dropped`]).
+    named_local_dropped: u32,
+    /// Ultimate fail-closed backstop: only engaged if an overflow filter itself exceeds 50% bit
+    /// density or more than [`MAX_PUBLIC_TEMPLATES`] entries that cannot safely spill into the
+    /// overflow filters accumulate. Reported via [`take_public_only_full`].
     saturated: bool,
     /// Whether [`take_public_only_full`] has said that capacity was reached.
     said_full: bool,
+}
+
+impl PublicOnly {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
+    fn flush_exact_to_overflow(&mut self) -> bool {
+        if self.saturated || self.exact.is_empty() {
+            return false;
+        }
+        let bloom = self.overflow_exact.get_or_insert_with(|| Box::new(Bloom::new()));
+        for url in self.exact.drain() {
+            bloom.insert(url.as_bytes());
+        }
+        self.spilled = true;
+        if bloom.is_dense() {
+            self.saturated = true;
+        }
+        true
+    }
+
+    fn template_in_overflow(&self, tpl: &PublicTemplate) -> bool {
+        if let [only] = tpl.authority_parts.as_slice() {
+            self.overflow_origins.as_deref().is_some_and(|b| b.contains_parts(&[tpl.scheme.as_bytes(), b"\0", only.as_bytes()]))
+        } else if let Some(last) = tpl.authority_parts.last()
+            && last.contains('.')
+            && last != "."
+        {
+            last.len() <= self.overflow_suffix_max_len
+                && self.overflow_suffixes.as_deref().is_some_and(|b| b.contains_parts(&[tpl.scheme.as_bytes(), b"\0", last.as_bytes()]))
+        } else {
+            false
+        }
+    }
+
+    fn flush_templates_to_overflow(&mut self) -> bool {
+        if self.saturated {
+            return false;
+        }
+        let origins = &mut self.overflow_origins;
+        let suffixes = &mut self.overflow_suffixes;
+        let suffix_max_len = &mut self.overflow_suffix_max_len;
+        let named_templates = &self.named_templates;
+        let mut shed = false;
+        self.templates.retain(|(tpl, seq)| {
+            // Keep templates that must override an older overlapping user-named template so
+            // relative precedence stays exact.
+            if named_templates.iter().any(|(nt, ns)| *ns < *seq && tpl.could_overlap(nt)) {
+                return true;
+            }
+            if let [only] = tpl.authority_parts.as_slice() {
+                let bloom = origins.get_or_insert_with(|| Box::new(Bloom::new()));
+                bloom.insert_parts(&[tpl.scheme.as_bytes(), b"\0", only.as_bytes()]);
+                shed = true;
+                false
+            } else if let Some(last) = tpl.authority_parts.last()
+                && last.contains('.')
+                && last != "."
+            {
+                let bloom = suffixes.get_or_insert_with(|| Box::new(Bloom::new()));
+                bloom.insert_parts(&[tpl.scheme.as_bytes(), b"\0", last.as_bytes()]);
+                *suffix_max_len = (*suffix_max_len).max(last.len());
+                shed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if shed {
+            self.spilled = true;
+        }
+        if origins.as_deref().is_some_and(Bloom::is_dense) || suffixes.as_deref().is_some_and(Bloom::is_dense) {
+            self.saturated = true;
+        }
+        shed
+    }
+
+    fn overflow_templates_match(&self, base: &str) -> bool {
+        if self.overflow_origins.is_none() && self.overflow_suffixes.is_none() {
+            return false;
+        }
+        let Some((scheme, authority, _)) = split_url_parts(base) else { return false };
+        let auth: std::borrow::Cow<'_, str> = if authority.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(authority.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(authority)
+        };
+        let scheme = scheme.as_bytes();
+        if let Some(bloom) = self.overflow_origins.as_deref()
+            && bloom.contains_parts(&[scheme, b"\0", auth.as_bytes()])
+        {
+            return true;
+        }
+        if let Some(bloom) = self.overflow_suffixes.as_deref()
+            && self.overflow_suffix_max_len > 0
+        {
+            // Probe every character boundary up to the longest stored suffix length so non-dot
+            // suffixes (e.g. `-tiles.example.net` from `https://{s}-tiles.example.net/...` or
+            // `0.0.1` from `http://{switch:127.,...}0.0.1/...`) never false-negative, without
+            // allocating per probe or scaling past the longest stored suffix.
+            for (idx, _) in auth.char_indices().rev() {
+                if auth.len() - idx > self.overflow_suffix_max_len {
+                    break;
+                }
+                if let Some(suffix) = auth.get(idx..)
+                    && bloom.contains_parts(&[scheme, b"\0", suffix.as_bytes()])
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 fn public_only() -> &'static Mutex<PublicOnly> {
@@ -596,18 +902,42 @@ fn record_public(base: &str) -> bool {
         p.named_order.retain(|item| item != base);
     }
     let mut changed = removed_named;
-    if let Some(tpl) = PublicTemplate::parse(base)
-        && !p.templates.contains(&tpl)
-    {
-        if p.templates.len() < MAX_PUBLIC_TEMPLATES {
-            p.templates.push(tpl);
-            changed = true;
-        } else if !p.saturated {
-            p.saturated = true;
-            changed = true;
+    if let Some(tpl) = PublicTemplate::parse(base) {
+        let before = p.named_templates.len();
+        p.named_templates.retain(|(existing, _)| existing != &tpl);
+        changed |= p.named_templates.len() != before;
+        let max_overlapping_named = p.named_templates.iter().filter(|(nt, _)| tpl.could_overlap(nt)).map(|(_, s)| *s).max();
+        if let Some(pos) = p.templates.iter().position(|(existing, _)| existing == &tpl) {
+            if let Some(ns) = max_overlapping_named
+                && p.templates.get(pos).is_some_and(|(_, existing_seq)| *existing_seq <= ns)
+            {
+                let next = p.next_seq();
+                if let Some((_, existing_seq)) = p.templates.get_mut(pos) {
+                    *existing_seq = next;
+                    changed = true;
+                }
+            }
+        } else if max_overlapping_named.is_none() && p.template_in_overflow(&tpl) {
+            // Already represented in the template overflow Bloom filter; avoid re-flushing.
+        } else {
+            if p.templates.len() >= MAX_PUBLIC_TEMPLATES {
+                let _ = p.flush_templates_to_overflow();
+            }
+            if p.templates.len() < MAX_PUBLIC_TEMPLATES {
+                let seq = p.next_seq();
+                p.templates.push((tpl, seq));
+                changed = true;
+            } else if !p.saturated {
+                p.saturated = true;
+                changed = true;
+            }
         }
     }
-    if !p.exact.contains(base) {
+    let already_overflow = p.overflow_exact.as_deref().is_some_and(|b| b.contains(base.as_bytes()));
+    if !p.exact.contains(base) && !already_overflow {
+        if p.exact.len() >= MAX_PUBLIC_ONLY {
+            let _ = p.flush_exact_to_overflow();
+        }
         if p.exact.len() < MAX_PUBLIC_ONLY {
             p.exact.insert(base.to_string());
             changed = true;
@@ -639,13 +969,24 @@ pub fn allow_named(url: &str) {
     let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
     p.exact.remove(base);
     if let Some(tpl) = PublicTemplate::parse(base) {
-        p.templates.retain(|existing| existing != &tpl);
+        p.templates.retain(|(existing, _)| existing != &tpl);
+        p.named_templates.retain(|(existing, _)| existing != &tpl);
+        if p.named_templates.len() >= MAX_NAMED_LOCAL {
+            p.named_templates.pop_front();
+            p.named_templates_dropped = p.named_templates_dropped.saturating_add(1);
+        }
+        let seq = p.next_seq();
+        p.named_templates.push_back((tpl, seq));
     }
     if p.named_local.insert(base.to_string()) {
         if p.named_order.len() >= MAX_NAMED_LOCAL
             && let Some(oldest) = p.named_order.pop_front()
         {
             p.named_local.remove(&oldest);
+            // Template allowances are tracked and counted separately in `named_templates`.
+            if PublicTemplate::parse(&oldest).is_none() {
+                p.named_local_dropped = p.named_local_dropped.saturating_add(1);
+            }
         }
         p.named_order.push_back(base.to_string());
     }
@@ -729,11 +1070,54 @@ pub fn ceiling_for(url: &str) -> crate::address::Reach {
         crate::address::Reach::Public
     } else if p.named_local.contains(base) {
         crate::address::Reach::Local
-    } else if p.templates.iter().any(|tpl| tpl.matches(base)) || p.saturated {
+    } else if p.saturated || p.overflow_exact.as_deref().is_some_and(|b| b.contains(base.as_bytes())) {
         crate::address::Reach::Public
     } else {
-        crate::address::Reach::Local
+        let pub_seq = p.templates.iter().filter(|(tpl, _)| tpl.matches(base)).map(|(_, s)| *s).max();
+        let named_seq = p.named_templates.iter().filter(|(tpl, _)| tpl.matches(base)).map(|(_, s)| *s).max();
+        match (pub_seq, named_seq) {
+            (Some(ps), Some(ns)) => {
+                if ps > ns {
+                    crate::address::Reach::Public
+                } else {
+                    crate::address::Reach::Local
+                }
+            }
+            (Some(_), None) => crate::address::Reach::Public,
+            (None, Some(_)) => crate::address::Reach::Local,
+            (None, None) => {
+                if p.overflow_templates_match(base) {
+                    crate::address::Reach::Public
+                } else {
+                    crate::address::Reach::Local
+                }
+            }
+        }
     }
+}
+
+/// Whether exact or template public-only restrictions have spilled into an approximate overflow
+/// Bloom filter and this hasn't been reported yet. True once, for the session to warn that an
+/// unrelated local address could rarely match a false positive until restart.
+pub fn take_public_only_spilled() -> bool {
+    let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
+    let new = p.spilled && !p.said_spilled;
+    p.said_spilled |= p.spilled;
+    new
+}
+
+/// Number of oldest user-named local tile templates evicted after [`MAX_NAMED_LOCAL`] was reached,
+/// resetting the pending count for the session to report.
+pub fn take_named_templates_dropped() -> u32 {
+    let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut p.named_templates_dropped)
+}
+
+/// Number of oldest concrete user-named local addresses evicted after [`MAX_NAMED_LOCAL`] was
+/// reached, resetting the pending count for the session to report.
+pub fn take_named_local_dropped() -> u32 {
+    let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut p.named_local_dropped)
 }
 
 /// Whether the addresses recorded as reaching only the internet ([`restrict_to_public`]) have
@@ -1056,7 +1440,7 @@ fn request(
     {
         return refused_request(url, e);
     }
-    let ceiling = from.map_or(crate::address::Reach::Local, |o| o.reach).min(ceiling_for(url));
+    let ceiling = from.map_or(crate::address::Reach::Local, |o| o.reach).narrow(ceiling_for(url));
     if ceiling == crate::address::Reach::Public
         && is_web_target(resource_of(url))
         && let Err(e) = crate::address::check_reach(resource_of(url), crate::address::Reach::Public)
@@ -1064,7 +1448,7 @@ fn request(
         return refused_request(url, e);
     }
     let epochs = archive_epochs().lock().unwrap_or_else(|e| e.into_inner());
-    let epoch = epochs.get(resource_of(url)).copied().unwrap_or(0);
+    let epoch = epochs.get(url);
     let now = Instant::now();
     let mut c = lock();
     c.tick += 1;
@@ -1076,7 +1460,7 @@ fn request(
         let (entry, stored_ceiling) = slot.for_reach(ceiling);
         match entry {
             Entry::Ready(p, _, origin) => {
-                if origin.as_ref().map_or(stored_ceiling <= ceiling, |o| o.reach <= ceiling) {
+                if origin.as_ref().map_or(stored_ceiling.within(ceiling), |o| o.reach.within(ceiling)) {
                     return (State::Ready(p.clone()), origin.clone(), None);
                 }
                 // The same name can resolve both locally and publicly. Retry through the
@@ -1191,11 +1575,13 @@ pub(crate) fn peek_from(url: &str, from: Option<&crate::address::Origin>) -> Opt
     c.tick += 1;
     let tick = c.tick;
     let slot = c.slots.get_mut(url)?;
-    let ceiling = from.map_or(crate::address::Reach::Local, |o| o.reach).min(ceiling_for(url));
+    let ceiling = from.map_or(crate::address::Reach::Local, |o| o.reach).narrow(ceiling_for(url));
     let (entry, stored_ceiling) = slot.for_reach(ceiling);
     match entry {
         Entry::Ready(p, _, origin) => {
-            if origin.as_ref().map_or(stored_ceiling > ceiling, |o| o.reach > ceiling) || from.is_some_and(|f| f.check(url).is_err()) {
+            if !origin.as_ref().map_or(stored_ceiling.within(ceiling), |o| o.reach.within(ceiling))
+                || from.is_some_and(|f| f.check(url).is_err())
+            {
                 return None;
             }
             let payload = p.clone();
@@ -1329,16 +1715,25 @@ fn forget_resources(resources: &std::collections::HashSet<String>, bases: &std::
 /// Reloads just this archive, including pending reads, metadata, directories, handles and
 /// derived styles. Call only after uncached validation succeeds. Older answers are discarded.
 pub fn reload_archive(url: &str) {
+    let resource = resource_of(url);
     let mut epochs = archive_epochs().lock().unwrap_or_else(|e| e.into_inner());
-    epochs.insert(url.to_string(), next_archive_revision());
-    lock().forget_archive(url);
-    let abandoned = crate::pmtiles::reload_archive(url);
-    crate::mbtiles::reload_archive(url);
-    crate::source::forget_archive(url);
-    crate::status::retain_urls(|u| u != url);
+    let floor_advanced = epochs.bump(resource, next_archive_revision());
+    {
+        let mut c = lock();
+        c.forget_archive(resource);
+        if let Some(floor) = floor_advanced {
+            c.forget_stale_pending(floor);
+        }
+    }
+    let abandoned = crate::pmtiles::reload_archive(resource);
+    let abandoned_untracked = floor_advanced.map(|_| crate::pmtiles::forget_untracked(&epochs.entries));
+    crate::mbtiles::reload_archive(resource);
+    crate::source::forget_archive(resource);
+    crate::status::retain_urls(|u| resource_of(u) != resource);
     drop(epochs);
     // Dropping callbacks can complete tile answers and start queued reads: never under locks.
     drop(abandoned);
+    drop(abandoned_untracked);
     notify();
 }
 
@@ -1357,13 +1752,24 @@ pub(crate) fn retire_cog(url: &str, retire: impl FnOnce() -> bool) {
 /// Header-table decisions and rendered-cache retirement share the completion lock. No I/O
 /// or callbacks may run in `change`: returned actions run after releasing this lock.
 pub(crate) fn change_cog_header<T>(url: &str, change: impl FnOnce() -> (T, bool)) -> T {
+    let resource = resource_of(url);
     let mut epochs = archive_epochs().lock().unwrap_or_else(|e| e.into_inner());
     let (result, replaced) = change();
-    if replaced {
-        epochs.insert(url.to_string(), next_archive_revision());
-        lock().forget_archive(url);
-    }
+    let abandoned_untracked = if replaced {
+        let floor_advanced = epochs.bump(resource, next_archive_revision());
+        {
+            let mut c = lock();
+            c.forget_archive(resource);
+            if let Some(floor) = floor_advanced {
+                c.forget_stale_pending(floor);
+            }
+        }
+        floor_advanced.map(|_| crate::pmtiles::forget_untracked(&epochs.entries))
+    } else {
+        None
+    };
     drop(epochs);
+    drop(abandoned_untracked);
     if replaced {
         notify();
     }
@@ -2261,10 +2667,48 @@ pub fn download_blocking_with_origin_within(
     omit: &'static [u16],
     ceiling: crate::address::Reach,
 ) -> Result<Fetched, String> {
-    let ceiling = ceiling.min(ceiling_for(url));
+    let ceiling = ceiling.narrow(ceiling_for(url));
     crate::address::check_reach(url, ceiling)?;
     let agent = if ceiling == crate::address::Reach::Public { native::public_agent(timeout) } else { native::download_agent(timeout) };
     native::fetch_answer(&agent, &download_address(url, max), ceiling, true, omit).map_err(|f| f.text())
+}
+
+/// Downloads `url` into `out` a chunk at a time, never holding the body: up to `cap` bytes (not
+/// bound by [`MAX_DOWNLOAD`], which is for what is held in memory), giving up after `timeout`, and
+/// reaching no wider than `ceiling` (nor than [`ceiling_for`] the address). Returns the bytes
+/// written. `out` may hold part of a failed download: write to a file that is installed only on
+/// success. [`rustgis_data::progress::check`] is looked at before each chunk of 64 KiB, so Cancel
+/// stops it within one read; a stop is an error naming [`CANCELLED_READ`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn download_blocking_into(
+    url: &str,
+    cap: u64,
+    timeout: std::time::Duration,
+    ceiling: crate::address::Reach,
+    out: &mut dyn std::io::Write,
+) -> Result<u64, String> {
+    /// Counts what goes through to `out`.
+    struct Counted<'a> {
+        out: &'a mut dyn std::io::Write,
+        written: u64,
+    }
+    impl std::io::Write for Counted<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.out.write(buf)?;
+            self.written = self.written.saturating_add(n as u64);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.out.flush()
+        }
+    }
+    let ceiling = ceiling.narrow(ceiling_for(url));
+    crate::address::check_reach(url, ceiling)?;
+    let agent = if ceiling == crate::address::Reach::Public { native::public_agent(timeout) } else { native::download_agent(timeout) };
+    let mut counted = Counted { out, written: 0 };
+    native::fetch_answer_into(&agent, &download_address(url, MAX_DOWNLOAD), ceiling, &mut native::Sink { out: &mut counted, cap })
+        .map_err(|f| f.text())?;
+    Ok(counted.written)
 }
 
 /// Like [`download_blocking`], keeping the final post-redirect [`crate::address::Origin`] and
@@ -2382,7 +2826,7 @@ pub fn post_with_origin(url: &str, post: Post, public: bool, done: FetchedDone) 
     let done: FetchedDone = Box::new(move |r| {
         done(crate::logins::check(&key).map_err(str::to_string).and(r).and_then(|f| {
             crate::address::check_reach(f.origin.url(), ceiling)?;
-            if f.origin.reach() > ceiling {
+            if !f.origin.reach().within(ceiling) {
                 return Err("the fetched answer exceeds its request's network reach".into());
             }
             Ok(f)
@@ -2514,7 +2958,7 @@ pub(crate) fn head_with_ceiling(url: &str, ceiling: crate::address::Reach, done:
         done(Err(e));
         return;
     }
-    let ceiling = ceiling.min(ceiling_for(url));
+    let ceiling = ceiling.narrow(ceiling_for(url));
     let still = current_still();
     let done: HeadDone = Box::new(move |r| with_optional_still(still, || done(r)));
     if let Err(e) = crate::address::check_reach(url, ceiling) {
@@ -2582,7 +3026,7 @@ fn fetch_reached(url: String, ceiling: crate::address::Reach, done: FetchedDone,
         done(Err(e));
         return;
     }
-    let ceiling = ceiling.min(ceiling_for(&url));
+    let ceiling = ceiling.narrow(ceiling_for(&url));
     let still = current_still();
     let done: FetchedDone = Box::new(move |r| with_optional_still(still, || done(r)));
     let target = resource_of(&url);
@@ -3160,10 +3604,7 @@ mod native {
             let ceiling = if self.public_only { Reach::Public } else { Reach::Local };
             let all = self.inner.resolve(uri, config, timeout)?;
             let mut kept = self.empty();
-            for a in all.iter().filter(|a| {
-                let reach = crate::address::ip_reach(a.ip());
-                reach != crate::address::Reach::Forbidden && ceiling != crate::address::Reach::Forbidden && reach <= ceiling
-            }) {
+            for a in all.iter().filter(|a| crate::address::ip_reach(a.ip()).within(ceiling)) {
                 kept.push(*a);
             }
             if kept.is_empty() {
@@ -3462,7 +3903,10 @@ mod native {
         let public = checked_agent(config_builder(std::time::Duration::from_secs(2)).build(), super::tests::LocalAnswer(address), true);
         let url = "http://first-public.example/style.json";
         assert!(
-            fetch_answer_with_public(&selected, &public, url, Reach::Local, false, &[]).unwrap_err().to_string().contains("resolves to")
+            fetch_answer_with_public(&selected, &public, url, Reach::Local, false, &[], None)
+                .unwrap_err()
+                .to_string()
+                .contains("resolves to")
         );
         assert!(head_with_public(&selected, &public, url).unwrap_err().contains("resolves to"));
         assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
@@ -3557,7 +4001,7 @@ mod native {
                 };
                 crate::logins::check(url).map_err(str::to_string)?;
                 let (resp, reached) = connected(|| req.call()).map_err(unanswered)?;
-                ceiling = ceiling.min(reached);
+                ceiling = ceiling.narrow(reached);
                 diagnostics.answered(resp.status().as_u16());
                 let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
                 if resp.status().is_redirection() {
@@ -3671,7 +4115,7 @@ mod native {
                 return Err(format!("larger than {} bytes", post.max).into());
             }
             crate::logins::check(url).map_err(str::to_string)?;
-            let origin = Origin { url: bound, reach: reached.min(ceiling) };
+            let origin = Origin { url: bound, reach: reached.narrow(ceiling) };
             Ok(Fetched { validators: Default::default(), bytes: buf, origin })
         })();
         diagnostics
@@ -4389,7 +4833,59 @@ mod native {
         detail: bool,
         omit: &'static [u16],
     ) -> Result<Fetched, Failure> {
-        fetch_answer_with_public(agent, shared_public_agent(), url, initial, detail, omit)
+        fetch_answer_with_public(agent, shared_public_agent(), url, initial, detail, omit, None)
+    }
+
+    /// Where [`fetch_answer_into`] puts a body, and the most bytes it may have.
+    pub(super) struct Sink<'a> {
+        pub(super) out: &'a mut dyn std::io::Write,
+        pub(super) cap: u64,
+    }
+
+    /// [`fetch_answer`] for a whole file kept on disk: the body goes to `sink` a chunk at a time and
+    /// the answer holds none of it. The cap is the sink's, not the marker's (which stops at
+    /// [`MAX_DOWNLOAD`]).
+    pub(super) fn fetch_answer_into(agent: &ureq::Agent, url: &str, initial: Reach, sink: &mut Sink<'_>) -> Result<Fetched, Failure> {
+        fetch_answer_with_public(agent, shared_public_agent(), url, initial, true, &[], Some(sink))
+    }
+
+    /// The bytes read from a body at a time when it is kept on disk.
+    const SAVE_CHUNK: usize = 64 << 10;
+
+    /// Copies a body to `sink`, looking at Cancel before each chunk, and refusing one past the cap
+    /// (before writing any when its length said so).
+    pub(super) fn save_body(
+        body: impl std::io::Read,
+        total: Option<u64>,
+        sink: &mut Sink<'_>,
+        cut: &dyn Fn(std::io::Error) -> Failure,
+    ) -> Result<(), Failure> {
+        use std::io::Read;
+        let cap = sink.cap;
+        if total.is_some_and(|n| n > cap) {
+            return Err(format!("larger than {cap} bytes").into());
+        }
+        // The decoded bytes are counted, so a compressed body can't expand past the cap.
+        let mut body = Wanted::new(body, total).take(cap.saturating_add(1));
+        let mut chunk = vec![0u8; SAVE_CHUNK];
+        let mut written = 0u64;
+        loop {
+            if rustgis_data::progress::check().is_err() {
+                return Err(super::CANCELLED_READ.into());
+            }
+            let n = match body.read(&mut chunk) {
+                Ok(n) => n,
+                // As `read_to_end` does: an interrupted read is tried again, not a failed download.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(cut(e)),
+            };
+            let Some(part) = chunk.get(..n).filter(|p| !p.is_empty()) else { return Ok(()) };
+            written = written.saturating_add(n as u64);
+            if written > cap {
+                return Err(format!("larger than {cap} bytes").into());
+            }
+            sink.out.write_all(part).map_err(|e| Failure::from(e.to_string()))?;
+        }
     }
 
     /// The request path with both pools explicit, so redirect DNS is tested without live DNS.
@@ -4400,6 +4896,7 @@ mod native {
         initial: Reach,
         detail: bool,
         omit: &'static [u16],
+        mut sink: Option<&mut Sink<'_>>,
     ) -> Result<Fetched, Failure> {
         use std::io::Read;
         // Kept over the tries of a dropped range: once any try carried a login, what comes back is
@@ -4438,6 +4935,9 @@ mod native {
             let max = limit.unwrap_or(MAX_BYTES);
             let (url, mut tail) = super::split_tail(url);
             let (url, mut range) = super::split_range(url);
+            if sink.is_some() && (range.is_some() || tail.is_some()) {
+                return Err("a download kept on disk is of the whole file".into());
+            }
             if let Some((a, b)) = range
                 && super::range_len(a, b).is_none()
             {
@@ -4505,7 +5005,7 @@ mod native {
                     dropped_now.set(matches!(&e, ureq::Error::Io(io) if dropped(io)));
                     unanswered(e)
                 })?;
-                ceiling = ceiling.min(reached);
+                ceiling = ceiling.narrow(reached);
                 let status = resp.status().as_u16();
                 diagnostics.answered(status);
                 // A data host refusing the request (or the token): say what to do. Not to an anonymous
@@ -4631,6 +5131,22 @@ mod native {
             let mut buf = Vec::new();
             if !resp.status().is_success() {
                 return Err(format!("HTTP {}", resp.status().as_u16()).into());
+            }
+            // A file kept on disk is the whole of it, never a part.
+            if let Some(sink) = sink.as_deref_mut() {
+                if range.is_some() || tail.is_some() {
+                    return Err("a download kept on disk is of the whole file".into());
+                }
+                if partial {
+                    return Err(rustgis_data::diagnostics::message_with_address(
+                        url,
+                        "the server answered with partial content (HTTP 206) when the whole file was asked for",
+                    )
+                    .into());
+                }
+                let total = body_length(&resp);
+                save_body(resp.body_mut().with_config().limit(sink.cap.saturating_add(2)).reader(), total, sink, &cut)?;
+                return Ok(Fetched { validators, bytes: buf, origin });
             }
             // The last bytes asked for and the whole file answered: fine when it is no longer.
             if let Some(n) = tail.filter(|_| resp.status().as_u16() != 206) {
@@ -5790,6 +6306,180 @@ mod tests {
         // not try to read the promised body (which would yield an unexpected EOF).
         let base = serve(vec!["HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\ntile".into()]);
         assert!(download_blocking_limited(&base, 3).unwrap_err().contains("larger than"));
+    }
+
+    /// What [`download_blocking_into`] gives `url` with `cap`: the bytes it wrote to a sink that
+    /// notes each write, and its answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn saved(url: &str, cap: u64) -> (Vec<usize>, Vec<u8>, Result<u64, String>) {
+        struct Sink(Vec<usize>, Vec<u8>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.push(buf.len());
+                self.1.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Sink(Vec::new(), Vec::new());
+        let answer = download_blocking_into(url, cap, std::time::Duration::from_secs(10), crate::address::Reach::Local, &mut sink);
+        (sink.0, sink.1, answer)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn answer_of(body: &[u8]) -> Vec<u8> {
+        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        r.extend_from_slice(body);
+        r
+    }
+
+    /// A body bigger than a chunk reaches the sink in pieces, whole and in order, past what memory-bound
+    /// downloads take of a cap they were given.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_into_writes_a_body_in_chunks() {
+        let _turn = turn();
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let (writes, got, answer) = saved(&serve_bytes(vec![answer_of(&body)]), 1 << 30);
+        assert_eq!(answer, Ok(body.len() as u64));
+        assert_eq!(got, body);
+        assert!(writes.len() >= 3 && writes.iter().all(|n| *n <= 64 << 10), "{writes:?}");
+        // A cap beyond the 512 MiB of a download held in memory is taken as given.
+        let (_, got, answer) = saved(&serve_bytes(vec![answer_of(b"abc")]), 1 << 40);
+        assert_eq!((got.as_slice(), answer), (&b"abc"[..], Ok(3)));
+    }
+
+    /// A body past the cap is refused: at once, writing nothing, when its length says so; as it is
+    /// read when it doesn't say; and counting what a compressed body expands to.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_into_refuses_a_body_past_its_cap() {
+        let _turn = turn();
+        let (writes, _, answer) = saved(&serve_bytes(vec![answer_of(b"abcd")]), 3);
+        assert_eq!(answer, Err("larger than 3 bytes".into()));
+        assert!(writes.is_empty(), "{writes:?}");
+        assert_eq!(saved(&serve_bytes(vec![answer_of(b"abc")]), 3).2, Ok(3));
+        assert_eq!(saved(&serve_bytes(vec![answer_of(b"")]), 3).2, Ok(0));
+        // No length: read to its end, including bodies well past the reader's cap + 2 limit.
+        let open = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd".to_vec();
+        assert_eq!(saved(&serve_bytes(vec![open.clone()]), 3).2, Err("larger than 3 bytes".into()));
+        assert_eq!(saved(&serve_bytes(vec![open]), 4).2, Ok(4));
+        let mut long_open = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        long_open.extend_from_slice(&[b'z'; 100]);
+        assert_eq!(saved(&serve_bytes(vec![long_open]), 3).2, Err("larger than 3 bytes".into()));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n".to_vec();
+        assert_eq!(saved(&serve_bytes(vec![chunked]), 3).2, Err("larger than 3 bytes".into()));
+        // A body a few bytes long that expands to 4096.
+        let data = vec![b'x'; 4096];
+        let zip = rustgis_data::zip::write(&[("body".into(), data.clone())]).unwrap();
+        let mut gzip = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+        gzip.extend(miniz_oxide::deflate::compress_to_vec(&data, 6));
+        gzip.extend_from_slice(&zip[14..18]);
+        gzip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", gzip.len())
+                .into_bytes();
+        response.extend_from_slice(&gzip);
+        assert_eq!(saved(&serve_bytes(vec![response.clone()]), 64).2, Err("larger than 64 bytes".into()));
+        let (_, got, answer) = saved(&serve_bytes(vec![response]), 4096);
+        assert_eq!((got, answer), (data, Ok(4096)));
+    }
+
+    /// A body that ends before its length, and a sink that can't take it, are failures.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_into_fails_on_a_short_body_and_on_a_full_sink() {
+        let _turn = turn();
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcd".to_vec();
+        assert!(saved(&serve_bytes(vec![short]), 100).2.is_err());
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("no room"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let url = serve_bytes(vec![answer_of(b"abc")]);
+        let why = download_blocking_into(&url, 100, std::time::Duration::from_secs(10), crate::address::Reach::Local, &mut Full);
+        assert!(why.is_err_and(|e| e.contains("no room")));
+    }
+
+    /// An unsolicited HTTP 206 Partial Content response is refused and writes nothing, so a
+    /// partial answer is never saved as a whole file.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_into_refuses_an_unsolicited_partial_response() {
+        let _turn = turn();
+        let partial =
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd".to_vec();
+        let (writes, _, answer) = saved(&serve_bytes(vec![partial]), 100);
+        assert!(answer.is_err_and(|e| e.contains("HTTP 206")));
+        assert!(writes.is_empty(), "{writes:?}");
+    }
+
+    /// A range or tail address passed to [`download_blocking_into`] is refused before response
+    /// handling, even when the server answers HTTP 204.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_into_refuses_range_and_tail_even_on_204() {
+        let _turn = turn();
+        let empty = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec();
+        let base = serve_bytes(vec![empty.clone(), empty]);
+        let range_url = format!("{base}{RANGE}0-3");
+        let tail_url = format!("{base}{TAIL}4");
+        assert_eq!(saved(&range_url, 100).2, Err("a download kept on disk is of the whole file".into()));
+        assert_eq!(saved(&tail_url, 100).2, Err("a download kept on disk is of the whole file".into()));
+    }
+
+    /// An interrupted read (`EINTR`) in `save_body` is retried rather than failing the download.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn save_body_retries_interrupted_reads() {
+        struct Flaky(u8);
+        impl std::io::Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal")),
+                    2 => {
+                        let data = b"hello";
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut sink = native::Sink { out: &mut out, cap: 64 };
+        native::save_body(Flaky(0), Some(5), &mut sink, &|e| Failure::from(e.to_string())).unwrap();
+        assert_eq!(out, b"hello");
+    }
+
+    /// Cancel is looked at before each chunk: a run stopped before the first writes nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_into_stops_when_cancelled() {
+        struct Stopped;
+        impl rustgis_data::progress::Probe for Stopped {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let _turn = turn();
+        let url = serve_bytes(vec![answer_of(b"abc")]);
+        let installed = rustgis_data::progress::install(Some(std::sync::Arc::new(Stopped)));
+        let (writes, _, answer) = saved(&url, 100);
+        drop(installed);
+        assert!(answer.is_err_and(|e| e.contains(CANCELLED_READ)));
+        assert!(writes.is_empty(), "{writes:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -9552,13 +10242,47 @@ Connection: close
         for i in 0..(MAX_PUBLIC_ONLY + 8) {
             restrict_to_public(&format!("https://e.example/asset-{i}.tif"));
         }
-        assert!(take_public_only_full(), "a full table is said");
-        assert!(!take_public_only_full(), "once");
+        // Overflow moves old entries into bounded Bloom filters without locking unrelated URLs into Public.
+        assert!(!take_public_only_full(), "overflow bloom avoids permanent saturation");
         assert_eq!(ceiling_for(first_exact), crate::address::Reach::Public);
         assert_eq!(ceiling_for("https://dated.example/2025/01/15.tif"), crate::address::Reach::Public);
-        assert_eq!(ceiling_for("https://unseen.example/other.tif"), crate::address::Reach::Public, "saturated table fails closed");
+        assert_eq!(ceiling_for("https://t0.example/4/5/6.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("https://e.example/asset-0.tif"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("https://unseen.example/other.tif"), crate::address::Reach::Local, "unseen URL stays Local");
+        // User-named LAN templates allow their expanded tile URLs even alongside restrictions.
+        allow_named("http://192.168.1.5/{z}/{x}/{y}.png");
+        assert_eq!(ceiling_for("http://192.168.1.5/4/5/6.png"), crate::address::Reach::Local);
+        // Restricting a specific expanded tile still overrides an earlier named template.
+        restrict_to_public("http://192.168.1.5/9/1/2.png");
+        assert_eq!(ceiling_for("http://192.168.1.5/9/1/2.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("http://192.168.1.5/4/5/6.png"), crate::address::Reach::Local);
         allow_named("https://192.168.1.5/logo.png");
         assert_eq!(ceiling_for("https://192.168.1.5/logo.png"), crate::address::Reach::Local);
+    }
+
+    #[test]
+    fn archive_epochs_share_resource_key_and_reclaim_with_floor() {
+        let mut epochs = ArchiveEpochs::default();
+        let raw_archive = "https://example.com/tiles.pmtiles";
+        let tile_url = format!("pmtiles:3/2/1@{raw_archive}");
+        let range_url = format!("{raw_archive}#rustgis-range=0-15");
+        assert_eq!(epochs.get(raw_archive), 0);
+        assert_eq!(epochs.get(&tile_url), 0);
+        // Reloading by a tile/range spelling updates the canonical resource seen by every lookup.
+        epochs.bump(&tile_url, 1);
+        assert_eq!(epochs.get(raw_archive), 1);
+        assert_eq!(epochs.get(&tile_url), 1);
+        assert_eq!(epochs.get(&range_url), 1);
+        let pre_reclaim_epoch = epochs.get(raw_archive);
+        // Pushing past MAX_ARCHIVE_EPOCHS reclaims the oldest entries and raises `floor`, so a
+        // stale completion captured at `pre_reclaim_epoch` is still rejected.
+        for i in 2..=(MAX_ARCHIVE_EPOCHS as u64 + 16) {
+            epochs.bump(&format!("https://example.com/archive-{i}.pmtiles"), i);
+        }
+        assert!(epochs.entries.len() <= MAX_ARCHIVE_EPOCHS, "entries stay bounded: {}", epochs.entries.len());
+        assert!(epochs.floor > pre_reclaim_epoch, "floor must advance past reclaimed epoch");
+        assert_ne!(epochs.get(raw_archive), pre_reclaim_epoch, "stale pre-reclaim epoch must not match");
+        assert!(epochs.get(raw_archive) >= epochs.floor);
     }
     #[test]
     fn direct_warp_and_authority_changing_expansions_keep_public_reach() {
@@ -10041,5 +10765,147 @@ Connection: close
         assert_eq!(e, "http status: 404");
         let e = download_blocking_omitting_within(&format!("{base}/d"), 1024, within, &[403]).unwrap_err();
         assert_eq!(e, "http status: 404: gone");
+    }
+
+    #[test]
+    fn template_overflow_suffix_matches_dash_and_non_dot_boundaries() {
+        let _turn = turn();
+        *public_only().lock().unwrap() = PublicOnly::default();
+        // Dash-prefixed and non-dot authority suffixes must remain Public after template overflow.
+        restrict_to_public("https://{s}-tiles.example.net/{z}/{x}/{y}.png");
+        restrict_to_public("http://{switch:127.,unused}0.0.1/{z}/{x}/{y}.png");
+        for i in 0..=MAX_PUBLIC_TEMPLATES {
+            restrict_to_public(&format!("https://{{s}}.t{i}.example.org/{{z}}/{{x}}/{{y}}.png"));
+        }
+        assert_eq!(ceiling_for("https://a-tiles.example.net/0/0/0.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("http://127.0.0.1/0/0/0.png"), crate::address::Reach::Public);
+        // Bounded suffix probing still matches stored suffixes behind a very long authority prefix
+        // and leaves unrelated long authorities Local.
+        let long_prefix = "a".repeat(4096);
+        assert_eq!(ceiling_for(&format!("https://{long_prefix}-tiles.example.net/0/0/0.png")), crate::address::Reach::Public);
+        assert_eq!(ceiling_for(&format!("https://{long_prefix}.unrelated.example.invalid/0/0/0.png")), crate::address::Reach::Local);
+        *public_only().lock().unwrap() = PublicOnly::default();
+    }
+
+    #[test]
+    fn overflow_exact_preserves_precedence_over_named_template_and_is_idempotent() {
+        let _turn = turn();
+        *public_only().lock().unwrap() = PublicOnly::default();
+        assert!(!take_public_only_spilled(), "clean run reports no spill");
+        assert_eq!(take_named_templates_dropped(), 0, "clean run reports no dropped named templates");
+        // Restrict a concrete URL, spill exact into overflow_exact, then allow_named a broader template.
+        let concrete = "http://127.0.0.1/0/0/0.png";
+        assert!(record_public(concrete));
+        for i in 1..=MAX_PUBLIC_ONLY {
+            let _ = record_public(&format!("http://127.0.0.1/0/0/{i}.png"));
+        }
+        assert!(take_public_only_spilled(), "spilling exact into Bloom must report once");
+        assert!(!take_public_only_spilled(), "spill notice fires only once");
+        allow_named("http://127.0.0.1/{z}/{x}/{y}.png");
+        // Overflowed concrete restriction must remain Public even after broader named template allowance.
+        assert_eq!(ceiling_for(concrete), crate::address::Reach::Public);
+        // Re-recording the overflowed concrete URL must be idempotent.
+        assert!(!record_public(concrete));
+        // Exceeding MAX_NAMED_LOCAL must report dropped named templates (1 prior + MAX_NAMED_LOCAL + 1 = 2 dropped).
+        for i in 0..=MAX_NAMED_LOCAL {
+            allow_named(&format!("http://127.0.0.1/t{i}/{{z}}/{{x}}/{{y}}.png"));
+        }
+        assert_eq!(take_named_templates_dropped(), 2);
+        assert_eq!(take_named_templates_dropped(), 0);
+        // Clean concrete allow_named calls below MAX_NAMED_LOCAL report no dropped addresses;
+        // exceeding MAX_NAMED_LOCAL reports each evicted concrete allowance.
+        assert_eq!(take_named_local_dropped(), 0, "clean run reports no dropped named addresses");
+        *public_only().lock().unwrap() = PublicOnly::default();
+        for i in 0..MAX_NAMED_LOCAL {
+            allow_named(&format!("http://127.0.0.1/exact-{i}.tif"));
+        }
+        assert_eq!(take_named_local_dropped(), 0, "at limit reports no dropped named addresses");
+        allow_named("http://127.0.0.1/exact-overflow-1.tif");
+        allow_named("http://127.0.0.1/exact-overflow-2.tif");
+        assert_eq!(take_named_local_dropped(), 2);
+        assert_eq!(take_named_local_dropped(), 0);
+        *public_only().lock().unwrap() = PublicOnly::default();
+    }
+
+    #[test]
+    fn later_public_template_overrides_broader_named_template_and_overflow_template_rerecord_is_idempotent() {
+        let _turn = turn();
+        *public_only().lock().unwrap() = PublicOnly::default();
+        allow_named("http://127.0.0.1/{z}/{x}/{y}.png");
+        restrict_to_public("http://127.0.0.1/0/{x}/{y}.png");
+        assert_eq!(ceiling_for("http://127.0.0.1/0/1/2.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("http://127.0.0.1/5/1/2.png"), crate::address::Reach::Local);
+        // Flush unrelated public templates into overflow and ensure re-recording them is idempotent.
+        for i in 0..=MAX_PUBLIC_TEMPLATES {
+            let _ = record_public(&format!("https://t{i}.example.org/{{z}}/{{x}}/{{y}}.png"));
+        }
+        assert!(!record_public("https://t0.example.org/{z}/{x}/{y}.png"));
+        assert_eq!(ceiling_for("http://127.0.0.1/0/1/2.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("http://127.0.0.1/5/1/2.png"), crate::address::Reach::Local);
+        *public_only().lock().unwrap() = PublicOnly::default();
+    }
+
+    #[test]
+    fn unrelated_same_scheme_wildcard_restrictions_do_not_saturate_past_named_lan_template() {
+        let _turn = turn();
+        *public_only().lock().unwrap() = PublicOnly::default();
+        allow_named("http://192.168.1.5/{z}/{x}/{y}.png");
+        allow_named("http://{s}.lan.local/{z}/{x}/{y}.png");
+        for i in 0..=(MAX_PUBLIC_TEMPLATES + 8) {
+            restrict_to_public(&format!("http://{{s}}.t{i}.example.org/{{z}}/{{x}}/{{y}}.png"));
+        }
+        assert!(!take_public_only_full(), "unrelated wildcard templates must spill instead of saturating");
+        assert_eq!(ceiling_for("http://192.168.1.5/1/2/3.png"), crate::address::Reach::Local);
+        assert_eq!(ceiling_for("http://a.lan.local/1/2/3.png"), crate::address::Reach::Local);
+        assert_eq!(ceiling_for("http://a.t0.example.org/1/2/3.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("http://unseen.example.invalid/1/2/3.png"), crate::address::Reach::Local);
+        *public_only().lock().unwrap() = PublicOnly::default();
+    }
+
+    #[test]
+    fn template_in_overflow_respects_suffix_max_len_even_on_bloom_collision() {
+        // Simulate a Bloom filter with every bit set so any contains_parts call collides.
+        let p = PublicOnly {
+            overflow_suffixes: Some(Box::new(Bloom { bits: [u64::MAX; 2048], set_bits: 2048 * 64 })),
+            overflow_suffix_max_len: ".short.io".len(),
+            ..PublicOnly::default()
+        };
+        let short_tpl = PublicTemplate::parse("https://{s}.short.io/{z}/{x}/{y}.png").unwrap();
+        let long_tpl = PublicTemplate::parse("https://{s}.much-longer.example.net/{z}/{x}/{y}.png").unwrap();
+        assert!(p.template_in_overflow(&short_tpl));
+        assert!(
+            !p.template_in_overflow(&long_tpl),
+            "a suffix longer than overflow_suffix_max_len must not be skipped on a Bloom false positive"
+        );
+    }
+
+    #[test]
+    fn archive_epoch_floor_reclaim_clears_stale_pending_slots() {
+        let _turn = turn();
+        clear();
+        let unrelated = "https://example.test/unrelated-pending-tile.png";
+        let initial_epoch = archive_epoch(unrelated);
+        {
+            let mut c = lock();
+            c.slots.insert(
+                unrelated.to_string(),
+                Slot {
+                    entry: Entry::Pending,
+                    ceiling: crate::address::Reach::Public,
+                    other: None,
+                    used: 1,
+                    asked: Instant::now(),
+                    epoch: initial_epoch,
+                },
+            );
+        }
+        for i in 0..=(MAX_ARCHIVE_EPOCHS + 8) {
+            reload_archive(&format!("https://example.test/reloaded-{i}.pmtiles"));
+        }
+        assert!(
+            !lock().slots.contains_key(unrelated),
+            "advancing archive-epoch floor must clear stale Pending slots for untracked resources"
+        );
+        clear();
     }
 }

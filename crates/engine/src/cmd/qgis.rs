@@ -512,9 +512,13 @@ fn add_groups(s: &mut Session, project: &qgis::Project, came_in: &[CameIn], repo
         }
     }
     // Parents come before the groups in them, so no link should be dropped; said if one is.
-    let dropped = m.tidy_groups();
-    if dropped > 0 {
-        report.approximated("", format!("groups whose place in another couldn't be kept ({dropped}), put at the top level"));
+    let tidy = m.tidy_groups();
+    if tidy.parents > 0 {
+        report.approximated("", format!("groups whose place in another couldn't be kept ({}), put at the top level", tidy.parents));
+    }
+    if tidy.anchors > 0 {
+        report
+            .approximated("", format!("empty groups with an invalid position anchor ({}), moved to the end of their level", tidy.anchors));
     }
     for (name, group, faded) in outside {
         let opacity = if faded { " and the opacity of a group drawn as one holding it" } else { "" };
@@ -2081,7 +2085,7 @@ fn frame_place(m: &rustgis_map::Map, t: &rustgis_data::raster::crs::Transformer,
         return None;
     }
     let center = flat.inverse(e.center())?;
-    let per = (flat.ground_per_unit(e.center()) * m.body().ratio()).max(1e-9);
+    let per = m.ground_per_unit(e.center()).max(1e-9);
     let scale = e.width() * per / (w_mm / 1000.0);
     scale.is_finite().then_some((center, scale))
 }
@@ -2919,6 +2923,7 @@ fn map_code_of_definition(def: &str) -> Option<String> {
     use rustgis_data::raster::{Crs, wkt};
     match Crs::parse(def).ok()? {
         Crs::WebMercator => Some("mercator".to_string()),
+        Crs::Engineering => Some(rustgis_map::Projection::Engineering.code().to_string()),
         Crs::Epsg(n) => Some(format!("EPSG:{n}")),
         Crs::Custom(_) => wkt::esri_code(def).map(|n| format!("ESRI:{n}")),
         Crs::LonLat => None,

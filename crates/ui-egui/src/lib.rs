@@ -550,7 +550,7 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
 pub const SCRIPT_FILE_MAX_BYTES: usize = 1024 * 1024;
 
 /// Maximum portable shortcut document size: saved overrides plus room for version metadata.
-pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + 100;
+pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_PREF_ENVELOPE_BYTES + 100;
 
 /// Starts the name of a file the web shell's tool file picker put in the inbox: it goes to the
 /// Tools pane's file parameter, not onto the map.
@@ -606,6 +606,13 @@ pub(crate) fn work_off_frame<T, E: From<String>>(name: &str, slot: &Slot<Result<
     work_off_frame_with(|work| std::thread::Builder::new().name(name.into()).spawn(work).map(drop), slot, work);
 }
 
+/// [`work_off_frame`] keeping the thread-refusal error in logical order for callers that
+/// interpolate it into another `i18n::fmt` message.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn work_off_frame_raw<T, E: From<String>>(name: &str, slot: &Slot<Result<T, E>>, work: impl FnOnce() + Send + 'static) {
+    work_off_frame_raw_with(|work| std::thread::Builder::new().name(name.into()).spawn(work).map(drop), slot, work);
+}
+
 /// [`work_off_frame`], its thread started by `spawn`, which a test can make refuse.
 fn work_off_frame_with<T, E: From<String>>(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
@@ -617,9 +624,26 @@ fn work_off_frame_with<T, E: From<String>>(
     }
 }
 
+/// [`work_off_frame_raw`], its thread started by `spawn`, which a test can make refuse.
+#[cfg(not(target_arch = "wasm32"))]
+fn work_off_frame_raw_with<T, E: From<String>>(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    slot: &Slot<Result<T, E>>,
+    work: impl FnOnce() + Send + 'static,
+) {
+    if let Err(e) = spawn(Box::new(work)) {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(E::from(thread_refused_raw(&e))));
+    }
+}
+
+/// What a job the system refused a thread for says, in logical order so `i18n::fmt` shapes it once.
+pub(crate) fn thread_refused_raw(e: &std::io::Error) -> String {
+    i18n::fmt_raw("The system refused a thread to do this on ({error}); try again", &[("error", &e.to_string())])
+}
+
 /// What a job the system refused a thread for says, in the interface's language.
 pub(crate) fn thread_refused(e: &std::io::Error) -> String {
-    i18n::fmt("The system refused a thread to do this on ({error}); try again", &[("error", &e.to_string())])
+    i18n::display(&thread_refused_raw(e))
 }
 
 #[cfg(test)]
@@ -636,6 +660,33 @@ mod work_off_frame_tests {
         super::work_off_frame_with(|_| Err(std::io::Error::other("no threads left")), &slot, move || r.store(true, Ordering::Relaxed));
         let landed = slot.lock().unwrap().take();
         assert!(landed.is_some_and(|r| r.is_err_and(|e| e.contains("no threads left"))));
+        assert!(!ran.load(Ordering::Relaxed));
+    }
+
+    /// `work_off_frame_raw_with` records the refusal in logical order without running the closure.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_raw_thread_ends_the_job_in_logical_order() {
+        struct ResetLang(crate::i18n::Lang);
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                crate::i18n::set_current(self.0);
+            }
+        }
+        let _reset = ResetLang(crate::i18n::current());
+        crate::i18n::set_current(crate::i18n::Lang::from_code("fa").expect("Persian catalog"));
+        let slot: super::Slot<Result<(), String>> = super::Slot::default();
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        super::work_off_frame_raw_with(
+            |_| Err(std::io::Error::other("no threads left")),
+            &slot,
+            move || {
+                r.store(true, Ordering::Relaxed);
+            },
+        );
+        let err = slot.lock().unwrap().take().unwrap().unwrap_err();
+        assert_eq!(err, "سیستم از دادن یک رشته پردازشی برای انجام این کار خودداری کرد (no threads left)؛ دوباره تلاش کنید");
         assert!(!ran.load(Ordering::Relaxed));
     }
 }
@@ -745,9 +796,9 @@ pub(crate) struct UnderWay {
     pub rows: Option<(u64, u64)>,
 }
 
-/// Where a PDF download's bytes and drawn page land ([`UiState::page_reads`]).
+/// Where a download's shared bytes and worker read land ([`UiState::page_reads`]).
 #[cfg(not(target_arch = "wasm32"))]
-type PageRead = Slot<Result<(Vec<u8>, rustgis_engine::cmd::raster::DownloadRead), String>>;
+type PageRead = Slot<Result<(std::sync::Arc<Vec<u8>>, String, rustgis_engine::cmd::raster::DownloadRead), String>>;
 
 /// See [`UiState::window_reads`].
 type WindowRead = (
@@ -2342,6 +2393,32 @@ fn sync_state_said(app: &mut RustGisApp, landed: Landed) {
         Some("edited") => i18n::fmt("{layer} was edited since it was read from {file}", &args),
         Some("sourceChanged") => i18n::fmt("{file} changed since {layer} was read from it ({parts})", &args),
         _ => i18n::fmt("{layer} was edited, and {file} changed, since the layer was read from it ({parts})", &args),
+    };
+    app.session.notify(text, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn label_report_said(app: &mut RustGisApp, landed: Landed) {
+    let Landed::Ran(Ok(v)) = landed else { return };
+    let layers = v.get("layers").and_then(Value::as_array);
+    let (mut placed, mut unplaced, mut moved) = (0u64, 0u64, 0u64);
+    for entry in layers.into_iter().flatten() {
+        placed = placed.saturating_add(entry.get("placed").and_then(Value::as_u64).unwrap_or(0));
+        unplaced = unplaced.saturating_add(entry.get("unplaced").and_then(Value::as_u64).unwrap_or(0));
+        moved = moved.saturating_add(entry.get("moved").and_then(Value::as_u64).unwrap_or(0));
+    }
+    let text = if placed == 0 && unplaced == 0 {
+        tl!("Label Report: no labels placed or unplaced").to_string()
+    } else if moved > 0 {
+        i18n::fmt(
+            "Label Report: {placed} placed ({moved} moved), {unplaced} unplaced",
+            &[("placed", &placed.to_string()), ("moved", &moved.to_string()), ("unplaced", &unplaced.to_string())],
+        )
+    } else {
+        i18n::fmt(
+            "Label Report: {placed} placed, {unplaced} unplaced",
+            &[("placed", &placed.to_string()), ("unplaced", &unplaced.to_string())],
+        )
     };
     app.session.notify(text, false);
 }
@@ -4990,6 +5067,7 @@ impl RustGisApp {
         self.workflow.spectral.clear();
         self.workflow.spectral.clear_zone();
         crate::analysispane::forget_similar(&mut self.workflow);
+        crate::analysispane::forget_route(&mut self.workflow);
         (self.workflow.result, self.workflow.error) = (None, None);
         self.ws.task_edit = None;
         self.ws.task_step = 0;
@@ -5226,11 +5304,23 @@ impl RustGisApp {
             if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "analysis.lineOfSight", params);
             }
+            // Routing builds and searches the line network off the window thread, with progress and Cancel.
+            if id == "analysis.route" {
+                return readjob::run(self, "analysis.route", params);
+            }
             // Zooming to a layer read in place measures the features its definition query shows
             // (#4301): the database asked, on a thread of its own.
             if let Some(command) = rustgis_engine::cmd::shown::COMMANDS.into_iter().find(|c| *c == id)
                 && rustgis_engine::cmd::shown::measures(&self.session, command, &params)
             {
+                return readjob::run(self, command, params);
+            }
+            // Applying or pasting a symbology that reads `$area` on a layer whose counts aren't
+            // cached yet scans off the window thread, with Cancel (#4381).
+            if let Some(command) = rustgis_engine::cmd::design::AREA_COMMANDS.into_iter().find(|c| *c == id)
+                && rustgis_engine::cmd::design::measures_ambiguous_areas(&self.session, command, &params)
+            {
+                let params = if params.is_null() { json!({}) } else { params };
                 return readjob::run(self, command, params);
             }
             // Selecting by radius measures every drawn feature: on a thread of its own (#3241).
@@ -5258,8 +5348,7 @@ impl RustGisApp {
                     "project.save" => "project.save",
                     _ => "project.saveAs",
                 };
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start(command, params, exportjob::start);
             }
             // Publishing hashes, reads and writes the whole file: on a thread of its own, with
             // progress and Cancel, as an export is.
@@ -5267,21 +5356,41 @@ impl RustGisApp {
                 let params = if params.is_null() { json!({}) } else { params };
                 // Refused before it starts (another export running, no record): said, as Command
                 // Search shows no answer.
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, "source.publish", params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start("source.publish", params, exportjob::start);
+            }
+            // Exporting a layer to a database writes every feature: on a thread of its own, with
+            // progress and Cancel, as an export is.
+            if id == "pg.exportLayer" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return self.dispatch_background_start("pg.exportLayer", params, exportjob::start);
             }
             // A block's model waits for elevation tiles and draws its texture (#2319).
             if id == "map.exportBlock" {
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, "map.exportBlock", params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start("map.exportBlock", params, exportjob::start);
             }
-            // Table exports, field packages and STAC downloads can all work on large inputs; an
-            // animation draws up to 3,000 frames (#4600).
-            if let Some(command) =
-                ["share.exportTable", "offline.package", "stac.download", "animation.export"].into_iter().find(|c| *c == id)
+            // Table exports, field packages, Share As / Manage shares and STAC downloads can all
+            // work on large inputs; an animation draws up to 3,000 frames (#4600, #2922).
+            if let Some(command) = [
+                "share.exportTable",
+                "offline.package",
+                "stac.download",
+                "animation.export",
+                "share.webMap",
+                "share.webLayer",
+                "share.locator",
+                "share.geodataService",
+                "share.webScene",
+                "share.linkChart",
+                "share.saveWebMap",
+                "share.replaceWebLayer",
+                "share.saveWebScene",
+                "share.saveWebLinkChart",
+                "share.upload",
+            ]
+            .into_iter()
+            .find(|c| *c == id)
             {
-                let mark = self.session.notice_mark();
-                return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start(command, params, exportjob::start);
             }
             // A command that makes a raster grows with its input: on a thread of its own, its
             // progress and Cancel in the Workflows pane, when asked here (Command Search; the
@@ -5290,15 +5399,19 @@ impl RustGisApp {
             if params.get("ran").is_none_or(Value::is_null)
                 && let Some((command, name)) = rustgis_engine::cmd::workflows::runs_in_background(id)
             {
-                let mark = self.session.notice_mark();
-                return analysispane::start_from_dispatch(self, command, name, params).inspect_err(|e| self.command_failed(id, e, mark));
+                return self.dispatch_background_start(command, params, |app, command, params| {
+                    analysispane::start_from_dispatch(app, command, name, params)
+                });
             }
-            // Converting the labels of a layer read in place reads all of its source first, on a
-            // thread of its own, whoever asks (a click, the assistant).
-            if id == "labels.convert"
-                && self.session.layer_id(&params).ok().and_then(|l| self.session.map().layer(l)).is_some_and(|l| l.is_streamed())
-            {
+            // Placing labels and building annotations can hold the window even when all
+            // features are already in memory (#4601).
+            if id == "labels.convert" {
                 return readjob::run(self, "labels.convert", params);
+            }
+            // Counting placed/unplaced labels draws a frame of vector layers (#4950).
+            if id == "labels.report" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run_then(self, "labels.report", params, Some(label_report_said));
             }
         }
         // While a project is read to open, the one it replaces doesn't change: what changed would
@@ -5346,6 +5459,24 @@ impl RustGisApp {
         let mark = self.session.notice_mark();
         self.command_failed(id, &error, mark);
         error
+    }
+
+    /// Reports a start refusal in Messages and the failure toast, with what it left.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dispatch_background_start(
+        &mut self,
+        command: &'static str,
+        params: Value,
+        start: impl FnOnce(&mut Self, &'static str, Value) -> rustgis_engine::CmdResult,
+    ) -> rustgis_engine::CmdResult {
+        let mark = self.session.begin_background_start(command, &params);
+        let result = start(self, command, params);
+        if let Err(error) = &result {
+            let text = rustgis_engine::Session::redacted(error);
+            log::info!("{command}: {}", text.as_str());
+        }
+        self.session.end_background_start(mark, &result);
+        result
     }
 
     /// Reports failures before engine dispatch as well as execution, without repeating its notice.
@@ -5448,7 +5579,9 @@ impl RustGisApp {
                 result
             }
             AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
-            AppDispatch::Direct => self.session.run(id, &params),
+            // What the failure left and what it was about go with its notice, for its toast and
+            // History entry; the error itself is its text, as from every other path.
+            AppDispatch::Direct => self.session.run_detailed(id, &params).map_err(String::from),
         };
         r = self.deliver_gp_files(r);
         // A reload acknowledges what it read; a save into a watched file is RustGIS's own write.
@@ -6276,10 +6409,11 @@ impl RustGisApp {
                 self.workflow.pick = None;
                 match section.and_then(|s| analysispane::SECTIONS.iter().find(|x| x.0 == s)) {
                     Some((id, _)) => {
-                        // Opening the same Similar section preserves its pending/completed result,
-                        // including when the pane was hidden while the worker finished.
-                        if *id != "similar" || self.workflow.section != *id {
+                        // Opening the same Similar or Network section preserves its pending/completed
+                        // result, including when the pane was hidden while the worker finished.
+                        if (*id != "similar" && *id != "network") || self.workflow.section != *id {
                             analysispane::forget_similar(&mut self.workflow);
+                            analysispane::forget_route(&mut self.workflow);
                             self.workflow.result = None;
                             self.workflow.error = None;
                         }
@@ -7489,42 +7623,54 @@ impl RustGisApp {
             }
             // Record Task: starts recording, or stops and makes the task (named `name`, else
             // "Recorded Task"). Says whether it is recording and how many steps it has.
-            "ui.taskRecord" => match self.ws.recording.take() {
-                None => {
-                    self.ws.recording = Some(Vec::new());
-                    self.ws.recording_full = false;
-                    self.ws.recording_undo_said = false;
-                    self.ws.recording_shared_said.clear();
-                    self.ws.recording_key_said = false;
-                    self.ws.recording_paste_said = false;
-                    self.ws.record_name.clear();
-                    return Ok(json!({"recording": true, "steps": 0}));
+            "ui.taskRecord" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ws.recording.is_some()
+                    && let Some(tool) = crate::exportjob::recorded_running_name(self)
+                {
+                    return Err(crate::i18n::fmt(
+                        "{tool} is still running: wait for it, or cancel it, before stopping recording.",
+                        &[("tool", tl_raw!(tool))],
+                    ));
                 }
-                Some(steps) if steps.is_empty() => {
-                    self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
-                    return Ok(json!({"recording": false, "steps": 0}));
-                }
-                Some(steps) => {
-                    let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Recorded Task");
-                    let n = steps.len();
-                    let r = match self.session.run("task.new", &json!({"name": name, "steps": &steps})) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            // The exercise stays recorded: stopping again tries again.
-                            self.ws.recording = Some(steps);
-                            return Err(e);
-                        }
-                    };
-                    if let Some(task) = r.get("task").and_then(Value::as_str) {
-                        self.ws.task = task.to_string();
-                        self.ws.task_step = 0;
-                        self.ws.task_edit = None;
-                        self.ws.task_editing = true;
+                match self.ws.recording.take() {
+                    None => {
+                        self.ws.recording = Some(Vec::new());
+                        self.ws.recording_full = false;
+                        self.ws.recording_undo_said = false;
+                        self.ws.recording_shared_said.clear();
+                        self.ws.recording_key_said = false;
+                        self.ws.recording_paste_said = false;
+                        self.ws.record_name.clear();
+                        return Ok(json!({"recording": true, "steps": 0}));
                     }
-                    self.ui.open_right(RightPane::Tasks);
-                    return Ok(json!({"recording": false, "steps": n, "task": r.get("task")}));
+                    Some(steps) if steps.is_empty() => {
+                        self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
+                        return Ok(json!({"recording": false, "steps": 0}));
+                    }
+                    Some(steps) => {
+                        let name =
+                            p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Recorded Task");
+                        let n = steps.len();
+                        let r = match self.session.run("task.new", &json!({"name": name, "steps": &steps})) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                // The exercise stays recorded: stopping again tries again.
+                                self.ws.recording = Some(steps);
+                                return Err(e);
+                            }
+                        };
+                        if let Some(task) = r.get("task").and_then(Value::as_str) {
+                            self.ws.task = task.to_string();
+                            self.ws.task_step = 0;
+                            self.ws.task_edit = None;
+                            self.ws.task_editing = true;
+                        }
+                        self.ui.open_right(RightPane::Tasks);
+                        return Ok(json!({"recording": false, "steps": n, "task": r.get("task")}));
+                    }
                 }
-            },
+            }
             "ui.pane.jobs" => toggle_right(&mut self.ui, RightPane::Jobs),
             "ui.pane.profile" => toggle_right(&mut self.ui, RightPane::Profile),
             "ui.pane.timeSeries" => toggle_right(&mut self.ui, RightPane::TimeSeries),
@@ -8287,7 +8433,17 @@ impl RustGisApp {
                     self.dialogs.open_on_table(which, &self.session, id)?;
                     return Ok(Value::Null);
                 }
+                // Select By Attributes opened as a failure's fix targets the layer that failed.
+                let select_layer = if which == "selectByAttributes" && p.get("layer").is_some_and(|v| !v.is_null()) {
+                    let id = self.session.layer_id(p)?;
+                    self.session.map().layer(id).map(|l| l.name.clone())
+                } else {
+                    None
+                };
                 self.dialogs.open(which, &self.session)?;
+                if let Some(layer) = select_layer {
+                    self.dialogs.layer = layer;
+                }
                 // Rename Map / Rename Layout remember which one (`target`, by name; default the
                 // one in view), so renaming another from the Browser leaves the view alone.
                 if matches!(which, "renameMap" | "renameLayout") {
@@ -8892,8 +9048,7 @@ impl RustGisApp {
             match r {
                 Ok(bytes) => {
                     let landed = serviceui::Landed { id, url, params: p, origin };
-                    // A PDF's page is drawn, and a GRIB or ASCII file read, on a thread first, so a large one
-                    // doesn't hold the window.
+                    // Draw pages and read supported file formats off the window thread.
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(page) = rustgis_engine::cmd::raster::download_page(&landed.url, &landed.params, &bytes) {
                         self.draw_page(landed, bytes, page);
@@ -8904,7 +9059,7 @@ impl RustGisApp {
                 Err(e) => self.landed_failed(id, &url, &p, e),
             }
         }
-        // PDF pages drawn (and GRIB/ASCII files read) on threads, added with their downloads' bytes.
+        // Worker reads, added with their downloads' bytes.
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut drawn = Vec::new();
@@ -8920,8 +9075,8 @@ impl RustGisApp {
             }
             for (landed, r) in drawn {
                 match r {
-                    Ok((bytes, page)) => {
-                        let current = self.session.download_landed_page(landed.id, bytes, page);
+                    Ok((bytes, name, page)) => {
+                        let current = self.session.download_landed_page(landed.id, bytes, name, &landed.params, page);
                         self.add_download(landed, current);
                     }
                     Err(e) => self.landed_failed(landed.id, &landed.url, &landed.params, e),
@@ -9375,7 +9530,7 @@ impl RustGisApp {
     /// past [`MAX_WINDOW_READS`] under way, or where the OS gives no thread, it waits in
     /// [`UiState::page_queue`] and is tried again each frame: held, listed under way and
     /// cancellable, until a thread can be had (never drawn on the frame, and the download isn't
-    /// lost). Whether it started now. Cancel takes it
+    /// lost). Returns false only while the read is waiting to retry. Cancel takes it
     /// off the list and gives up its turn; a GRIB file's read under way stops once the message or
     /// band it is on is done ([`read_download`]), and a drawing under way (one step the renderer
     /// can't stop) finishes, its page dropped.
@@ -9388,6 +9543,10 @@ impl RustGisApp {
         bytes: Vec<u8>,
         (name, page, place, layers): (String, Option<String>, bool, bool),
     ) -> bool {
+        if let Err(error) = self.session.download_continues(landed.id) {
+            self.landed_failed(landed.id, &landed.url, &landed.params, error);
+            return true;
+        }
         if self.windows_held() >= MAX_WINDOW_READS {
             self.ui.page_queue.push((landed, bytes, (name, page, place, layers)));
             return false;
@@ -9397,7 +9556,7 @@ impl RustGisApp {
         let land = slot.clone();
         let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let leaving = left.clone();
-        // A Parquet file's rows are read as its add asks ("fields", "stream").
+        // The worker reads the source as the add requests it.
         let params = landed.params.clone();
         // Kept here too, so a thread the OS refuses doesn't take the download with it.
         let bytes = std::sync::Arc::new(bytes);
@@ -9409,8 +9568,7 @@ impl RustGisApp {
                 Some(_) => read_download(&name, &bytes, (page.as_deref(), place, layers), &params, &leaving),
                 None => Err(tl!("given up before it was read: it was cancelled, or its project was closed").to_string()),
             };
-            let bytes = std::sync::Arc::try_unwrap(bytes).unwrap_or_else(|shared| (*shared).clone());
-            *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read.map(|r| (bytes, r)));
+            *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read.map(|r| (bytes, name, r)));
             // As a window's read: the next read waits for the frame to take this one (or for it to
             // be cancelled, or the app to be gone), so one read raster at most waits to be added.
             while std::sync::Arc::strong_count(&land) > 1 && land.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
@@ -11595,6 +11753,7 @@ const DEFAULTS_TO_ACTIVE_LAYER: &[&str] = &[
     "share.locator",
     "pg.saveEdits",
     "pg.discardEdits",
+    "pg.exportLayer",
     "gpkg.saveEdits",
     "gpkg.discardEdits",
     "zarr.reduce",
@@ -12141,6 +12300,34 @@ mod record_tests {
             assert_eq!(omitted, usize::from(succeeded), "{outcome}: {notices:?}");
             assert_eq!(notices.iter().filter(|n| n.error).count(), usize::from(!succeeded), "{outcome}: {notices:?}");
         }
+    }
+
+    /// A download claimed on another map gives up before taking a worker slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stale_geo_package_download_does_not_start_decoding() {
+        let mut app = RustGisApp::with_sample();
+        let url = "https://example.org/sites.gpkg";
+        let params = json!({"url": url});
+        app.session.request_url(&params).unwrap();
+        let request = app.session.take_url_requests().pop().unwrap();
+        let id = app.session.download_started_for(&request).unwrap();
+        app.session.run("map.new", &json!({"name": "Other"})).unwrap();
+
+        app.ui.downloads.push(crate::Download {
+            id,
+            url: url.to_string(),
+            params,
+            slot: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(vec![0; 16])))),
+            progress: Default::default(),
+            reach: Default::default(),
+        });
+        app.poll_data_downloads();
+
+        assert!(app.ui.page_reads.is_empty(), "the stale download should not start decoding");
+        assert!(app.ui.page_queue.is_empty());
+        assert!(!app.session.download_under_way(id));
+        assert!(app.session.notices.iter().any(|n| n.error && n.text.contains("another map")));
     }
 
     /// A WCS coverage's download keeps the system it was asked for in (`coverageCrs`, from

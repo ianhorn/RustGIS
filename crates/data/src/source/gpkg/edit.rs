@@ -339,7 +339,7 @@ impl EditTable {
                 let same_nan = matches!((&previous, attr), (Value::Float(a), Value::Float(b)) if a.is_nan() && b.is_nan());
                 if previous != *attr && !same_nan {
                     sets.push(format!("{} = ?", quote(columns.get(c).ok_or_else(|| self.shape_error())?)));
-                    args.push(sql_value(attr, field.ty));
+                    args.push(sql_value(attr.view(), field.ty));
                     count_utc(&mut utc_dates, &mut fine_dates, i, attr, field.ty);
                 }
             }
@@ -436,7 +436,7 @@ impl EditTable {
                 if *attr != Value::Null {
                     let field = fields.get(i).ok_or_else(|| self.shape_error())?;
                     names.push(quote(columns.get(c).ok_or_else(|| self.shape_error())?));
-                    args.push(sql_value(attr, field.ty));
+                    args.push(sql_value(attr.view(), field.ty));
                     count_utc(&mut utc_dates, &mut fine_dates, i, attr, field.ty);
                 }
             }
@@ -789,7 +789,7 @@ impl FeatureWrites {
 /// Counts `attr` in field `i` when it is a date-time at an offset other than UTC's, which the
 /// save writes in UTC, and when it has digits past the millisecond, which it writes rounded.
 fn count_utc(counts: &mut [usize], fine: &mut [usize], i: usize, attr: &Value, ty: crate::FieldType) {
-    if crate::io::past_millisecond(attr, ty)
+    if crate::io::past_millisecond(attr.view(), ty)
         && let Some(n) = fine.get_mut(i)
     {
         *n += 1;
@@ -1754,6 +1754,91 @@ mod tests {
                 } else {
                     assert_eq!(saved.unwrap().unwrap().changes.updated, 1);
                 }
+            }
+        }
+    }
+
+    /// A read that splits by type gives a collection's every part, nested ones too, in the layer of
+    /// its type with the feature's id and attributes, beside the features of that type alone. It
+    /// says only what can't be read as lost. A table whose features each have one type isn't split.
+    #[test]
+    fn gpkg_collections_split_into_a_layer_for_each_type() {
+        use super::super::super::{FeatureSource, gpkg_mem::GpkgMemSource, split::materialize};
+        use crate::{GeometryType, loss::LossCode};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.gpkg");
+        let c = Coord::new;
+        let point = |x: f64| Geometry::Point(c(x, 1.0));
+        let line = |n: usize| Geometry::Line(vec![(0..n).map(|i| c(i as f64, 5.0)).collect()]);
+        let polygon = Geometry::Polygon(vec![vec![vec![c(3.0, 3.0), c(4.0, 3.0), c(4.0, 4.0), c(3.0, 3.0)]]]);
+        let collection = |members: &[Vec<u8>]| {
+            let mut body = vec![1, 7, 0, 0, 0, members.len() as u8, 0, 0, 0];
+            body.extend(members.concat());
+            body
+        };
+        let mut ds = crate::Dataset::new("c", GeometryType::Point, vec![Field::new("name", crate::FieldType::Text)]);
+        for name in ["point", "mixed", "polygon", "none"] {
+            ds.push(Some(point(0.0)), vec![Value::Text(name.into())]);
+        }
+        super::super::write(&ds, &path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        register_functions(&conn).unwrap();
+        conn.execute("UPDATE gpkg_geometry_columns SET geometry_type_name = 'GEOMETRY'", []).unwrap();
+        let whole = Extent::new(0.0, 0.0, 9.0, 9.0);
+        let store = |row: i64, body: &[u8]| {
+            let sql = "UPDATE c SET geom = ?1 WHERE rowid = ?2";
+            conn.execute(sql, rusqlite::params![header_blob(body, &whole, 4326), row]).unwrap();
+        };
+        store(3, &wkb::encode(&polygon));
+        conn.execute("UPDATE c SET geom = NULL WHERE rowid = 4", []).unwrap();
+        let read = || {
+            let file = GpkgSource::open(&path, None).unwrap();
+            let upload = GpkgMemSource::open_shared(super::super::super::Shared(Arc::new(std::fs::read(&path).unwrap())), None).unwrap();
+            [&file as &dyn FeatureSource, &upload].map(|source| {
+                let (ds, mut report) = materialize(source).unwrap();
+                let mut layers = std::mem::take(&mut report.split);
+                layers.insert(0, ds);
+                let rows = |l: &crate::Dataset| {
+                    l.features.rows().map(|r| (r.id(), r.geometry().cloned(), r.value(0).to_string())).collect::<Vec<_>>()
+                };
+                let layers: Vec<_> = layers.iter().map(|l| (l.name.clone(), l.geometry_type, rows(l))).collect();
+                let lost = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedGeometry)).count();
+                (layers, lost, report.messages.texts().any(|t| t.contains("1 feature has more than one geometry type")))
+            })
+        };
+        let row = |id: u64, geometry: Option<Geometry>, name: &str| (id, geometry, name.to_string());
+        // One type in each feature: one layer, of several types.
+        for (layers, lost, said) in read() {
+            assert_eq!((layers.len(), layers[0].0.as_str(), layers[0].2.len(), lost, said), (1, "c", 4, 0, false));
+        }
+        for unusable in [false, true] {
+            // Its second point is in a collection that starts with another type.
+            let nested = collection(&[wkb::encode(&polygon), wkb::encode(&point(2.0))]);
+            let mut members = vec![wkb::encode(&point(1.0)), nested, wkb::encode(&line(2))];
+            if unusable {
+                members.push(wkb::encode(&line(1)));
+            }
+            store(2, &collection(&members));
+            for (layers, lost, said) in read() {
+                let points = Geometry::MultiPoint(vec![c(1.0, 1.0), c(2.0, 1.0)]);
+                assert_eq!(
+                    layers,
+                    // As many polygons as points: the rows without geometry stay with the polygons.
+                    [
+                        (
+                            "c polygons".to_string(),
+                            GeometryType::Polygon,
+                            vec![row(2, Some(polygon.clone()), "mixed"), row(3, Some(polygon.clone()), "polygon"), row(4, None, "none")]
+                        ),
+                        (
+                            "c points".to_string(),
+                            GeometryType::Point,
+                            vec![row(1, Some(point(0.0)), "point"), row(2, Some(points), "mixed")]
+                        ),
+                        ("c lines".to_string(), GeometryType::Polyline, vec![row(2, Some(line(2)), "mixed")]),
+                    ]
+                );
+                assert_eq!((lost, said), (usize::from(unusable), true));
             }
         }
     }
