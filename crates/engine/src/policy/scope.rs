@@ -111,6 +111,11 @@ impl Kind {
             Kind::User | Kind::Peer => false,
         }
     }
+    /// Whether a model wrote this caller's calls itself: the Assistant's or an MCP agent's (any
+    /// access level), not a plugin or saved item it runs, whose calls their authors wrote.
+    pub(super) fn model_written(&self) -> bool {
+        matches!(self, Kind::Assistant(_) | Kind::Agent { .. })
+    }
     /// Whether a scope of this kind may exercise reserved connection/account authority in the
     /// operation `node` it is running (an Assistant or an agent below full access only in one it
     /// was approved for it).
@@ -282,6 +287,13 @@ pub(crate) struct Continuation {
     pub(super) tables: Vec<(u32, serde_json::Value)>,
     pub(super) time_sources: Option<Vec<(u64, u32, String)>>,
     pub(super) s3: Option<Vec<crate::render::rustgis_tiles::s3::AccountIdentity>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Continuation {
+    pub(crate) fn started_on(&self) -> crate::StartedOn {
+        crate::StartedOn::new(self.opened, self.map, self.node.only_layer())
+    }
 }
 
 /// A deferred local source open belongs to the project installed by its own command.
