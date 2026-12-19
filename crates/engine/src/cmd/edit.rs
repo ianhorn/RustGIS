@@ -1277,7 +1277,7 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
             .and_then(Json::as_u64)
             .ok_or_else(|| super::required_parameter(p, "row", "row is required (a non-negative whole number)"))?,
     )
-    .map_err(|_| "no such row")?;
+    .map_err(|_| ErrorCode::RowNotFound.message("no such row"))?;
     let fi = field_of(s, t, ps(p, "field").ok_or_else(|| super::required_parameter(p, "field", "field is required (text)"))?)?;
     let raw = p.get("value").cloned().unwrap_or(Json::Null);
     let input = Value::from_json(&raw);
@@ -1291,6 +1291,9 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
             let v = typed(raw, ty)?;
             let loss = numeric_loss(&input, &v, ty);
             // Looked at before writing: a write copies rows shared with the Undo snapshot (#2431).
+            if ds.features.row(row).is_none() {
+                return Err(ErrorCode::RowNotFound.message("no such row"));
+            }
             ds.features.set_value(row, fi, v).ok_or("no such row")?;
             let table = ds.name.clone();
             if let Some(key) = loss {
@@ -1313,7 +1316,7 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
     // Keep the existing finite coercion, but say when it discards information.
     let loss = numeric_loss(&input, &v, ty);
     // Looked at before writing: a write copies rows shared with the Undo snapshot (#2431).
-    let f = l.dataset.features.row(row).ok_or("no such row")?;
+    let f = l.dataset.features.row(row).ok_or_else(|| ErrorCode::RowNotFound.message("no such row"))?;
     f.values().nth(fi).ok_or("no such row")?;
     let before = f.to_feature();
     l.dataset.features.set_value(row, fi, v);
@@ -3059,13 +3062,34 @@ mod tests {
     fn attribute_parameter_errors_match_prepared_tables_without_changing_history() {
         use crate::cmd::reads::{read_ahead, read_land};
         use rustgis_data::error::ErrorCode::{InvalidParameter, MissingParameter};
+        let standing = |s: &Session| {
+            let history =
+                |steps: &[crate::Step]| steps.iter().map(|step| json!([step.0, step.1, step.2, step.3, step.4])).collect::<Vec<_>>();
+            json!({"project": s.project, "activeLayer": s.active_layer, "tableLayer": s.table_layer,
+                "tableStandalone": s.table_standalone, "selectedLayers": s.selected_layers(),
+                "state": s.state, "saved": s.saved_state(), "dirty": s.dirty(),
+                "undo": history(&s.undo), "redo": history(&s.redo)})
+        };
         let (mut observed_routes, mut expected_routes) = (Vec::new(), Vec::new());
         for route in ["layer", "table", "prepared table"] {
             let mut s = Session::new(crate::Project::default());
-            let mut ds = Dataset::new("inputs", GeometryType::None, vec![Field::new("n", FieldType::Double)]);
-            ds.push(None, vec![Value::Float(7.0)]);
+            let mut ds = Dataset::new(
+                "inputs",
+                GeometryType::None,
+                vec![Field::new("n", FieldType::Double), Field::new("Name", FieldType::Text), Field::new("NAME", FieldType::Text)],
+            );
+            ds.push(None, vec![Value::Float(7.0), Value::Text("a".into()), Value::Text("b".into())]);
             let target =
                 if route == "layer" { json!({"layer": s.map_mut().add_dataset(ds)}) } else { json!({"table": s.project.add_table(ds)}) };
+            if route == "layer" {
+                let id = target["layer"].as_u64().unwrap() as u32;
+                s.active_layer = Some(id);
+                s.table_layer = Some(id);
+                s.map_mut().layer_mut(id).unwrap().selection = vec![0];
+            } else {
+                s.project.tables[0].selection = vec![0];
+                s.table_standalone = Some(s.project.tables[0].id);
+            }
             s.run("edit.enable", &json!({"on": true})).unwrap();
             let invoke = |s: &mut Session, command, mut p: Json| {
                 p.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
@@ -3080,7 +3104,9 @@ mod tests {
             };
             invoke(&mut s, "edit.setValue", json!({"row": 0, "field": "n", "value": 3})).unwrap();
             s.run("edit.undo", &json!({})).unwrap();
-            let before = serde_json::to_value(&s.project).unwrap();
+            s.mark_saved();
+            assert!(s.can_undo() && s.can_redo());
+            let before = standing(&s);
             let history = (s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>());
             let mut observed = Vec::new();
             let mut expected = Vec::new();
@@ -3130,9 +3156,46 @@ mod tests {
             ] {
                 observed.push(invoke(&mut s, command, p.clone()).unwrap_err());
                 expected.push(code.message(detail));
-                assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "{route}: {command} {p}");
+                assert_eq!(standing(&s), before, "{route}: {command} {p}");
                 assert_eq!((s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>()), history, "{route}: {command} {p}");
             }
+            for (p, code, detail) in [
+                (json!({"row": 1, "field": "n", "value": 2}), Some("error.row-not-found"), "no such row"),
+                (json!({"row": 1, "field": "gone", "value": 2}), Some("error.field-not-found"), "no field named 'gone'"),
+                (json!({"row": 1, "value": 2}), Some("error.missing-parameter"), "field is required (text)"),
+                (
+                    json!({"row": 1, "field": "name", "value": 2}),
+                    None,
+                    "field name 'name' is ambiguous: case-insensitive collision between 'Name' and 'NAME'; use an exact field name",
+                ),
+                (json!({"row": 1, "field": "n", "value": "inf"}), None, "'inf' isn't a finite number, which a Double field holds"),
+                (json!({"row": {}, "field": "n"}), Some("error.invalid-parameter"), "row is required (a non-negative whole number)"),
+                (json!({"row": true, "field": "n"}), Some("error.invalid-parameter"), "row is required (a non-negative whole number)"),
+            ] {
+                let error = invoke(&mut s, "edit.setValue", p.clone()).unwrap_err();
+                assert_eq!(error.split_once("] ").map_or(error.as_str(), |(_, detail)| detail), detail, "{route}: {p}");
+                observed.push(error);
+                expected.push(code.map_or_else(|| detail.to_string(), |code| format!("[{code}] {detail}")));
+                assert_eq!(standing(&s), before, "{route}: {p}");
+            }
+            #[cfg(target_pointer_width = "32")]
+            {
+                let error = invoke(&mut s, "edit.setValue", json!({"row": u64::MAX, "field": "gone"})).unwrap_err();
+                observed.push(error);
+                expected.push("[error.row-not-found] no such row".to_string());
+                assert_eq!(standing(&s), before);
+            }
+            // A valid row still writes after all refusals, and its history remains usable.
+            invoke(&mut s, "edit.setValue", json!({"row": 0, "field": "n", "value": 9.25})).unwrap();
+            let t = super::target(&s, &target).unwrap();
+            assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(9.25));
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(7.0));
+            s.run("edit.redo", &json!({})).unwrap();
+            assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(9.25));
+            s.run("edit.undo", &json!({})).unwrap();
+            invoke(&mut s, "edit.setValue", json!({"row": 0, "field": "n", "value": 3})).unwrap();
+            s.run("edit.undo", &json!({})).unwrap();
             observed_routes.push((route, observed));
             expected_routes.push((route, expected));
             s.run("edit.redo", &json!({})).unwrap();
@@ -3150,6 +3213,48 @@ mod tests {
             assert_eq!(data(&s, t).unwrap().value(0, 0), &Value::Float(4.5));
         }
         assert_eq!(observed_routes, expected_routes);
+    }
+
+    #[test]
+    fn set_value_row_absence_keeps_script_and_task_context() {
+        use rustgis_data::error::ErrorCode;
+        let mut observed = Vec::new();
+        for table in [false, true] {
+            for task in [false, true] {
+                let mut s = Session::new(crate::Project::default());
+                let mut ds = Dataset::new("inputs", GeometryType::None, vec![Field::new("n", FieldType::Double)]);
+                ds.push(None, vec![Value::Float(7.0)]);
+                let target = if table { json!({"table": s.project.add_table(ds)}) } else { json!({"layer": s.map_mut().add_dataset(ds)}) };
+                s.run("edit.enable", &json!({"on": true})).unwrap();
+                let mut p = target.clone();
+                p.as_object_mut().unwrap().extend(json!({"row": 1, "field": "n", "value": 2}).as_object().unwrap().clone());
+                if task {
+                    s.run(
+                        "task.new",
+                        &json!({"name": "Row edit", "steps": [{"title": "Edit row", "command": "edit.setValue", "params": p}]}),
+                    )
+                    .unwrap();
+                }
+                let before = serde_json::to_value(&s.project).unwrap();
+                let history = (s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>());
+                let error = if task {
+                    s.run("task.run", &json!({"task": "Row edit"})).unwrap_err()
+                } else {
+                    s.run("script.run", &json!({"script": format!("edit.setValue {p}")})).unwrap_err()
+                };
+                if table && task {
+                    assert!(error.contains("tasks cannot write standalone tables"), "{error}");
+                    assert_eq!(ErrorCode::from_message(&error), None);
+                } else {
+                    assert!(error.contains("no such row"), "{error}");
+                    assert!(error.contains(if task { "Edit row" } else { "line 1" }), "{error}");
+                    observed.push(ErrorCode::from_message(&error).map(|code| code.spec().id));
+                }
+                assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+                assert_eq!((s.undo_labels().collect::<Vec<_>>(), s.redo_labels().collect::<Vec<_>>()), history);
+            }
+        }
+        assert_eq!(observed, [Some("error.row-not-found"); 3]);
     }
 
     #[test]
@@ -3925,6 +4030,167 @@ mod tests {
         s.run("labels.field", &json!({"layer": id, "field": "V"})).unwrap();
         s.run("report.update", &json!({"report": "R", "sort": "V"})).unwrap();
         assert_eq!(s.project.reports[0].sort.as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn report_field_reference_codes_preserve_state_and_binding_order() {
+        use crate::cmd::InputSource;
+        use rustgis_data::error::ErrorCode;
+        use rustgis_map::report::{ReportChart, Section, Stat, StatKind};
+
+        let fixture = || {
+            let mut s = Session::new(crate::Project::default());
+            for name in ["twins", "related"] {
+                let mut ds = Dataset::new(name, GeometryType::Point, ["X", "x", "v"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+                ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0); 3]);
+                s.map_mut().add_dataset(ds);
+            }
+            s.run(
+                "data.relate",
+                &json!({"name": "Link", "origin": "twins", "originKey": "v", "destination": "related", "destinationKey": "v"}),
+            )
+            .unwrap();
+            s.run("report.new", &json!({"layer": "twins", "name": "R", "fields": ["v"]})).unwrap();
+            s.run("report.update", &json!({"title": "Undo this"})).unwrap();
+            s.run("edit.undo", &json!({})).unwrap();
+            assert!(s.can_undo() && s.can_redo());
+            s
+        };
+        let standing = |s: &Session| {
+            let history =
+                |steps: &[crate::Step]| steps.iter().map(|step| json!([step.0, step.1, step.2, step.3, step.4])).collect::<Vec<_>>();
+            json!({"project": s.project, "reportInstances": s.project.reports.iter().map(|r| r.instance_id()).collect::<Vec<_>>(),
+                "activeReport": s.active_report, "activeLayer": s.active_layer, "activeLayout": s.active_layout,
+                "state": s.state, "saved": s.saved_state(), "dirty": s.dirty(), "undo": history(&s.undo), "redo": history(&s.redo)})
+        };
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        for (command, bad, good, stored) in [
+            ("report.field", json!({"field": "gone"}), json!({"field": "V"}), false),
+            ("report.statistics", json!({"field": "gone"}), json!({"field": "V"}), false),
+            ("report.group", json!({"field": "gone"}), json!({"field": "V"}), false),
+            ("report.new", json!({"layer": "twins", "fields": ["gone"]}), json!({"layer": "twins", "fields": ["V"]}), false),
+            (
+                "report.new",
+                json!({"layer": "twins", "groups": ["gone"]}),
+                json!({"layer": "twins", "fields": ["v"], "groups": ["V"]}),
+                false,
+            ),
+            ("report.new", json!({"layer": "twins", "sort": "gone"}), json!({"layer": "twins", "fields": ["v"], "sort": "V"}), false),
+            ("report.update", json!({"name": "Changed", "sort": "gone"}), json!({"sort": "V"}), false),
+            ("report.update", json!({"name": "Changed", "sort": "gone"}), json!({"sort": "V"}), true),
+            (
+                "report.subreport",
+                json!({"relationship": "Link", "fields": ["gone"]}),
+                json!({"relationship": "Link", "fields": ["V"]}),
+                false,
+            ),
+            ("report.dynamicPicture", json!({"field": "gone"}), json!({"field": "V"}), false),
+            ("report.attachments", json!({"field": "gone"}), json!({"field": "V"}), false),
+            ("report.chart", json!({"category": "gone", "value": "also gone"}), json!({"category": "V"}), false),
+            ("report.chart", json!({"category": "v", "value": "gone"}), json!({"category": "V", "value": "V"}), false),
+            ("report.dynamicPicture", json!({"field": "gone"}), json!({"field": "V"}), true),
+            ("report.attachments", json!({"field": "gone"}), json!({"field": "V"}), true),
+            ("report.chart", json!({"category": "gone"}), json!({"category": "V"}), true),
+            ("report.chart", json!({"category": "v", "value": "gone"}), json!({"category": "V", "value": "V"}), true),
+        ] {
+            let mut s = fixture();
+            if stored {
+                let r = &mut s.project.reports[0];
+                r.sort = Some("gone".into());
+                r.picture_field = Some("gone".into());
+                r.attachments_field = Some("gone".into());
+                r.chart = Some(ReportChart { category: "gone".into(), value: Some("gone".into()) });
+            } else {
+                s.mark_saved();
+            }
+            let before = standing(&s);
+            let layer = if command == "report.subreport" { "related" } else { "twins" };
+            let detail = if command == "report.update" { "no field 'gone'".to_string() } else { format!("'{layer}' has no field 'gone'") };
+            let spec = s.registry.get(command).copied().unwrap();
+            let bound = spec.inputs.unwrap()(&s.input_context(), &bad);
+            let binds_field = matches!(command, "report.dynamicPicture" | "report.attachments")
+                || (command == "report.chart" && bad["category"] == "gone");
+            if binds_field {
+                let error = bound.err().unwrap();
+                assert_eq!(error.strip_prefix("[error.field-not-found] ").unwrap_or(&error), detail);
+                observed.push(error);
+                expected.push(ErrorCode::FieldNotFound.message(&detail));
+            } else {
+                assert!(bound.is_ok(), "{command}: handler-only field lookup");
+            }
+            assert_eq!(standing(&s), before);
+            let error = s.run_detailed(command, &bad).unwrap_err();
+            assert_eq!(error.message().strip_prefix("[error.field-not-found] ").unwrap_or(error.message()), detail);
+            assert_eq!(standing(&s), before, "{command}: {bad}");
+            observed.push(error.message().to_string());
+            expected.push(ErrorCode::FieldNotFound.message(detail));
+            s.run(command, &good).unwrap();
+            let r = &s.project.reports[s.active_report.unwrap()];
+            match command {
+                "report.field" | "report.new" => {
+                    assert_eq!(r.fields, ["v"]);
+                    if good.get("groups").is_some() {
+                        assert_eq!(r.groups, ["v"]);
+                    }
+                    if good.get("sort").is_some() {
+                        assert_eq!(r.sort.as_deref(), Some("v"));
+                    }
+                }
+                "report.statistics" => assert_eq!(r.stats, [Stat { field: "v".into(), kind: StatKind::Sum }]),
+                "report.group" => assert_eq!(r.groups, ["v"]),
+                "report.update" => assert_eq!(r.sort.as_deref(), Some("v")),
+                "report.dynamicPicture" => assert_eq!(r.picture_field.as_deref(), Some("v")),
+                "report.attachments" => assert_eq!(r.attachments_field.as_deref(), Some("v")),
+                "report.chart" => {
+                    assert_eq!(r.chart, Some(ReportChart { category: "v".into(), value: good.get("value").map(|_| "v".into()) }))
+                }
+                _ => {
+                    assert_eq!(command, "report.subreport");
+                    assert_eq!(r.sections, [Section::Subreport { relationship: "Link".into(), fields: vec!["v".into()] }])
+                }
+            }
+        }
+        let mut s = fixture();
+        let before = standing(&s);
+        for (command, p, detail) in [
+            ("report.field", json!({}), "field is required"),
+            ("report.field", json!({"field": null}), "field is required"),
+            ("report.field", json!({"field": false}), "field is required"),
+            ("report.new", json!({"layer": "twins", "fields": [false], "sort": "gone"}), "fields are field names"),
+            ("report.statistics", json!({"field": "gone", "kind": "bad"}), "unknown statistic 'bad'"),
+            ("report.subreport", json!({"relationship": "missing", "fields": ["gone"]}), "no relationship 'missing'"),
+            ("report.field", json!({"report": "missing", "field": "gone"}), "no report named 'missing'"),
+        ] {
+            let error = s.run(command, &p).unwrap_err();
+            assert_eq!(error, detail);
+            assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+            assert_eq!(standing(&s), before);
+        }
+        for (command, p) in [
+            ("report.field", json!({"field": "X"})),
+            ("report.update", json!({"sort": "X"})),
+            ("report.dynamicPicture", json!({"field": "X"})),
+            ("report.chart", json!({"category": "X", "value": "gone"})),
+        ] {
+            let error = s.run(command, &p).unwrap_err();
+            assert!(error.contains("names 'X' and 'x' ignoring case"), "{error}");
+            assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+            assert_eq!(standing(&s), before);
+        }
+        // Clearing absent optional fields still works even when the report's layer is gone.
+        s.project.reports[0].layer = "missing".into();
+        for p in [json!({}), json!({"field": null, "category": null})] {
+            for command in ["report.dynamicPicture", "report.attachments", "report.chart"] {
+                let spec = s.registry.get(command).copied().unwrap();
+                assert!(spec.inputs.unwrap()(&s.input_context(), &p).is_ok());
+                s.run(command, &p).unwrap();
+            }
+        }
+        let r = &s.project.reports[0];
+        assert_eq!((&r.picture_field, &r.attachments_field, &r.chart), (&None, &None, &None));
+        // Last: the old producers reach this assertion after state, detail, binding and retry controls.
+        assert_eq!(observed, expected);
     }
 
     /// A twin's name a setting stores already is kept only by that setting: a label class's own,
