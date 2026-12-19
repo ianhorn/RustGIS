@@ -569,7 +569,7 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
                 crate::progress::check()?;
             }
             for field in first..width {
-                if let Value::Int(v) = *ds.features.value(row, field) {
+                if let crate::ValueRef::Int(v) = ds.features.value(row, field) {
                     ds.features.set_value(row, field, Value::Int(v >> 8));
                 }
             }
@@ -707,8 +707,8 @@ mod tests {
             assert!(losses(&cloud).is_empty(), "{:?}", losses(&cloud));
             // Colours from the tile that has them; none, not black, from the other.
             let red = cloud.ds.field_index("red").unwrap();
-            assert_eq!(*cloud.ds.features.row(0).unwrap().value(red), Value::Null);
-            assert_ne!(*cloud.ds.features.row(1).unwrap().value(red), Value::Null);
+            assert_eq!(cloud.ds.features.row(0).unwrap().value(red), Value::Null);
+            assert_ne!(cloud.ds.features.row(1).unwrap().value(red), Value::Null);
         }
         let source = LidarSource::open_vpc(&dir.list(&["../tiles/a.las", "../tiles/b.las"]), "area", None).unwrap();
         assert_eq!((source.info().format, source.info().count), ("LiDAR", Some(3)));
@@ -800,7 +800,7 @@ mod tests {
         dir.tile("plain.las", &[(7.0, 8.0, 9.0, 2)], 0);
         let colours = |cloud: &Cloud, row: usize| {
             let at = cloud.ds.field_index("red").unwrap();
-            (at..at + 3).map(|f| cloud.ds.features.value(row, f).clone()).collect::<Vec<_>>()
+            (at..at + 3).map(|f| Value::from(cloud.ds.features.value(row, f))).collect::<Vec<_>>()
         };
         let both = read(&dir.list(&["../tiles/bright.las", "../tiles/dark.las", "../tiles/plain.las"]), "area", None).unwrap();
         assert_eq!(colours(&both, 0), [Value::Int(255), Value::Int(128), Value::Int(0)]);
