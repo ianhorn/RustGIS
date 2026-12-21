@@ -11,6 +11,7 @@ pub mod curve;
 pub mod design;
 pub mod diagram;
 pub mod effects;
+pub mod exclusions;
 pub mod fills;
 pub mod generalize;
 pub mod geolibre;
@@ -78,6 +79,8 @@ use rustgis_data::raster::Crs;
 use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
+
+const RENUMBERED_SELECTION_CLEARED: &str = "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew";
 
 /// The backdrop drawn under every layer. Each is drawn from the built-in world outline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -355,6 +358,10 @@ pub struct Layer {
     /// saved to, and the rows' versions as loaded (desktop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgis: Option<source::PostgisEdit>,
+    /// Server-side PostgreSQL cluster + database identity (`<system_identifier>:<datname>`) observed
+    /// when this layer connected to PostGIS; never saved in project files.
+    #[serde(skip)]
+    pub postgis_server_id: Option<String>,
     /// The GeoPackage table this layer's edits save to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpkg: Option<source::GpkgEdit>,
@@ -378,6 +385,10 @@ pub struct Layer {
     /// replaces it. At most [`MAX_CREDIT`] characters (`layer.credit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit: Option<String>,
+    /// What the user said is fine in it for Needs attention, with why ([`exclusions`]): shared by
+    /// the layer's copies, as the features are, until a command changes it.
+    #[serde(default, skip_serializing_if = "exclusions::Exclusions::is_empty")]
+    pub exclusions: exclusions::Exclusions,
     /// Process-local identity, preserved by snapshots but never stored in a project.
     #[serde(skip, default = "next_layer_instance")]
     instance_id: u64,
@@ -478,6 +489,10 @@ pub struct Layer {
     /// Bumped whenever geometry changes so caches rebuild.
     #[serde(default)]
     pub geometry_rev: u64,
+    /// Per-layer counter bumped by [`Layer::clear_cache`] so downstream render caches invalidate
+    /// entries for this layer without affecting other layers or temporary copies.
+    #[serde(skip)]
+    cache_gen: u64,
     /// Its fill and outline levels read with other than saved, to be said where it was read
     /// ([`fills::de_level`]); none for a layer not read from a file.
     #[serde(skip)]
@@ -563,6 +578,7 @@ impl Layer {
         if let Some(block) = self.dataset.crs_block.as_mut() {
             block.clear_unread();
         }
+        self.exclusions.clear_unread();
     }
 
     /// Whether saving this layer serializes a [`rustgis_data::raster::Crs`] for which `pred` holds
@@ -616,6 +632,7 @@ impl Layer {
             connection: _,
             anonymous: _,
             credit: _,
+            exclusions: _,
             instance_id: _,
             replacement_rev: _,
             projected: _,
@@ -644,8 +661,10 @@ impl Layer {
             query_mask: _,
             legend_classes: _,
             geometry_rev: _,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
+            postgis_server_id: _,
         } = self;
         dataset.any_saved_crs(pred) || source.as_ref().is_some_and(|s| s.any_saved_crs(pred))
     }
@@ -920,11 +939,13 @@ impl Layer {
             raster: None,
             source: None,
             postgis: None,
+            postgis_server_id: None,
             gpkg: None,
             synced: None,
             connection: String::new(),
             anonymous: false,
             credit: None,
+            exclusions: Default::default(),
             projected: Default::default(),
             projected_own: false,
             display: None,
@@ -947,6 +968,7 @@ impl Layer {
             row_boxes: Default::default(),
             drawn: DrawnBy::default(),
             geometry_rev: 0,
+            cache_gen: 0,
             levels_unread: LevelsUnread::default(),
             stroke_reads: StrokeReads::default(),
             view_memory: Default::default(),
@@ -1136,16 +1158,16 @@ impl Layer {
         }
         let Some(src) = &mut self.source else { return false };
         src.window_fields = Some(self.dataset.fields.len());
-        // The view keeps up to its limit of the features the query keeps (#1456). A table without a
-        // key whose rows the new query numbers anew gives its features other ids: the selection,
-        // by id, would land on other features, so it is let go, with a notice.
+        // The view keeps up to its limit of the features the query keeps (#1456). A table without
+        // a key whose rows the new query numbers anew gives its features other ids: selections
+        // already present are let go here, and selections made or parked while the read is pending
+        // are let go when its non-empty rows install. `SourceLayer` marks `renumber_pending` so
+        // that install also bumps `replacement_revision` atomically with the new rows (#5064).
         let selected = !self.selection.is_empty() || !src.saved_selection.is_empty();
         if src.set_query(self.definition_query.as_deref(), &self.dataset.fields, env) && selected {
             self.selection.clear();
             // Said on each clearing, not once for the opening: each is a new action of the user's.
-            src.say(rustgis_data::loss::Note::plain(
-                "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew",
-            ));
+            src.say(rustgis_data::loss::Note::plain(RENUMBERED_SELECTION_CLEARED));
         }
         // A failed read leaves nothing drawn for it (its error shows in Layers), not the
         // previous view's features.
@@ -1192,13 +1214,26 @@ impl Layer {
         ids
     }
 
-    /// Replaces a streamed layer's features, keeping the selection (by feature id).
+    /// Replaces a streamed layer's features, keeping the selection by feature id, except that a
+    /// non-empty renumbered install drops selections whose ids belong to the old numbering.
     fn install(&mut self, features: Vec<rustgis_data::Feature>) {
         let areas = self.source.as_ref().and_then(|source| source.ready_cache.as_ref()).map(|cache| cache.areas).unwrap_or_default();
-        let mut ids: std::collections::HashSet<u64> =
-            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
-        if let Some(src) = &mut self.source {
-            ids.extend(std::mem::take(&mut src.saved_selection));
+        let renumbered = !features.is_empty() && self.source.as_mut().is_some_and(|src| std::mem::take(&mut src.renumber_pending));
+        let mut ids = std::collections::HashSet::new();
+        if renumbered {
+            let selected = self.selection.iter().any(|row| self.dataset.features.row(*row).is_some());
+            if let Some(src) = &mut self.source {
+                let parked = !src.saved_selection.is_empty();
+                src.saved_selection.clear();
+                if selected || parked {
+                    src.say(rustgis_data::loss::Note::plain(RENUMBERED_SELECTION_CLEARED));
+                }
+            }
+        } else {
+            ids.extend(self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()));
+            if let Some(src) = &mut self.source {
+                ids.extend(std::mem::take(&mut src.saved_selection));
+            }
         }
         let fields = self.dataset.fields.len();
         self.clear_cache();
@@ -1218,6 +1253,9 @@ impl Layer {
             self.dataset.features.rows().enumerate().filter(|(_, f)| ids.contains(&f.id())).map(|(i, _)| i).collect()
         };
         self.touch_geometry();
+        if renumbered {
+            self.touch_replacement();
+        }
         if let Some(cache) = self.source.as_mut().and_then(|s| s.ready_cache.take()) {
             self.projected = cache.projected;
             self.projected_own = cache.own;
@@ -2458,6 +2496,10 @@ impl Layer {
 
     /// Drops the projected geometry cache (the feature cache).
     pub fn clear_cache(&mut self) {
+        // Monotonic token per clear: keeps invalidation per-layer while ensuring independently
+        // cleared clones of the same layer never share a cache generation.
+        static NEXT_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.cache_gen = NEXT_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.display = None;
         self.display_levels.clear();
         self.display_rejected.clear();
@@ -2596,6 +2638,13 @@ impl Layer {
         self.geometry_rev
     }
 
+    /// Per-layer generation bumped by [`Layer::clear_cache`] so downstream render caches
+    /// invalidate pre-clear entries for this layer without disturbing other layers or temporary
+    /// copies.
+    pub fn cache_gen(&self) -> u64 {
+        self.cache_gen
+    }
+
     /// Whether features are selected that no row read holds, parked by their ids for the next read
     /// of a layer read in place.
     fn parks_selection(&self) -> bool {
@@ -2614,6 +2663,9 @@ impl Layer {
         self.query_mask = Default::default();
         self.legend_classes = Default::default();
         self.touch_geometry();
+        if self.source.as_mut().is_some_and(|s| std::mem::take(&mut s.renumber_pending)) {
+            self.touch_replacement();
+        }
     }
 
     /// After Undo or Redo puts this layer, read in place, back in place of `live` (the same layer
@@ -5321,6 +5373,21 @@ impl Map {
         block: bool,
         env: &rustgis_data::query::Env,
     ) -> bool {
+        self.sync_sources_reaching(view, own, scale, block, env, |_| None)
+    }
+
+    /// [`Map::sync_sources_in`] for a view whose layers draw past it (drop shadows and outer
+    /// glows, #4613): `reach_view` may return a grown `(lonlat, own)` extent for a layer whose
+    /// effect reaches past the view, or `None` to keep `(view, own)` as given.
+    pub fn sync_sources_reaching(
+        &mut self,
+        view: &Extent,
+        own: Option<&Extent>,
+        scale: f64,
+        block: bool,
+        env: &rustgis_data::query::Env,
+        mut reach_view: impl FnMut(&Layer) -> Option<(Extent, Option<Extent>)>,
+    ) -> bool {
         if self.reads_left {
             return false;
         }
@@ -5374,9 +5441,13 @@ impl Map {
         let flat = self.flat();
         // The view in map units with the map's system, for each layer to take once its source is
         // open and says its own system ([`Layer::sync_source_with`]).
-        let own = own.and_then(|o| Self::own_system_of(&flat, &self.projection).map(|system| MapView { flat: &flat, system, view: *o }));
+        let own_sys = Self::own_system_of(&flat, &self.projection);
         for l in self.layers.iter_mut().filter(|l| l.is_streamed() && l.visible && l.in_scale_range(scale) && !held.contains(&l.id)) {
-            pending |= l.sync_source_with(view, own.as_ref(), block, env);
+            let grown = reach_view(l);
+            let l_view = grown.as_ref().map_or(view, |(v, _)| v);
+            let l_own_ext = grown.as_ref().map_or(own.copied(), |(_, o)| *o);
+            let l_own = l_own_ext.and_then(|o| own_sys.map(|system| MapView { flat: &flat, system, view: o }));
+            pending |= l.sync_source_with(l_view, l_own.as_ref(), block, env);
         }
         // A view kept for its frames fits in what its share leaves beside the rows it holds now,
         // hidden or not: a share shrunk by another streamed layer, or a larger view installed,
@@ -5459,6 +5530,34 @@ impl Map {
             }
         }
     }
+
+    /// Takes the label lock a copy of this map took as it was drawn (#4607): where labels are
+    /// locked and no lock is held yet, the first frame drawn takes one, and a frame drawn on a
+    /// copy (off the UI thread) takes it into the copy. The caller makes sure nothing drawn has
+    /// changed since the copy was made, so its lock covers what this map holds. Kept when this
+    /// map holds one already; not taken while labels are unlocked or paused, or when the copy's
+    /// label switches differ. Returns whether it was taken.
+    pub fn adopt_label_lock(&mut self, drawn: &Map) -> bool {
+        if !self.takes_label_lock_from(drawn) {
+            return false;
+        }
+        // Cloned: the copy may be drawn again (a scene the GPU declined is drawn on the CPU).
+        self.label_lock.clone_from(&drawn.label_lock);
+        self.label_lock_line_anchors.clone_from(&drawn.label_lock_line_anchors);
+        true
+    }
+
+    /// Whether [`Map::adopt_label_lock`] would take `drawn`'s lock: labels locked and not paused,
+    /// the same label switches, no lock held here and one in the copy. Cheap, so a caller can ask
+    /// before its own, costlier checks.
+    pub fn takes_label_lock_from(&self, drawn: &Map) -> bool {
+        self.label_display.locked
+            && !self.label_display.paused
+            && drawn.label_display == self.label_display
+            && self.label_lock.is_none()
+            && drawn.label_lock.is_some()
+    }
+
     pub fn layer_by_name(&self, name: &str) -> Option<&Layer> {
         self.layers.iter().find(|l| l.name.eq_ignore_ascii_case(name))
     }
@@ -5645,6 +5744,12 @@ impl Map {
         let ground_of = |c: &Camera| (old.inverse(c.center).unwrap_or(Coord::new(0.0, 0.0)), c.res * per_unit(was, &old, c.center));
         let camera = ground_of(&self.camera);
         let marks: Vec<_> = self.bookmarks.iter().map(|b| ground_of(&b.camera)).collect();
+        // A label lock taken in another projection is let go (#4607): the next frame takes one
+        // afresh, and says what it hides (only a flat Web Mercator map draws tile layers' labels).
+        if self.projection != p {
+            self.label_lock = None;
+            self.label_lock_line_anchors.clear();
+        }
         self.projection = p;
         let flat = self.flat().unnoted();
         let is = self.projection == Projection::Engineering;
@@ -5687,6 +5792,46 @@ impl Map {
                 source.saved_selection.clear();
             }
         }
+    }
+
+    /// The place of the polygon layer a mask names (a layer's or a tile layer's, #2530): the first
+    /// polygon layer of that name, whatever its case, as `layer.mask` finds it. `None` when there
+    /// is none, so the mask leaves nothing out.
+    pub fn mask_polygon_layer(&self, name: &str) -> Option<usize> {
+        self.layers.iter().position(|l| l.name.eq_ignore_ascii_case(name) && l.geometry_type() == GeometryType::Polygon)
+    }
+
+    /// Whether the mask `by` names ([`Map::mask_polygon_layer`]) leaves out a point in the camera's
+    /// coordinates, as a frame fills it: outside its polygons, which are filled even-odd, all
+    /// rings together, so where two of them overlap is outside too. Every feature counts, as for
+    /// the frame. Only the shapes whose kept box ([`Layer::projected_extents`]) holds the point are
+    /// read. `None` when it leaves nothing out there that this can tell: no polygon layer has that
+    /// name (the layer is drawn whole), or its shapes are streamed from their source, which only
+    /// a frame reads.
+    pub fn mask_leaves_out(&mut self, by: &str, p: Coord) -> Option<bool> {
+        let (flat, key) = (self.flat(), self.projection.code());
+        let mi = self.mask_polygon_layer(by)?;
+        let l = self.layers.get_mut(mi)?;
+        if l.source.is_some() || l.dataset.windowed {
+            return None;
+        }
+        l.projected_in(&flat, &key);
+        let boxes = l.projected_extents();
+        let mut inside = false;
+        for (row, g) in l.projected_cache().iter().enumerate() {
+            if let Some(Geometry::Polygon(polys)) = g
+                && boxes.get(row).is_none_or(|e| e.contains(p))
+            {
+                for ring in polys.iter().flatten() {
+                    // Split at non-finite vertices and close each finite run, matching the
+                    // renderer's `Ctx::ring_path`.
+                    for run in ring.split(|c| !c.is_finite()) {
+                        inside ^= rustgis_data::geometry::ring_contains(run, p);
+                    }
+                }
+            }
+        }
+        Some(!inside)
     }
 
     /// The feature drawn on top under a point in the camera's coordinates, among the visible layers
@@ -6317,6 +6462,7 @@ impl Layer {
             connection: _,
             anonymous: _,
             credit: _,
+            exclusions: _,
             instance_id: _,
             projected: _,
             projected_own: _,
@@ -6344,10 +6490,12 @@ impl Layer {
             query_mask: _,
             legend_classes: _,
             geometry_rev: _,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
             replacement_rev: _,
             diagram: _,
+            postgis_server_id: _,
         } = self;
         let mut out = Vec::new();
         let rustgis_data::Dataset {
@@ -7708,6 +7856,44 @@ mod tests {
         assert!(!m.layer(id).unwrap().is_cached("mercator"));
     }
 
+    /// #4607: the lock a copy took as it was drawn, with its line anchors, where labels are
+    /// locked and none is held yet; never over a lock held, nor while unlocked, paused, or with
+    /// the copy's switches different.
+    #[test]
+    fn a_map_takes_the_lock_its_copy_took() {
+        let key: LabelKey = (1, 2, 3, 4);
+        let mut live = Map::new("m");
+        live.label_display.locked = true;
+        let mut copy = live.clone();
+        copy.label_lock = Some(vec![(key, LockedPlace::default())]);
+        copy.label_lock_line_anchors.insert(key, Coord::new(1.0, 2.0));
+        let mut m = live.clone();
+        assert!(m.adopt_label_lock(&copy));
+        assert_eq!(m.label_lock, copy.label_lock);
+        assert_eq!(m.label_lock_line_anchors, copy.label_lock_line_anchors);
+        // A lock held already is kept.
+        let mut m = live.clone();
+        m.label_lock = Some(Vec::new());
+        assert!(!m.adopt_label_lock(&copy));
+        assert_eq!(m.label_lock, Some(Vec::new()));
+        assert!(m.label_lock_line_anchors.is_empty());
+        // Unlocked, paused, or switches that differ: none taken.
+        for change in [
+            |m: &mut Map| m.label_display.locked = false,
+            |m: &mut Map| m.label_display.paused = true,
+            |m: &mut Map| m.label_display.show_unplaced = true,
+        ] {
+            let mut m = live.clone();
+            change(&mut m);
+            assert!(!m.adopt_label_lock(&copy));
+            assert!(m.label_lock.is_none() && m.label_lock_line_anchors.is_empty());
+        }
+        // Nor from a copy that took none.
+        let mut m = live.clone();
+        assert!(!m.adopt_label_lock(&live));
+        assert!(m.label_lock.is_none());
+    }
+
     /// On a map in the system a layer is held in, the geometry frames read for exact positions
     /// (labels, selection: [`Layer::projected_in`]) is its own rows, read in place: no copy is
     /// made or counted, an edit shows at once, and its thinned copy is made from those rows. A map
@@ -9003,6 +9189,29 @@ mod tests {
         m.layers[0].projected_extents = Default::default();
         assert_eq!(m.hits_at(b, 1.0, 1e6, |_| true, false, 10), vec![(id, 1)]);
         assert_eq!(m.hits_in(&Extent::from_points(a, b), 1e6), vec![(id, vec![0, 1])]);
+    }
+
+    /// A mask layer with non-finite projected vertices splits at them and closes each finite run,
+    /// matching the renderer; a streamed or windowed mask layer returns `None` rather than judging
+    /// from partial resident rows (#2530).
+    #[test]
+    fn mask_leaves_out_closes_finite_runs_and_skips_streamed_masks() {
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("Mask", GeometryType::Polygon, vec![]);
+        let ring = [(f64::NAN, f64::NAN), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0), (10.0, 0.0), (f64::NAN, f64::NAN)];
+        d.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|(x, y)| Coord::new(*x, *y)).collect()]])), vec![]);
+        m.add_dataset(d);
+        let inside = lonlat_to_merc(Coord::new(5.0, 5.0));
+        let outside = lonlat_to_merc(Coord::new(15.0, 5.0));
+        assert_eq!(m.mask_leaves_out("Mask", inside), Some(false));
+        assert_eq!(m.mask_leaves_out("Mask", outside), Some(true));
+        // A windowed (streamed) mask layer holds only partial resident rows: ask as before.
+        m.layers[0].dataset.windowed = true;
+        assert_eq!(m.mask_leaves_out("Mask", outside), None);
+        m.layers[0].dataset.windowed = false;
+        // Any source-backed mask (even non-chunk or unopened) returns None too.
+        m.layers[0].source = Some(source::SourceLayer::default());
+        assert_eq!(m.mask_leaves_out("Mask", outside), None);
     }
 
     /// A ring with a place the projection can't show has a gap, through which its inside runs on

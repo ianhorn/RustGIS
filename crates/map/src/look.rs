@@ -90,6 +90,7 @@ fn bare(layer: &Layer) -> Layer {
         connection,
         anonymous,
         credit,
+        exclusions: _,
         instance_id,
         replacement_rev,
         // Caches, emptied below.
@@ -119,8 +120,10 @@ fn bare(layer: &Layer) -> Layer {
         query_mask: _,
         legend_classes: _,
         geometry_rev,
+        cache_gen: _,
         levels_unread: _,
         stroke_reads: _,
+        postgis_server_id: _,
     } = layer;
     let crate::design::Design { domains, subtypes, rules, contingent, archive, templates } = design;
     let mut kept = Layer {
@@ -184,6 +187,8 @@ fn bare(layer: &Layer) -> Layer {
         connection: connection.clone(),
         anonymous: *anonymous,
         credit: credit.clone(),
+        // Not drawn, so not compared.
+        exclusions: Default::default(),
         instance_id: *instance_id,
         replacement_rev: *replacement_rev,
         projected: projected.clone(),
@@ -212,8 +217,10 @@ fn bare(layer: &Layer) -> Layer {
         query_mask: Default::default(),
         legend_classes: Default::default(),
         geometry_rev: *geometry_rev,
+        cache_gen: 0,
         levels_unread: crate::LevelsUnread::default(),
         stroke_reads: Default::default(),
+        postgis_server_id: None,
     };
     kept.dataset.features = Default::default();
     kept.clear_cache();
@@ -298,6 +305,8 @@ impl LayerLook {
             anonymous: _,
             // Shown in the map's credit line, drawn over the layers, not in the layer's picture.
             credit: _,
+            // Which features need attention: not drawn.
+            exclusions: _,
             instance_id,
             replacement_rev,
             // Caches worked out from the rows, which are compared themselves.
@@ -328,8 +337,10 @@ impl LayerLook {
             query_mask: _,
             legend_classes: _,
             geometry_rev,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
+            postgis_server_id: _,
         } = &self.layer;
         let drawn = *id == layer.id
             && *name == layer.name

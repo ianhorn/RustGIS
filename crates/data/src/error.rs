@@ -219,6 +219,16 @@ error_codes! {
         "The operation works on the selected features or rows, and none are selected.",
         "Select the features or rows to work on, for example with Select by Attributes or by clicking them on the map, then run it again.",
     ),
+    NetworkTimeout => (
+        "error.network-timeout",
+        "A network request reached its time limit before it finished.",
+        "Check the connection and that the service is available, then retry. If the request is large, ask for less data.",
+    ),
+    NetworkUnreachable => (
+        "error.network-unreachable",
+        "The request could not connect to or communicate with the remote service.",
+        "Check the address, the connection and that the service is available, then retry. If a secure connection was refused because of its certificate, retrying won't help: check the certificate and the computer's date and time.",
+    ),
 }
 
 // Typed errors without a classified cause can contain arbitrary file or layer names.
@@ -246,6 +256,15 @@ impl ProgramLaunchDenied {
         Self { program: crate::without_secret(self.program, secret), source: crate::redact_io(self.source, secret) }
     }
 }
+
+pub(crate) const IO_PLAIN_STORAGE_FULL: &str = "the disk is full: free some space, or save somewhere else";
+pub(crate) const IO_PLAIN_QUOTA_EXCEEDED: &str = "the storage quota on this disk is used up: free some space, or save somewhere else";
+pub(crate) const IO_PLAIN_FILE_TOO_LARGE: &str =
+    "the file is larger than this disk or system allows: save it in pieces, or to a disk that holds larger files";
+pub(crate) const IO_PLAIN_READ_ONLY: &str = "the disk or folder is read-only: save somewhere else";
+pub(crate) const IO_PLAIN_PERMISSION_DENIED: &str =
+    "RustGIS isn't allowed to use this file or folder: check its permissions, or choose another";
+pub(crate) const IO_PLAIN_OUT_OF_MEMORY: &str = "the computer ran out of memory: close other programs, or work on a smaller part of the data, such as by filtering or clipping it first";
 
 /// Caller context retaining an owned system error's display, source and captured diagnostic code.
 #[derive(Debug, thiserror::Error)]
@@ -336,6 +355,20 @@ impl ErrorCode {
             Self::ReadOnly => Some("{file} is in a read-only place."),
             Self::FileTooLarge => Some("{file} is too large."),
             _ => None,
+        }
+    }
+
+    /// Plain-English prefixes [`crate::io_text`] writes before ` ({os_error})` for this code
+    /// instead of `i/o: ...`, so the interface can locate the system-message boundary and show the
+    /// localized [`Self::file_cause`] or meaning.
+    pub const fn io_plain_prefixes(self) -> &'static [&'static str] {
+        match self {
+            Self::StorageFull => &[IO_PLAIN_STORAGE_FULL, IO_PLAIN_QUOTA_EXCEEDED],
+            Self::FileTooLarge => &[IO_PLAIN_FILE_TOO_LARGE],
+            Self::ReadOnly => &[IO_PLAIN_READ_ONLY],
+            Self::PermissionDenied => &[IO_PLAIN_PERMISSION_DENIED],
+            Self::OutOfMemory => &[IO_PLAIN_OUT_OF_MEMORY],
+            _ => &[],
         }
     }
 

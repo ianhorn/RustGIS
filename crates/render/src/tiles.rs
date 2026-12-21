@@ -37,6 +37,10 @@ pub(crate) struct TileOutput {
     pub partial: Vec<(u32, String)>,
     /// Raster layers read in place whose tiles are still on their way, by id.
     pub pending_in_place: Vec<u32>,
+    /// Tile layers whose elevation tiles in view drew nothing (hillshade, color relief), by map
+    /// tile index and name: said as approximations ([`crate::approximations::elevation_gaps`]),
+    /// not errors.
+    pub elevation: Vec<(usize, String, rustgis_tiles::ElevationGaps)>,
 }
 
 impl TileOutput {
@@ -52,6 +56,7 @@ impl TileOutput {
         self.errors.extend(o.errors);
         self.repairs.extend(o.repairs);
         self.absent.extend(o.absent);
+        self.elevation.extend(o.elevation);
     }
 }
 
@@ -206,6 +211,35 @@ pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
         TileKind::Vector | TileKind::Style => Ok(Some(false)),
         TileKind::PmTiles => archive(Kind::PmTiles),
         TileKind::MbTiles => archive(Kind::MbTiles),
+    }
+}
+
+/// Whether a tile layer can draw labels of its own (#4607): a style, vector tiles or an archive of
+/// vector tiles whose resolved style has a shown symbol layer (the built-in style's place names, a
+/// style's or the layer's own), or is still loading, as is an archive whose header is on its way.
+/// Not raster tiles, a GeoTIFF, a raster archive, vector tiles drawn in shapes alone (the named
+/// layers' colours, own style layers without a symbol layer), a style of pictures alone (a
+/// satellite basemap's), or one that can't be read (it draws nothing). The style is asked for,
+/// which starts loading it, as the layer's tiles are drawn: under the open guard the layer kept
+/// (#4005). A symbol layer is counted by its kind and visibility alone: one whose source the style
+/// lacks draws nothing, though it counts (the style says what it left out).
+pub fn draws_labels(t: &TileLayer) -> bool {
+    let _guard = t.open_guard.enter();
+    match t.kind {
+        TileKind::Raster | TileKind::Cog => return false,
+        TileKind::PmTiles | TileKind::MbTiles => match draws_pictures(t) {
+            Ok(Some(true)) | Err(_) => return false,
+            Ok(None) => return true,
+            Ok(Some(false)) => {}
+        },
+        TileKind::Vector | TileKind::Style => {}
+    }
+    match rustgis_tiles::source::resolve(&spec(t)) {
+        rustgis_tiles::source::Resolve::Ready(r) => {
+            r.style.layers.iter().any(|l| l.visible && l.kind == rustgis_tiles::style::LayerKind::Symbol)
+        }
+        rustgis_tiles::source::Resolve::Pending => true,
+        rustgis_tiles::source::Resolve::Failed(_) => false,
     }
 }
 
@@ -415,7 +449,7 @@ pub(crate) fn draw(
                     *g.dirty = true;
                 }
                 let attribution = if t.attribution.trim().is_empty() { Vec::new() } else { vec![t.attribution.clone()] };
-                collect(rustgis_tiles::Drawn { labels: Vec::new(), attribution, pending, error, absent: None }, index, t, &mut out);
+                collect(rustgis_tiles::Drawn { attribution, pending, error, ..Default::default() }, index, t, &mut out);
                 continue;
             }
             // A vector tile style as meshes, made once a tile and level and drawn at any zoom
@@ -444,7 +478,7 @@ pub(crate) fn draw(
                     attribution: v.attribution,
                     pending: v.pending || waiting,
                     error: v.error,
-                    absent: None,
+                    ..Default::default()
                 };
                 collect(d, index, t, &mut out);
                 continue;
@@ -473,6 +507,7 @@ pub(crate) fn draw(
                     pending: p.pending,
                     error: p.error,
                     absent: p.absent,
+                    elevation: p.elevation,
                 };
                 collect(d, index, t, &mut out);
                 continue;
@@ -495,6 +530,7 @@ pub(crate) fn draw(
                         pending: p.pending,
                         error: p.error,
                         absent: p.absent,
+                        elevation: p.elevation,
                     };
                     collect(d, index, t, &mut out);
                     continue;
@@ -534,7 +570,7 @@ pub(crate) fn draw(
             run.clear();
             if let Some((pending, error)) = crate::single_image::draw(pm, &req, t, view, flat) {
                 let attribution = if t.attribution.trim().is_empty() { Vec::new() } else { vec![t.attribution.clone()] };
-                collect(rustgis_tiles::Drawn { labels: Vec::new(), attribution, pending, error, absent: None }, index, t, &mut out);
+                collect(rustgis_tiles::Drawn { attribution, pending, error, ..Default::default() }, index, t, &mut out);
                 continue;
             }
         }
@@ -549,7 +585,7 @@ pub(crate) fn draw(
         run.clear();
         let crate::native_tiles::Found { pending, error, absent } = crate::native_tiles::draw(pm, &n, t, view, flat);
         let attribution = if t.attribution.trim().is_empty() { Vec::new() } else { vec![t.attribution.clone()] };
-        collect(rustgis_tiles::Drawn { labels: Vec::new(), attribution, pending, error, absent }, index, t, &mut out);
+        collect(rustgis_tiles::Drawn { attribution, pending, error, absent, ..Default::default() }, index, t, &mut out);
     }
     mosaic(pm, &run, view, place, &mut out);
     out
@@ -575,6 +611,9 @@ fn collect(d: rustgis_tiles::Drawn, index: usize, t: &TileLayer, out: &mut TileO
     if let Some(e) = d.absent {
         // One for each of a style's sources: a tilted view's bands may agree on some of them.
         out.absent.extend(e.split("; ").map(|e| format!("{name}: {e}")));
+    }
+    if !d.elevation.is_empty() {
+        out.elevation.push((index, name.clone(), d.elevation));
     }
     // The layer's opacity fades its text and icons as it fades the rest of what it draws (#1358).
     let _layer = crate::approximations::NamedLayer::new(name);
@@ -1039,6 +1078,24 @@ pub(crate) mod tests {
             };
             if let Some(tx) = WAITING.lock().unwrap().remove(&url) {
                 let _ = tx.send(done);
+                return;
+            }
+            // Under `relief.test/{case}/`, a hillshade style whose elevation tiles the server has
+            // no data for (`gone`), can't give (`broken`) or has (`fine`) (#3282).
+            if let Some(rest) = url.strip_prefix("https://relief.test/") {
+                let case = rest.split('/').next().unwrap_or_default();
+                if rest.ends_with("/style.json") {
+                    let doc = serde_json::json!({"version": 8,
+                        "sources": {"dem": {"type": "raster-dem", "tiles": [format!("https://relief.test/{case}/{{z}}/{{x}}/{{y}}.png")]}},
+                        "layers": [{"id": "hs", "type": "hillshade", "source": "dem"}]});
+                    done(Ok(doc.to_string().into_bytes()));
+                } else if case == "gone" {
+                    done(Err("http status: 404".into()));
+                } else if case == "broken" {
+                    done(Err("http status: 500".into()));
+                } else {
+                    done(Ok(color(1, 134, 160)));
+                }
                 return;
             }
             // Under `gone/`, a retired service: no tile at all. Under `edge/`, one with the
@@ -1761,6 +1818,68 @@ pub(crate) mod tests {
         assert_eq!(pixel(&mut m), [20, 20, 200, 255]);
     }
 
+    /// A tile layer masked by a polygon layer (#2530) draws only inside its shapes, as a masked
+    /// layer does, the mask layer hidden or not; without a polygon layer of that name, whole.
+    #[test]
+    fn a_masked_tile_layer_draws_only_inside_its_masks_polygons() {
+        use rustgis_data::{Dataset, Geometry, GeometryType};
+        serve();
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        // The view's western half, from 10°E (its middle) westward.
+        let mut d = Dataset::new("Area", GeometryType::Polygon, vec![]);
+        let ring =
+            vec![Coord::new(0.0, 40.0), Coord::new(10.0, 40.0), Coord::new(10.0, 60.0), Coord::new(0.0, 60.0), Coord::new(0.0, 40.0)];
+        d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        let area = m.add_dataset(d);
+        m.layer_mut(area).unwrap().visible = false;
+        let at = |m: &mut Map| {
+            let camera = Camera { center: lonlat_to_merc(Coord::new(10.0, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+            let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+            let pm = tiny_skia::Pixmap::decode_png(&crate::render_png(m, &view).unwrap()).unwrap();
+            let rgba = |x, y| pm.pixel(x, y).map(|p| [p.red(), p.green(), p.blue(), p.alpha()]).unwrap();
+            (rgba(40, 50), rgba(160, 50))
+        };
+        let (_, bare) = at(&mut m);
+        assert_ne!(bare, [220, 20, 20, 255]);
+        m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        assert_eq!(at(&mut m), ([220, 20, 20, 255], [220, 20, 20, 255]), "unmasked, whole");
+        m.tiles[0].mask = Some("area".into());
+        assert_eq!(at(&mut m), ([220, 20, 20, 255], bare), "inside the mask and not outside it");
+        m.layer_mut(area).unwrap().visible = true;
+        assert_eq!(at(&mut m).1, bare, "the mask layer shown");
+        m.layer_mut(area).unwrap().visible = false;
+        m.tiles[0].mask = Some("Nowhere".into());
+        assert_eq!(at(&mut m), ([220, 20, 20, 255], [220, 20, 20, 255]), "no such polygon layer: whole");
+    }
+
+    /// A masked tile layer (#2530) leaves the other tile layers drawn together as without it: on
+    /// the globe, one blended over another (Multiply) keeps its blend in their mosaic.
+    #[test]
+    fn a_masked_tile_layer_leaves_the_others_blending_together() {
+        use rustgis_data::{Dataset, Geometry, GeometryType};
+        serve();
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        m.projection = Projection::Globe;
+        // A mask far from the view, so the masked layer draws nothing there.
+        let mut d = Dataset::new("Far", GeometryType::Polygon, vec![]);
+        let ring = vec![Coord::new(-100.0, 0.0), Coord::new(-90.0, 0.0), Coord::new(-90.0, 10.0), Coord::new(-100.0, 0.0)];
+        d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        let far = m.add_dataset(d);
+        m.layer_mut(far).unwrap().visible = false;
+        let mut green = TileLayer::new("Green", TileKind::Raster, "https://wmts.test/green/{z}/{x}/{y}.png");
+        green.blend = rustgis_map::effects::Blend::Multiply;
+        m.tiles.push(green);
+        m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        let together = pixel(&mut m);
+        assert!(together[0] < 60 && together[1] < 60, "green multiplied with red: {together:?}");
+        let mut masked = TileLayer::new("Masked", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png");
+        masked.mask = Some("Far".into());
+        m.tiles.insert(0, masked);
+        assert_eq!(pixel(&mut m), together);
+    }
+
     #[test]
     fn draws_raster_tiles_and_styles() {
         serve();
@@ -1808,6 +1927,43 @@ pub(crate) mod tests {
         }
         assert_eq!(full.tile_errors, [format!("Broken style: {note}")]);
         assert!(!live.quads.is_empty(), "the valid raster layer still draws");
+    }
+
+    /// A hillshade's elevation tiles in view that the server has no data for are said softly, as
+    /// no data and not a loss; ones that fail are a `dropped.relief-tiles` loss; neither is a
+    /// drawing error, and a source whose tiles all draw says nothing (#3282). In the frame the map
+    /// view shows and in an export alike.
+    #[test]
+    fn elevation_tiles_that_drew_nothing_are_said() {
+        use rustgis_data::loss::LossCode;
+        serve();
+        let camera = Camera { center: lonlat_to_merc(Coord::new(11.25, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        for (case, said) in [
+            ("gone", Some((None, "elevation tiles in view had no data, often over the sea, and are drawn flat"))),
+            ("broken", Some((Some(LossCode::DroppedReliefTiles), "elevation tiles in view couldn't be read"))),
+            ("fine", None),
+        ] {
+            let mut map = Map::new("Map");
+            map.basemap = rustgis_map::Basemap::Blank;
+            map.tiles.push(TileLayer::new("Relief", TileKind::Style, format!("https://relief.test/{case}/style.json")));
+            let (r, frame) = crate::shadows_said(|| crate::render_complete(&mut map, &view));
+            let r = r.unwrap();
+            assert!(r.tile_errors.is_empty(), "{case}: {:?}", r.tile_errors);
+            let (png, export) = crate::shadows_said(|| crate::render_png(&mut map, &view));
+            assert!(png.is_ok(), "{case}");
+            for (what, notices) in [("frame", &frame.notices), ("export", &export.notices)] {
+                let relief: Vec<_> = notices.iter().filter(|n| n.text.contains("elevation tile")).collect();
+                match said {
+                    Some((code, text)) => {
+                        let [n] = &relief[..] else { panic!("{case} {what}: {notices:?}") };
+                        assert!(n.text.starts_with("Relief: ") && n.text.contains(text), "{case} {what}: {}", n.text);
+                        assert_eq!(n.loss, code, "{case} {what}");
+                    }
+                    None => assert!(notices.is_empty(), "{case} {what}: {notices:?}"),
+                }
+            }
+        }
     }
 
     /// A tile layer whose server has none of the tiles in view (a retired service) says so, in the
@@ -2297,5 +2453,80 @@ pub(crate) mod tests {
             Some("every tile in view failed: http status: 400 (1 tile)"),
             "margin-only Ready tile must not hide all-failed on-screen tiles"
         );
+    }
+
+    /// #4607: a style draws labels of its own only when it has a shown symbol layer: one of
+    /// pictures alone (a satellite basemap's) draws none, nor does one that can't be read. Vector
+    /// tiles do, raster tiles don't.
+    #[test]
+    fn a_style_of_pictures_alone_draws_no_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let style = |name: &str, layers: serde_json::Value| {
+            let path = dir.path().join(name);
+            let doc = serde_json::json!({
+                "version": 8,
+                "sources": {
+                    "photo": {"type": "raster", "tiles": ["https://photo.test/{z}/{x}/{y}.jpg"], "tileSize": 256},
+                    "streets": {"type": "vector", "tiles": ["https://streets.test/{z}/{x}/{y}.pbf"]}
+                },
+                "layers": layers,
+            });
+            std::fs::write(&path, doc.to_string()).unwrap();
+            TileLayer::new(name, TileKind::Style, path.to_string_lossy())
+        };
+        let resolved = |t: &TileLayer| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: a bound on the style file's read, not a timer
+            while matches!(super::style_view(t), Ok(None)) {
+                assert!(std::time::Instant::now() < end, "the style was never read");
+                std::thread::yield_now();
+            }
+            super::draws_labels(t)
+        };
+        let photo = style("photo.json", serde_json::json!([{"id": "photo", "type": "raster", "source": "photo"}]));
+        assert!(!resolved(&photo), "a style of pictures alone");
+        let names = style(
+            "names.json",
+            serde_json::json!([
+                {"id": "photo", "type": "raster", "source": "photo"},
+                {"id": "names", "type": "symbol", "source": "streets", "source-layer": "place", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(resolved(&names), "a style with a symbol layer");
+        let hidden = style(
+            "hidden.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "streets", "source-layer": "place", "layout": {"text-field": "{name}", "visibility": "none"}}
+            ]),
+        );
+        assert!(!resolved(&hidden), "a style whose symbol layer is hidden");
+        let broken = dir.path().join("broken.json");
+        std::fs::write(&broken, "not a style").unwrap();
+        assert!(!resolved(&TileLayer::new("Broken", TileKind::Style, broken.to_string_lossy())), "a style that can't be read");
+        assert!(super::draws_labels(&TileLayer::new("Places", TileKind::Vector, "https://tiles.test/{z}/{x}/{y}.pbf")));
+        assert!(!super::draws_labels(&TileLayer::new("Photo", TileKind::Raster, "https://tiles.test/{z}/{x}/{y}.png")));
+    }
+
+    /// Vector tiles are judged by the style they are drawn with (#4607): the built-in one has
+    /// place names, but layers named by a service are drawn in colours alone, and the layer's own
+    /// style layers draw labels only with a symbol layer.
+    #[test]
+    fn vector_tiles_drawn_in_shapes_alone_draw_no_labels() {
+        let vector = |name: &str, layers: &[&str], own: &str| {
+            let mut t = TileLayer::new(name, TileKind::Vector, format!("https://{name}.test/{{z}}/{{x}}/{{y}}.pbf"));
+            t.layers = layers.iter().map(|l| l.to_string()).collect();
+            t.style_layers = own.into();
+            // A template needs no document fetched: its style is made at once.
+            assert!(
+                matches!(rustgis_tiles::source::resolve(&super::spec(&t)), rustgis_tiles::source::Resolve::Ready(_)),
+                "{name}'s style is made at once"
+            );
+            super::draws_labels(&t)
+        };
+        assert!(vector("basemap", &[], ""), "the built-in style's place names");
+        assert!(!vector("parcels", &["parcels"], ""), "named layers, each in a colour of its own");
+        let fill = r##"[{"id":"p","type":"fill","source-layer":"parcels","paint":{"fill-color":"#888"}}]"##;
+        assert!(!vector("owned", &["parcels"], fill), "own style layers without a symbol layer");
+        let names = r#"[{"id":"n","type":"symbol","source-layer":"parcels","layout":{"text-field":"{id}"}}]"#;
+        assert!(vector("named", &["parcels"], names), "own style layers with a symbol layer");
     }
 }

@@ -42,7 +42,7 @@ const INSTRUCTIONS_END: &str = "\n\
 - Geoprocessing: search_tools, then run_tool; the output is a new layer or a standalone table.\n\
 - Read every result's notices and losses. A notice that something was ignored means the call ran without it: apply only what remains. For an assumed.* loss code, ask the user rather than guess. After a failed call, check the project state before retrying a change.\n\
 - File paths: a command's path may start with ~ (the home folder) or be relative to the saved project's folder; with the project not saved yet, in other file parameters and in plugin commands, give a full path.\n\
-- Reproducible work: gp.historyScript gives the geoprocessing run so far as a Python script.\n\
+- Reproducible work: gp.historyScript gives the geoprocessing run so far as a Python script (path writes it to a file); project.sessionScript gives every change the session made as a script.\n\
 - Skills are step-by-step guides for kinds of task. search_docs finds them with the documentation; read_doc reads one as page skills/<name> (also MCP resources rustgis://skills/<name> and prompts).\n\
 Open data with the layer.addData command ({\"path\": …}) and save with project.saveAs ({\"path\": \"*.rgis\"}); \
 the server checks access before running operations.";
@@ -205,6 +205,8 @@ impl ArchiveBatch {
                                 | "labels.report"
                                 | "style.apply"
                                 | "layer.pasteSymbology"
+                                | "edit.calculateGeometry"
+                                | "info.fileLayers"
                         )
                     )
                 {
@@ -227,6 +229,12 @@ impl ArchiveBatch {
                     rustgis_engine::cmd::design::AREA_COMMANDS.contains(&c)
                         && (cfg!(target_arch = "wasm32") || !rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, &params))
                 }) {
+                    return None;
+                }
+                // Only an ArcGIS package is listed on a read thread (#4650), as the Assistant lists it.
+                if args.get("command").and_then(Value::as_str).map(str::trim) == Some("info.fileLayers")
+                    && !rustgis_engine::cmd::layer::lists_package_ahead(&params)
+                {
                     return None;
                 }
                 Some((id.clone(), ToolCall { id: request.clone(), name: name.into(), args }))
@@ -491,8 +499,20 @@ impl Server {
         let base = format!("{INSTRUCTIONS}{}{INSTRUCTIONS_END}", namespaces(s));
         if self.users_project {
             format!("{base}{LIVE}")
-        } else if self.access_level.is_some() {
-            format!("{base}\nThis server uses the access level selected at startup. It refuses operations that need interactive approval.")
+        } else if let Some(level) = self.access_level {
+            let mut text = format!(
+                "{base}\nThis server uses the access level selected at startup. It refuses operations that need interactive approval."
+            );
+            // Project folder access needs full paths to name files in its folder.
+            if level == AssistantAccess::ProjectFolder
+                && let Ok(folder) = s.assistant_project_folder()
+            {
+                text.push_str(&format!(
+                    " Adding data from files in {} and exporting to new files there run; give full paths. Overwriting, hidden files and files elsewhere are refused.",
+                    json!(folder.to_string_lossy())
+                ));
+            }
+            text
         } else {
             base
         }
@@ -582,7 +602,7 @@ fn tool_list() -> Vec<Value> {
         .into_iter()
         .map(|d| {
             let description = match d.name {
-                "run_command" => "Run a RustGIS command by id with JSON parameters, e.g. {\"command\": \"layer.zoomTo\", \"params\": {\"layer\": \"Cities\"}} (search_commands finds ids and their keys). Each run that changes the project is one undo step (edit.undo undoes it). Use project.needsAttention to find what needs attention in the project (missing or unreadable layer sources), with what to do and the actions that fix it. File and network commands follow the desktop access level and approval prompts, or the standalone server's --access level (or legacy --yes grant). A notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}; for an assumed.* code, ask the user rather than guess. A call with a key the command doesn't read is refused and changes nothing; its error names the key and lists the command's parameters.".to_string(),
+                "run_command" => "Run a RustGIS command by id with JSON parameters, e.g. {\"command\": \"layer.zoomTo\", \"params\": {\"layer\": \"Cities\"}} (search_commands finds ids and their keys). Each run that changes the project is one undo step (edit.undo undoes it). Use project.needsAttention to find what needs attention in the project (missing or unreadable layer sources, and layers whose features Check Geometry flagged as invalid this session, one row per layer with a count), with what to do and the actions that fix it; attention.features lists a row's flagged features a page at a time, each with actions that take that one feature by its row, id and fingerprint; attention.exclude says features (by fingerprint) or a whole layer need no attention, with a required reason the user gave, saved with the project and undoable; attention.include takes that back and attention.exclusions lists them. File and network commands follow the desktop access level and approval prompts, or the standalone server's --access level (or legacy --yes grant). A notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}; for an assumed.* code, ask the user rather than guess. A call with a key the command doesn't read is refused and changes nothing; its error names the key and lists the command's parameters.".to_string(),
                 "read_doc" => {
                     let pages: Vec<&str> = docs::PAGES.iter().map(|p| p.path).collect();
                     format!("Read a RustGIS documentation page or section as Markdown, or a skill (a step-by-step guide) as page skills/<name>. Use next_offset to continue budgeted results. Pages: {}.", pages.join(", "))

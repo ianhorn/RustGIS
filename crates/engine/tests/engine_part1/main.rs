@@ -5563,6 +5563,8 @@ fn label_range_placement_lock_and_convert() {
     s.run("map.zoomOut", &Value::Null).unwrap();
     assert!(count(&mut s) <= locked);
     s.run("labels.lock", &json!({"on": false})).unwrap();
+    // Gone at once, not only once a frame is drawn (#4607).
+    assert!(s.map().label_lock.is_none() && s.map().label_lock_line_anchors.is_empty());
     count(&mut s);
     assert!(s.map().label_lock.is_none());
     // Convert makes an annotation layer and turns the source's labels off; its labels stay on
@@ -9486,13 +9488,13 @@ fn publication_layouts_take_a_style() {
     assert!(!serde_json::to_string(&rect(&s)).unwrap().contains("radius"), "square corners aren't saved");
     assert!(s.run("layout.update", &json!({"element": id, "radius": -1})).is_err());
     assert!(s.run("layout.addElement", &json!({"kind": "rectangle", "radius": "x"})).is_err());
-    // Anything but a rectangle refuses rounded corners, rather than taking them as applied.
+    // Anything but a rectangle or a picture refuses rounded corners, rather than taking them as applied.
     let n = s.project.layouts.last().unwrap().elements.len();
     let e = s.run("layout.addElement", &json!({"kind": "ellipse", "radius": 4})).unwrap_err();
-    assert!(e.contains("only a rectangle rounds its corners") && s.project.layouts.last().unwrap().elements.len() == n, "{e}");
+    assert!(e.contains("only a rectangle or a picture rounds its corners") && s.project.layouts.last().unwrap().elements.len() == n, "{e}");
     let oval = s.run("layout.addElement", &json!({"kind": "circle"})).unwrap()["element"].clone();
     let e = s.run("layout.update", &json!({"element": oval, "radius": 4, "fill": "#FF0000"})).unwrap_err();
-    assert!(e.contains("only a rectangle rounds its corners"), "{e}");
+    assert!(e.contains("only a rectangle or a picture rounds its corners"), "{e}");
     let fill = |s: &Session| {
         s.project.layouts.last().unwrap().elements.iter().find(|e| json!(e.id) == oval).and_then(|e| match e.kind {
             ElementKind::Ellipse { fill, .. } => Some(fill),
@@ -15871,8 +15873,18 @@ fn streamed_source_recovery_between_notice_passes_reports_the_same_failure_again
             }
             session.notice_landed_rasters();
             session.notice_landed_rasters();
-            let notices: Vec<_> = session.notices_since(mark).iter().filter(|n| n.error && n.text.contains("Survey sites")).collect();
+            let notices: Vec<_> = session
+                .notices_since(mark)
+                .iter()
+                .filter(|n| {
+                    (n.error || n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)) && n.text.contains("Survey sites")
+                })
+                .collect();
             assert_eq!(notices.len(), if step == 0 { 1 } else { 2 }, "{ext}: {notices:?}");
+            assert!(
+                notices.iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer) && !n.error),
+                "{ext}: {notices:?}"
+            );
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -16010,8 +16022,16 @@ fn missing_read_in_place_file_names_layer_and_path_once() {
                 session.map_mut().adopt_caches(&worker);
                 session.notice_landed_rasters();
             }
-            let notices: Vec<_> = session.notices_since(mark).iter().filter(|n| n.error).collect();
+            let notices: Vec<_> = session
+                .notices_since(mark)
+                .iter()
+                .filter(|n| n.error || n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer))
+                .collect();
             assert_eq!(notices.len(), 1, "{ext}: {notices:?}");
+            assert!(
+                notices[0].loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer) && !notices[0].error,
+                "{ext}: {notices:?}"
+            );
             for detail in ["Survey sites", path.to_str().unwrap(), "moved or deleted", "Repair Data Source"] {
                 assert!(notices[0].text.contains(detail), "{ext}: missing {detail:?} in {notices:?}");
             }
@@ -16035,8 +16055,13 @@ fn missing_read_in_place_file_names_layer_and_path_once() {
             for _ in 0..3 {
                 folder.notice_landed_rasters();
             }
-            let notices: Vec<_> = folder.notices_since(mark).iter().filter(|n| n.error).collect();
+            let notices: Vec<_> = folder
+                .notices_since(mark)
+                .iter()
+                .filter(|n| n.error || n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer))
+                .collect();
             assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer) && !notices[0].error, "{notices:?}");
             assert_eq!(rustgis_data::error::ErrorCode::from_message(&notices[0].text), Some(rustgis_data::error::ErrorCode::FileNotFound));
             assert!(notices[0].text.starts_with("[error.file-not-found] 7 linked layers"), "{notices:?}");
             assert!(notices[0].text.contains("2 more"), "{notices:?}");

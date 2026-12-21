@@ -22,6 +22,7 @@ pub fn commands() -> Vec<C> {
             .roles(&[crate::ParamRole {key:"preview",role:crate::Role::Opaque}]).effects(crate::policy::Effects::NONE).atomic()
             .when(crate::shape_conversion::need_editing).params(r#"{"preview":result of edit.previewShapeConversion,"confirm":true}"#),
         C::new("edit.calculateGeometry", "Calculate Geometry", "Attribute Table", crate::geometry_calc::run).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
+            .read_ahead("Calculate Geometry", true, crate::geometry_calc::ahead)
             .when(super::design::need_editable)
             .params(r#"{"layer"?, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "create": bool, "overwrite": bool, "property": string, "unit": string, "epsg"?: number (x/y with unit projected: the system they are given in; area, perimeter, length: measured planar in this projected system, a geographic one refused; left out: on the WGS 84 ellipsoid), "scope": "all"|"selected"}"#),
         C::new("edit.addPoint", "Create Point by Coordinates", "Edit › Features", add_point).inputs(point_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -1448,7 +1449,13 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
             let ds = data_mut(s, t)?;
             (name, to_dates(ds, fi, ty, &reader)?)
         }
-        Target::Layer(id) => convert_layer_field(s, id, fi, ty, &reader)?,
+        Target::Layer(id) => {
+            let (name, dates, ref_notes) = convert_layer_field(s, id, fi, ty, &reader)?;
+            for note in ref_notes {
+                s.notify_loss(LossCode::ChangedRepaired, note);
+            }
+            (name, dates)
+        }
     };
     let (kind, one) = if ty == FieldType::Date { ("dates", "a date") } else { ("date-times", "a date-time") };
     if nulled > 0 {
@@ -1469,18 +1476,193 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     Ok(json!({"converted": converted, "null": nulled}))
 }
 
+/// Returns a copy of `l`'s scaled diagram with categories reading field `fi` removed, when `l`
+/// has a scaled diagram that both uses `fi` and retains at least one other category.
+fn scaled_diagram_after_converting(
+    l: &rustgis_map::Layer,
+    before: &rustgis_data::Dataset,
+    fi: usize,
+) -> Option<rustgis_map::DiagramSettings> {
+    let dg = l.diagram.as_ref()?;
+    if !matches!(dg.size, rustgis_map::DiagramSize::Scaled { .. }) {
+        return None;
+    }
+    if !dg.categories.iter().any(|c| before.reads_field(fi, &c.field)) {
+        return None;
+    }
+    let mut remaining = dg.clone();
+    remaining.categories.retain(|c| !before.reads_field(fi, &c.field));
+    (!remaining.categories.is_empty()).then_some(remaining)
+}
+
 /// Field `fi` of layer `id` as dates ([`to_dates`]) and its name, unless something that reads it
-/// would stop reading it (see [`convert_field`]).
+/// would stop reading it (see [`convert_field`]). Also cleans numeric-only layer references
+/// (size-by, marker rotation, extrusion, diagrams, graduated/proportional/unique renderers, and
+/// broken feature expressions) with user-visible notices (#2643).
+///
+/// Direct desktop `edit.convertField` calls prepare `to_dates` and any scaled diagram range off
+/// the UI thread via [`layer_schema_ahead`]. Script-driven layer `edit.convertField` calls run
+/// here on the session thread alongside `to_dates`: `workflows::ahead_on_copy` only prepares
+/// standalone table edits because layer edits construct their own rows on each run, and both
+/// `sum_range_checked` and `to_dates` honour Cancel between rows.
 fn convert_layer_field(
     s: &mut Session,
     id: u32,
     fi: usize,
     ty: FieldType,
     reader: &rustgis_data::date_format::DateFormat,
-) -> Result<(String, Dates), String> {
+) -> Result<(String, Dates, Vec<NoticeText>), String> {
     let name = check_layer_dates(s, id, fi, ty)?;
     let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
-    Ok((name, to_dates(&mut l.dataset, fi, ty, reader)?))
+    let before = rustgis_data::Dataset::new(l.dataset.name.clone(), l.dataset.geometry_type, l.dataset.fields.clone());
+    // Compute any scaled diagram's remaining range before mutating `l.dataset` so Cancel leaves
+    // the layer untouched. Remaining categories are other fields whose values do not change.
+    let diagram_range =
+        scaled_diagram_after_converting(l, &before, fi).map(|dg| super::diagram::sum_range_checked(&dg, &l.dataset)).transpose()?;
+    let dates = to_dates(&mut l.dataset, fi, ty, reader)?;
+    let notes = clean_converted_field_refs(l, &before, fi, &name, diagram_range);
+    Ok((name, dates, notes))
+}
+
+/// Clears or resets layer references that require numeric values or expressions that no longer
+/// parse once field `fi` has been converted from text to a date/date-time (#2643). Does not scan
+/// feature rows; callers precompute any remaining scaled diagram range with Cancel checks.
+fn clean_converted_field_refs(
+    l: &mut rustgis_map::Layer,
+    before: &rustgis_data::Dataset,
+    fi: usize,
+    name: &str,
+    precomputed_diagram_range: Option<(f64, f64)>,
+) -> Vec<NoticeText> {
+    let names_converted = |f: &str| before.reads_field(fi, f);
+    let broken_expr = |e: &str, numeric_slot: bool| {
+        let Ok(parsed_before) = rustgis_data::query::parse_fields(e, before) else { return false };
+        if !rustgis_data::query::reads_field(&parsed_before, fi) {
+            return false;
+        }
+        if rustgis_data::query::parse_fields(e, &l.dataset).is_err() {
+            return true;
+        }
+        numeric_slot && rustgis_data::query::given_field(&parsed_before, &|i| i == fi).is_some()
+    };
+    let mut notes = Vec::new();
+    let renderer_uses_converted = matches!(
+        l.renderer,
+        rustgis_map::Renderer::Graduated { .. } | rustgis_map::Renderer::Proportional { .. } | rustgis_map::Renderer::Unique { .. }
+    ) && (l.renderer.field().is_some_and(names_converted)
+        || l.renderer.expression().is_some_and(|e| {
+            rustgis_data::query::parse_fields(e, before).is_ok_and(|parsed| rustgis_data::query::reads_field(&parsed, fi))
+        }));
+    if renderer_uses_converted {
+        l.renderer = rustgis_map::Renderer::Single(l.renderer.base_symbol());
+        notes.push(NoticeText::format(
+            "{layer}: its symbology used '{field}', which is now a date field, so it was reset to a single symbol",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+        ));
+    }
+    if l.size_by.as_ref().is_some_and(|b| names_converted(&b.field)) {
+        l.size_by = None;
+        notes.push(NoticeText::format(
+            "{layer}: its markers were sized by '{field}', which is now a date field, so they keep their class sizes",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+        ));
+    }
+    if l.marker_rotation.as_ref().is_some_and(|r| names_converted(&r.field)) {
+        l.marker_rotation = None;
+        notes.push(NoticeText::format(
+            "{layer}: its markers turned by '{field}', which is now a date field, so they are no longer turned",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+        ));
+    }
+    if let Some(x) = &mut l.extrusion {
+        let mut what = Vec::new();
+        for (read, label) in [(&mut x.field, "height"), (&mut x.base_field, "base")] {
+            if read.as_deref().is_some_and(names_converted) {
+                *read = None;
+                what.push(NoticeText::term(label));
+            }
+        }
+        if !what.is_empty() {
+            notes.push(NoticeText::format(
+                "{layer}: its extrusion's {what} read '{field}', which is now a date field, so it uses its constant {what}",
+                [("layer", l.name.clone().into()), ("what", and_text(what)), ("field", name.to_string().into())],
+            ));
+        }
+    }
+    if let Some(dg) = &mut l.diagram
+        && dg.categories.iter().any(|c| names_converted(&c.field))
+    {
+        dg.categories.retain(|c| !names_converted(&c.field));
+        if dg.categories.is_empty() {
+            l.diagram = None;
+            notes.push(NoticeText::format(
+                "{layer}: its diagram drew only '{field}', which is now a date field, so it is removed",
+                [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+            ));
+        } else {
+            if let (rustgis_map::DiagramSize::Scaled { min_size, max_size, .. }, Some((min, max))) = (dg.size, precomputed_diagram_range) {
+                dg.size = rustgis_map::DiagramSize::Scaled { min_size, max_size, min, max };
+            }
+            notes.push(NoticeText::format(
+                "{layer}: its diagram drew '{field}', which is now a date field, so that slice or bar is removed",
+                [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+            ));
+        }
+    }
+    if let Some(h) = l.aggregation.as_mut().and_then(|a| a.heat.as_mut())
+        && h.weight.as_deref().is_some_and(|w| broken_expr(w, true))
+    {
+        h.weight = None;
+        notes.push(NoticeText::format(
+            "{layer}: its heat map's weight read '{field}', which is now a date field, so each point counts 1",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+        ));
+    }
+    let mut symbol_gone = Vec::new();
+    for (slot, label, numeric) in [
+        (&mut l.symbol_by.size, "size", true),
+        (&mut l.symbol_by.fill, "fill colour", false),
+        (&mut l.symbol_by.stroke, "outline colour", false),
+        (&mut l.symbol_by.stroke_width, "outline width", true),
+        (&mut l.symbol_by.angle, "angle", true),
+    ] {
+        if slot.as_deref().is_some_and(|e| broken_expr(e, numeric)) {
+            *slot = None;
+            symbol_gone.push(NoticeText::term(label));
+        }
+    }
+    if !symbol_gone.is_empty() {
+        let template = if symbol_gone.len() == 1 {
+            "{layer}: its symbol's {parts} expression could not read '{field}' as dates, so it is removed"
+        } else {
+            "{layer}: its symbol's {parts} expressions could not read '{field}' as dates, so they are removed"
+        };
+        notes.push(NoticeText::format(
+            template,
+            [("layer", l.name.clone().into()), ("parts", and_text(symbol_gone)), ("field", name.to_string().into())],
+        ));
+    }
+    let mut label_gone = Vec::new();
+    for c in std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut()) {
+        let mut gone = Vec::new();
+        for (slot, label, numeric) in [(&mut c.by.size, "size", true), (&mut c.by.color, "colour", false), (&mut c.by.angle, "angle", true)]
+        {
+            if slot.as_deref().is_some_and(|e| broken_expr(e, numeric)) {
+                *slot = None;
+                gone.push(NoticeText::term(label));
+            }
+        }
+        if !gone.is_empty() {
+            label_gone.push(NoticeText::format("{class}'s {parts}", [("class", c.name.clone().into()), ("parts", and_text(gone))]));
+        }
+    }
+    if !label_gone.is_empty() {
+        notes.push(NoticeText::format(
+            "{layer}: its label expressions could not read '{field}' as dates, so they are removed: {parts}",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into()), ("parts", semi_text(label_gone))],
+        ));
+    }
+    notes
 }
 
 /// Checks every schema consumer again when prepared dates land, so concurrent design edits
@@ -1644,6 +1826,7 @@ fn to_dates(ds: &mut Dataset, fi: usize, ty: FieldType, reader: &rustgis_data::d
             ds.features.set_value(row, fi, date);
         }
     }
+    ds.features.pack_column(fi);
     if let Some(f) = ds.fields.get_mut(fi) {
         f.ty = ty;
     }
@@ -1783,16 +1966,21 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         for ((text, part), read) in parts.into_iter().zip(read) {
             if *read {
                 *text = None;
-                gone.push(part);
+                gone.push(NoticeText::term(part));
             }
         }
         if read.last() == Some(&true) {
             // (The next priority set isn't reversed for this one.)
             (c.priority, c.priority_reversed) = (None, false);
-            priority_gone.push((format!("{}'s priority", c.name), 1));
+            priority_gone.push((
+                NoticeText::format("{class}'s {part}", [("class", c.name.clone().into()), ("part", NoticeText::term("priority"))]),
+                1,
+            ));
         }
         if !gone.is_empty() {
-            label_gone.push((format!("{}'s {}", c.name, and_list(&gone)), gone.len()));
+            let count = gone.len();
+            label_gone
+                .push((NoticeText::format("{class}'s {parts}", [("class", c.name.clone().into()), ("parts", and_text(gone))]), count));
         }
     }
     // A class whose clause read it and would now read a field named the same but for case is
@@ -1814,19 +2002,32 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         };
         NoticeText::format(
             key,
-            [("layer", l.name.clone().into()), ("classes", clauses_gone.join(", ").into()), ("field", removed.clone().into())],
+            [
+                ("layer", l.name.clone().into()),
+                ("classes", NoticeText::list_capped(clauses_gone.into_iter().map(NoticeText::from).collect())),
+                ("field", removed.clone().into()),
+            ],
         )
     });
-    let [label_note, priority_note] = [label_gone, priority_gone].map(|gone| match gone.as_slice() {
-        [] => None,
-        [(one, n)] => {
-            let (what, it) = if *n == 1 { ("expression", "it is") } else { ("expressions", "they are") };
-            Some(format!("{}: its label class {one} {what} read the deleted field {removed}, so {it} removed", l.name))
+    let [label_note, priority_note] = [label_gone, priority_gone].map(|mut gone| match gone.len() {
+        0 => None,
+        1 => {
+            let (one, n) = gone.pop()?;
+            let key = if n == 1 {
+                "{layer}: its label class {parts} expression read the deleted field {field}, so it is removed"
+            } else {
+                "{layer}: its label class {parts} expressions read the deleted field {field}, so they are removed"
+            };
+            Some(NoticeText::format(key, [("layer", l.name.clone().into()), ("parts", one), ("field", removed.clone().into())]))
         }
-        many => {
-            let each: Vec<&str> = many.iter().map(|(class, _)| class.as_str()).collect();
-            Some(format!("{}: its label expressions read the deleted field {removed}, so they are removed: {}", l.name, each.join("; ")))
-        }
+        _ => Some(NoticeText::format(
+            "{layer}: its label expressions read the deleted field {field}, so they are removed: {parts}",
+            [
+                ("layer", l.name.clone().into()),
+                ("field", removed.clone().into()),
+                ("parts", semi_text(gone.into_iter().map(|(class, _)| class))),
+            ],
+        )),
     });
     // The layer's labels turn off if the Default class was on it, which starts again from the
     // layer's first name-like field (keeping its name, clause, visibility and the expressions left),
@@ -1983,30 +2184,40 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         for (read, name) in [(&mut x.field, "height"), (&mut x.base_field, "base")] {
             if read.as_deref().is_some_and(names_removed) {
                 *read = None;
-                what.push(name);
+                what.push(NoticeText::term(name));
             }
         }
         if !what.is_empty() {
-            let what = what.join(" and ");
-            extrusion_note =
-                Some(format!("{}: its extrusion's {what} read the deleted field {removed}, so it uses its constant {what}", l.name));
+            extrusion_note = Some(NoticeText::format(
+                "{layer}: its extrusion's {what} read the deleted field {field}, so it uses its constant {what}",
+                [("layer", l.name.clone().into()), ("what", and_text(what)), ("field", removed.clone().into())],
+            ));
         }
     }
     let mut rotation_note = None;
     if l.marker_rotation.as_ref().is_some_and(|r| names_removed(&r.field)) {
         l.marker_rotation = None;
-        rotation_note = Some(format!("{}: its markers turned by the deleted field {removed}, so they are no longer turned", l.name));
+        rotation_note = Some(NoticeText::format(
+            "{layer}: its markers turned by the deleted field {field}, so they are no longer turned",
+            [("layer", l.name.clone().into()), ("field", removed.clone().into())],
+        ));
     }
     // Nor its heat map's weight: each point counts 1 again.
     let mut heat_note = None;
     if heat_read && let Some(h) = l.aggregation.as_mut().and_then(|a| a.heat.as_mut()) {
         h.weight = None;
-        heat_note = Some(format!("{}: its heat map's weight read the deleted field {removed}, so each point counts 1", l.name));
+        heat_note = Some(NoticeText::format(
+            "{layer}: its heat map's weight read the deleted field {field}, so each point counts 1",
+            [("layer", l.name.clone().into()), ("field", removed.clone().into())],
+        ));
     }
     let mut size_note = None;
     if l.size_by.as_ref().is_some_and(|b| names_removed(&b.field)) {
         l.size_by = None;
-        size_note = Some(format!("{}: its markers were sized by the deleted field {removed}, so they keep their class sizes", l.name));
+        size_note = Some(NoticeText::format(
+            "{layer}: its markers were sized by the deleted field {field}, so they keep their class sizes",
+            [("layer", l.name.clone().into()), ("field", removed.clone().into())],
+        ));
     }
     // Nor its expressions by feature: one that read the field is removed, and the symbol draws as
     // without it. Judged by the field it read, not by whether its text still parses: a field
@@ -2024,24 +2235,25 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     for ((text, part), read) in parts.into_iter().zip(by_read) {
         if read {
             *text = None;
-            gone.push(part);
+            gone.push(NoticeText::term(part));
         }
     }
-    let by_note = match gone.as_slice() {
-        [] => None,
-        [part] => Some(format!("{}: its symbol's {part} expression read the deleted field {removed}, so it is removed", l.name)),
-        many => {
-            Some(format!("{}: its symbol's {} expressions read the deleted field {removed}, so they are removed", l.name, and_list(many)))
-        }
-    };
+    let by_note = (!gone.is_empty()).then(|| {
+        let key = if gone.len() == 1 {
+            "{layer}: its symbol's {parts} expression read the deleted field {field}, so it is removed"
+        } else {
+            "{layer}: its symbol's {parts} expressions read the deleted field {field}, so they are removed"
+        };
+        NoticeText::format(key, [("layer", l.name.clone().into()), ("parts", and_text(gone)), ("field", removed.clone().into())])
+    });
     let plain = |note: Option<String>| note.map(NoticeText::from);
     for note in [
-        plain(extrusion_note),
-        plain(rotation_note),
-        plain(heat_note),
-        plain(size_note),
-        plain(by_note),
-        plain(label_note),
+        extrusion_note,
+        rotation_note,
+        heat_note,
+        size_note,
+        by_note,
+        label_note,
         clause_note,
         plain(restart_note),
         moved_note,
@@ -2053,7 +2265,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         s.notify_text(note, false);
     }
     if let Some(note) = priority_note {
-        s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, note.into());
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, note);
     }
     if let Some(note) = lines_note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
@@ -2185,7 +2397,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     Ok(json!({"rulesRemoved": removed_rules}))
 }
 
-/// [`and_list`] of translatable parts: `a`, `a and b`, `a, b and c`.
+/// Translatable list: `a`, `a and b`, `a, b and c`.
 fn and_text(mut parts: Vec<NoticeText>) -> NoticeText {
     match parts.pop() {
         None => String::new().into(),
@@ -2194,12 +2406,20 @@ fn and_text(mut parts: Vec<NoticeText>) -> NoticeText {
     }
 }
 
-/// `a`, `a and b`, `a, b and c`.
-fn and_list(parts: &[&str]) -> String {
-    match parts.split_last() {
-        None => String::new(),
-        Some((last, [])) => (*last).to_string(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+/// Joins independently translatable phrases with `; `, naming at most 5 and counting the rest
+/// so a layer with many label classes stays bounded in recursion depth.
+fn semi_text(items: impl IntoIterator<Item = NoticeText>) -> NoticeText {
+    const CAP: usize = 5;
+    let items: Vec<NoticeText> = items.into_iter().collect();
+    let total = items.len();
+    let list = items
+        .into_iter()
+        .take(CAP)
+        .reduce(|acc, item| NoticeText::format("{a}; {b}", [("a", acc), ("b", item)]))
+        .unwrap_or_else(|| String::new().into());
+    match total.saturating_sub(CAP) {
+        0 => list,
+        more => NoticeText::format("{list}; {count} more", [("list", list), ("count", more.to_string().into())]),
     }
 }
 
@@ -2248,7 +2468,7 @@ pub(crate) fn script_table(
     use super::gp::{Ahead, RanAhead};
     if prepared {
         let next = match &mut s.tools_ahead {
-            Some(Ahead::Taking(ran, _, _)) => ran.pop_front(),
+            Some(Ahead::Taking(ran, _, _, _)) => ran.pop_front(),
             _ => None,
         };
         let Some(RanAhead::Table(next)) = next else {
@@ -2321,13 +2541,17 @@ pub(crate) fn table_ahead(s: &Session, command: &str, p: &Json) -> Result<Option
     })))
 }
 
+/// Prepared result of a layer field edit, including an optional worker-computed scaled diagram
+/// range `(remaining_fields, (min, max))` for `edit.convertField`.
+type LayerSchemaOutput = (Dataset, Json, Vec<crate::Notice>, Option<(Vec<String>, (f64, f64))>);
+
 /// A layer field edit installs only its rows and fields, after checking its identity and schema.
 struct LayerSchema {
     opened: u64,
     id: u32,
     instance: u64,
     input: Dataset,
-    result: Result<(Dataset, Json, Vec<crate::Notice>), String>,
+    result: Result<LayerSchemaOutput, String>,
 }
 
 /// Captures shared rows only; the worker uses an isolated table session. Layer schema
@@ -2335,11 +2559,14 @@ struct LayerSchema {
 fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::reads::ReadWork, String> {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no layer")?;
-    if command == "edit.convertField" {
+    let diagram_after = if command == "edit.convertField" {
         let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
         let ty = parse_convert_field_type(p)?;
         check_layer_dates(s, id, fi, ty)?;
-    }
+        scaled_diagram_after_converting(layer, &layer.dataset, fi)
+    } else {
+        None
+    };
     let (command, name, handler) = table_edit(command).ok_or("not a field edit")?;
     let (opened, instance, input) = (s.opened, layer.instance_id(), layer.dataset.clone());
     let (dataset, mut p) = (input.clone(), p.clone());
@@ -2354,7 +2581,14 @@ fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::rea
             let answer = handler(&mut copy, &p)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let output = copy.project.table(table).ok_or("no table")?.dataset.clone();
-            Ok((output, answer, copy.notices))
+            let diagram_range = diagram_after
+                .map(|dg| {
+                    let range = super::diagram::sum_range_checked(&dg, &output)?;
+                    let fields: Vec<String> = dg.categories.into_iter().map(|c| c.field).collect();
+                    Ok::<_, String>((fields, range))
+                })
+                .transpose()?;
+            Ok((output, answer, copy.notices, diagram_range))
         })();
         LayerSchema { opened, id, instance, input, result }
     }))
@@ -2380,17 +2614,44 @@ fn land_layer_schema(s: &mut Session, p: &Json, command: &str) -> Option<CmdResu
             }
             .into());
         }
-        let (output, answer, notices) = ahead.result?;
-        if command == "edit.convertField" {
+        let (output, answer, notices, diagram_range) = ahead.result?;
+        let converted = if command == "edit.convertField" {
             let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
             let ty = output.fields.get(fi).ok_or("no field")?.ty;
-            check_layer_dates(s, id, fi, ty)?;
-        }
+            let name = check_layer_dates(s, id, fi, ty)?;
+            Some((fi, name))
+        } else {
+            None
+        };
         let layer = s.map_mut().layer_mut(id).ok_or("no layer")?;
+        let precomputed_range = match converted {
+            Some((fi, _)) => {
+                if let Some(remaining) = scaled_diagram_after_converting(layer, &layer.dataset, fi) {
+                    let remaining_fields: Vec<&str> = remaining.categories.iter().map(|c| c.field.as_str()).collect();
+                    match &diagram_range {
+                        Some((computed_fields, range)) if computed_fields.iter().map(String::as_str).eq(remaining_fields) => Some(*range),
+                        _ => return Err("the layer changed while it was converted: run the conversion again".into()),
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let before = converted
+            .as_ref()
+            .map(|_| rustgis_data::Dataset::new(layer.dataset.name.clone(), layer.dataset.geometry_type, layer.dataset.fields.clone()));
         (layer.dataset.fields, layer.dataset.features) = (output.fields, output.features);
+        let ref_notes = match (converted, before) {
+            (Some((fi, name)), Some(before)) => clean_converted_field_refs(layer, &before, fi, &name, precomputed_range),
+            _ => Vec::new(),
+        };
         // Each with its code, as a table's edit lands.
         for notice in notices {
             s.relay_notice(notice);
+        }
+        for note in ref_notes {
+            s.notify_loss(LossCode::ChangedRepaired, note);
         }
         Ok(answer)
     })())
@@ -2455,6 +2716,7 @@ fn calculate_table(input: &Dataset, fi: usize, p: &Json) -> Result<(Dataset, Wri
             losses.unwritten(r);
         }
     }
+    result.features.pack_column(fi);
     Ok((result, losses))
 }
 
@@ -2632,6 +2894,11 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
         changes.push(super::design::Change { before: Some(before), row: Some(r) });
     }
     super::design::apply_with(s, id, changes, false)?;
+    // Written cell by cell, a new field's chunks and packed text stay as values; stored again as
+    // read columns are, they keep half or less. One pass over the column, without Cancel.
+    if let Some(l) = s.map_mut().layer_mut(id) {
+        l.dataset.features.pack_column(fi);
+    }
     let field = s.map().layer(id).and_then(|l| l.dataset.fields.get(fi)).map(|f| f.name.clone()).unwrap_or_default();
     calculation_notices(s, &field, ty, &losses);
     Ok(json!({"rows": n}))
@@ -4895,5 +5162,230 @@ mod point_tests {
         assert_eq!(layer.dataset.coord_crs(), Crs::WebMercator);
         assert_eq!(layer.dataset.features.geometry(0), Some(&expected));
         assert_eq!(layer.dataset.value(0, 0), &Value::Text("Survey".into()));
+    }
+
+    #[test]
+    fn convert_field_clears_numeric_layer_references_with_notice() {
+        let mut s = Session::new(crate::Project::default());
+        let mut ds = Dataset::new(
+            "Sites",
+            GeometryType::Point,
+            vec![Field::new("when", FieldType::Text), Field::new("unused_date", FieldType::Text)],
+        );
+        ds.push(
+            Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))),
+            vec![Value::Text("2025-01-15".into()), Value::Text("2025-01-16".into())],
+        );
+        let id = s.map_mut().add_dataset(ds);
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.renderer = rustgis_map::Renderer::unique(&l.dataset, &[], "when", Default::default(), l.renderer.base_symbol()).unwrap();
+        l.size_by = Some(rustgis_map::symbol_by::SizeBy {
+            field: "when".into(),
+            min: 0.0,
+            max: 10.0,
+            min_size: 4.0,
+            max_size: 16.0,
+            scaling: Default::default(),
+        });
+        l.marker_rotation = Some(rustgis_map::MarkerRotation { field: "when".into(), counterclockwise: false });
+
+        // Clean conversion of a field no layer setting reads must emit no loss notice.
+        let clean_mark = s.notice_mark();
+        s.run("edit.convertField", &json!({"layer": id, "field": "unused_date", "type": "date"})).unwrap();
+        assert!(s.notices_since(clean_mark).is_empty(), "{:?}", s.notices_since(clean_mark));
+
+        // Lossy conversion resets Unique renderer, size_by and marker_rotation with ChangedRepaired.
+        let mark = s.notice_mark();
+        s.run("edit.convertField", &json!({"layer": id, "field": "when", "type": "date"})).unwrap();
+        let l = s.map().layer(id).unwrap();
+        assert!(matches!(l.renderer, rustgis_map::Renderer::Single(_)), "Unique renderer on converted field must reset");
+        assert!(l.size_by.is_none(), "size_by on converted field must be cleared");
+        assert!(l.marker_rotation.is_none(), "marker_rotation on converted field must be cleared");
+        let notices = s.notices_since(mark);
+        assert!(notices.iter().all(|n| n.loss == Some(LossCode::ChangedRepaired)), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("its symbology used 'when'")), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("sized by 'when'")), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("turned by 'when'")), "{notices:?}");
+    }
+
+    #[test]
+    fn convert_field_resets_unique_expression_and_updates_scaled_diagram_off_frame() {
+        // 1. Unique renderer keyed by an expression referencing the converted field resets,
+        // while an expression referencing an unrelated field stays intact.
+        let mut s = Session::new(crate::Project::default());
+        let mut ds = Dataset::new(
+            "Events",
+            GeometryType::Point,
+            vec![Field::new("when", FieldType::Text), Field::new("other", FieldType::Text), Field::new("amount", FieldType::Double)],
+        );
+        ds.push(
+            Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))),
+            vec![Value::Text("2025-01-15".into()), Value::Text("2025-02-01".into()), Value::Float(10.0)],
+        );
+        ds.push(
+            Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 1.0))),
+            vec![Value::Text("2025-01-16".into()), Value::Text("2025-02-02".into()), Value::Float(40.0)],
+        );
+        let id = s.map_mut().add_dataset(ds);
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.renderer = rustgis_map::Renderer::unique_by(&l.dataset, &[], "\"when\"", Default::default(), l.renderer.base_symbol()).unwrap();
+
+        // Converting an unrelated field keeps the expression-based Unique renderer and stays quiet.
+        let clean_mark = s.notice_mark();
+        s.run("edit.convertField", &json!({"layer": id, "field": "other", "type": "date"})).unwrap();
+        assert!(matches!(s.map().layer(id).unwrap().renderer, rustgis_map::Renderer::Unique { expression: Some(_), .. }));
+        assert!(s.notices_since(clean_mark).is_empty(), "{:?}", s.notices_since(clean_mark));
+
+        // Attach a scaled diagram combining "when" and "amount", then convert via background worker.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.diagram = Some(rustgis_map::DiagramSettings {
+            kind: rustgis_map::DiagramKind::Pie,
+            categories: vec![
+                rustgis_map::DiagramCategory { field: "when".into(), colour: rustgis_map::Rgba::rgb(200, 50, 50) },
+                rustgis_map::DiagramCategory { field: "amount".into(), colour: rustgis_map::Rgba::rgb(50, 50, 200) },
+            ],
+            size: rustgis_map::DiagramSize::Scaled { min_size: 8.0, max_size: 24.0, min: 0.0, max: 100.0 },
+            start_angle: 0.0,
+            background: None,
+            stroke: rustgis_map::DiagramSettings::default_stroke(),
+            stroke_width: rustgis_map::DiagramSettings::default_stroke_width(),
+            labels: rustgis_map::DiagramLabel::None,
+        });
+
+        let params = json!({"layer": id, "field": "when", "type": "date"});
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "edit.convertField", &params).unwrap();
+        assert!(ahead.reads(), "layer edit.convertField must prepare work off the UI thread");
+        let control = std::sync::Arc::new(rustgis_analysis::control::Control::new());
+        let read = ahead.run(&control).unwrap();
+        let mark = s.notice_mark();
+        s.finish_read(read).unwrap();
+
+        let l = s.map().layer(id).unwrap();
+        assert!(matches!(l.renderer, rustgis_map::Renderer::Single(_)), "expression-based Unique renderer must reset");
+        let dg = l.diagram.as_ref().expect("remaining diagram category must survive");
+        assert_eq!(dg.categories.len(), 1);
+        assert_eq!(dg.categories[0].field, "amount");
+        assert!(
+            matches!(dg.size, rustgis_map::DiagramSize::Scaled { min, max, .. } if (min - 10.0).abs() < 1e-9 && (max - 40.0).abs() < 1e-9),
+            "scaled diagram range must be updated from worker result: {:?}",
+            dg.size
+        );
+        let notices = s.notices_since(mark);
+        assert!(notices.iter().all(|n| n.loss == Some(LossCode::ChangedRepaired)), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("its symbology used 'when'")), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("its diagram drew 'when'")), "{notices:?}");
+    }
+
+    #[test]
+    fn field_cleanup_notices_translate_argument_terms() {
+        let mut s = Session::new(crate::Project::default());
+        let mut ds =
+            Dataset::new("Events", GeometryType::Point, vec![Field::new("when", FieldType::Text), Field::new("dropme", FieldType::Double)]);
+        ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Value::Text("2024-05-01".into()), Value::Float(10.0)]);
+        let id = s.map_mut().add_dataset(ds);
+        {
+            let l = s.map_mut().layer_mut(id).unwrap();
+            l.extrusion = Some(rustgis_map::effects::Extrusion {
+                field: Some("when".into()),
+                base_field: Some("when".into()),
+                ..rustgis_map::effects::Extrusion::default()
+            });
+            l.symbol_by.size = Some("\"when\"".into());
+            l.symbol_by.fill = Some("CASE WHEN \"when\" > 0 THEN '#ff0000' ELSE '#0000ff' END".into());
+            l.labels.default.by.size = Some("\"when\"".into());
+            l.labels.default.by.angle = Some("\"when\"".into());
+        }
+        let mark = s.notice_mark();
+        s.run("edit.convertField", &json!({"layer": id, "field": "when", "type": "date"})).unwrap();
+        let tr = |key: &str, args: &[(&str, &str)]| -> String {
+            let mut out = match key {
+                "height" => "HOEHE".to_string(),
+                "base" => "BASIS".to_string(),
+                "size" => "GROESSE".to_string(),
+                "fill colour" => "FUELLFARBE".to_string(),
+                "angle" => "WINKEL".to_string(),
+                "colour" => "FARBE".to_string(),
+                "outline colour" => "UMRISSFARBE".to_string(),
+                "outline width" => "UMRISSBREITE".to_string(),
+                "priority" => "PRIORITAET".to_string(),
+                other => other.to_string(),
+            };
+            for (k, v) in args {
+                out = out.replace(&format!("{{{k}}}"), v);
+            }
+            out
+        };
+        let translated: Vec<String> = s.notices_since(mark).iter().filter_map(|n| n.translated(tr)).collect();
+        assert!(translated.iter().any(|t| t.contains("HOEHE and BASIS")), "{translated:?}");
+        assert!(translated.iter().any(|t| t.contains("GROESSE and FUELLFARBE")), "{translated:?}");
+        assert!(translated.iter().any(|t| t.contains("Default's GROESSE and WINKEL")), "{translated:?}");
+
+        {
+            let l = s.map_mut().layer_mut(id).unwrap();
+            l.extrusion = Some(rustgis_map::effects::Extrusion {
+                field: Some("dropme".into()),
+                base_field: Some("dropme".into()),
+                ..rustgis_map::effects::Extrusion::default()
+            });
+            l.symbol_by.stroke = Some("CASE WHEN \"dropme\" > 0 THEN '#ff0000' ELSE '#0000ff' END".into());
+            l.symbol_by.stroke_width = Some("\"dropme\"".into());
+            l.labels.default.by.color = Some("CASE WHEN \"dropme\" > 0 THEN '#ff0000' ELSE '#0000ff' END".into());
+            l.labels.default.priority = Some("\"dropme\"".into());
+        }
+        let del_mark = s.notice_mark();
+        s.run("edit.deleteField", &json!({"layer": id, "field": "dropme"})).unwrap();
+        let del_translated: Vec<String> = s.notices_since(del_mark).iter().filter_map(|n| n.translated(tr)).collect();
+        assert!(del_translated.iter().any(|t| t.contains("HOEHE and BASIS")), "{del_translated:?}");
+        assert!(del_translated.iter().any(|t| t.contains("UMRISSFARBE and UMRISSBREITE")), "{del_translated:?}");
+        assert!(del_translated.iter().any(|t| t.contains("Default's FARBE")), "{del_translated:?}");
+        assert!(del_translated.iter().any(|t| t.contains("Default's PRIORITAET")), "{del_translated:?}");
+
+        // Regression test: deleting a field referenced by >5 label classes caps the list via
+        // NoticeText::list_capped so recursion depth stays bounded.
+        s.run("edit.addField", &json!({"layer": id, "name": "many", "type": "double"})).unwrap();
+        {
+            let l = s.map_mut().layer_mut(id).unwrap();
+            l.labels.classes.clear();
+            for i in 0..8 {
+                let mut cls = l.labels.default.clone();
+                cls.name = format!("Class{i}");
+                cls.where_ = Some(format!("\"many\" > {i}"));
+                cls.by.size = Some("\"many\"".into());
+                l.labels.classes.push(cls);
+            }
+        }
+        let many_mark = s.notice_mark();
+        s.run("edit.deleteField", &json!({"layer": id, "field": "many"})).unwrap();
+        let many_notices: Vec<String> = s.notices_since(many_mark).iter().map(|n| n.text.clone()).collect();
+        assert!(many_notices.iter().any(|t| t.contains("3 more")), "expected capped class list: {many_notices:?}");
+    }
+
+    /// Add Field then Calculate Field over a whole layer, and Calculate Field writing other text over
+    /// a read text field, keep the column as a read one is kept (#3902), not as a value per cell:
+    /// the layer holds no more than the same rows read afresh.
+    #[test]
+    fn a_calculated_column_is_kept_as_a_read_one_is() {
+        let n = 3 * 4096;
+        let fields = vec![Field::new("name", FieldType::Text), Field::new("n", FieldType::Integer)];
+        let mut ds = Dataset::new("w", rustgis_data::GeometryType::Point, fields);
+        ds.features = rustgis_data::Features::from(
+            (0..n)
+                .map(|i| {
+                    let geometry = Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(i as f64, 0.0)));
+                    rustgis_data::Feature::new(i as u64 + 1, geometry, vec![Value::Text(format!("parcel {i:06}")), Value::Int(i as i64)])
+                })
+                .collect::<Vec<_>>(),
+        );
+        let mut s = Session::new(crate::Project::default());
+        crate::cmd::layer::add_dataset(&mut s, ds);
+        s.map_mut().editing.settings.enabled = true;
+        s.run("edit.addField", &json!({"layer": "w", "name": "half", "type": "double"})).unwrap();
+        s.run("edit.calculateField", &json!({"layer": "w", "field": "half", "expression": "n / 2.0"})).unwrap();
+        s.run("edit.calculateField", &json!({"layer": "w", "field": "name", "expression": "upper(name)"})).unwrap();
+        let features = &s.map().layers[0].dataset.features;
+        assert_eq!(features.value(5, 0).to_value(), Value::Text("PARCEL 000005".into()));
+        assert_eq!(features.value(5, 2).to_value(), Value::Float(2.5));
+        let read = rustgis_data::Features::from(features.to_rows());
+        assert!(features.held_bytes() <= read.held_bytes(), "{} > {}", features.held_bytes(), read.held_bytes());
     }
 }

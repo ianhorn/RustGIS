@@ -71,6 +71,9 @@ enum Sheet {
     More,
     /// The AI Assistant's conversation, or its settings until it is set up.
     Assistant,
+    /// What needs attention in the project, raised from the map's badge: the phone has no
+    /// Messages pane.
+    Attention,
 }
 
 /// The sheet shown, kept in egui's memory: the interface has no state of its own in the app.
@@ -206,6 +209,9 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
     }
     // Lowered by the strip's Stop or its Show: read again.
     let shown = sheet(&ctx);
+    // Open and needs-rechecking rows (the desktop's badge count): seen each frame, as the
+    // desktop's status bar sees it, so the sheet's Resolved group knows what was fixed.
+    let attention = app.needs_attention_count();
     if shown != Sheet::None {
         // As tall as its rows, up to its share of the window: a longer list scrolls.
         let rows = match shown {
@@ -223,10 +229,13 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
                         0
                     }
                     + usize::from(can_send_field_package(app))
+                    + usize::from(has_exclusions(app))
                     + copies_rows(&ctx)
                     + usize::from(assistant::setup(app) == assistant::Setup::Missing)
             }
             Sheet::Capture => capture_rows(app, &ctx),
+            // A few lines and a row of buttons each: up to its share, then the rows scroll.
+            Sheet::Attention => (5 * (attention + usize::from(has_exclusions(app)))).max(2),
             // As tall as its height, not its rows: the conversation scrolls.
             Sheet::Assistant | Sheet::None => 0,
         };
@@ -249,6 +258,10 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
                 Sheet::More => more(app, ui, &t),
                 Sheet::Capture => capture(app, ui, &t),
                 Sheet::Assistant => assistant::show(app, ui, &t),
+                Sheet::Attention => {
+                    heading(ui, &t, tl!("Needs attention"));
+                    app.needs_attention_sheet(ui, TARGET);
+                }
                 Sheet::None => {}
             },
         );
@@ -272,6 +285,11 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
         let room = above.height() >= TARGET + 16.0;
         if map && room && layers_button(ui, &t, above, shown == Sheet::Layers) {
             set_sheet(ui.ctx(), if shown == Sheet::Layers { Sheet::None } else { Sheet::Layers });
+        }
+        // What needs attention, at the opposite corner, only while something does: its count
+        // changing is the only signal (a problem never toasts).
+        if map && room && attention > 0 && attention_badge(ui, &t, above, attention, shown == Sheet::Attention) {
+            set_sheet(ui.ctx(), if shown == Sheet::Attention { Sheet::None } else { Sheet::Attention });
         }
         // While capturing, a cross marks the middle of the map: the point goes there, so the
         // map is moved under the cross, which a finger does more exactly than a tap.
@@ -478,6 +496,8 @@ fn bar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, shown: Sheet) {
                 Sheet::Capture => ("vertices", tl!("Capture")),
                 Sheet::Assistant => ("assistant", tl!("Assistant")),
                 Sheet::More => ("command", tl!("More")),
+                // Raised from the map's badge, never from the bar.
+                Sheet::Attention => continue,
             };
             let on = button != Sheet::None && shown == button;
             if !bar_button(col, t, icon, label, on) {
@@ -514,6 +534,29 @@ fn layers_button(ui: &mut Ui, t: &Tokens, map: Rect, on: bool) -> bool {
     ui.painter().rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     let ink = if on { t.accent_text } else { t.icon };
     icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(24.0)), "contents", ink, t.accent);
+    response.clicked()
+}
+
+/// The badge at the map's top-left corner saying how many rows need attention, which raises their
+/// sheet. Says whether it was tapped.
+fn attention_badge(ui: &mut Ui, t: &Tokens, map: Rect, count: usize, on: bool) -> bool {
+    let label = RustGisApp::needs_attention_label(count);
+    let text = ui.painter().layout_no_wrap(label.clone(), egui::FontId::proportional(14.0), if on { t.accent_text } else { t.text });
+    // Clear of the Layers button at the other corner, the label cut short on a narrow map.
+    let width = (text.size().x + 24.0).max(TARGET).min(map.width() - 2.0 * TARGET - 24.0).max(TARGET);
+    let rect = Rect::from_min_size(map.min + Vec2::splat(8.0), Vec2::new(width, TARGET));
+    let response = ui.interact(rect, egui::Id::unique("touch_attention_badge"), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &label));
+    let fill = if on {
+        t.checked
+    } else if response.is_pointer_button_down_on() {
+        t.pressed
+    } else {
+        t.pane
+    };
+    ui.painter().rect(rect, CornerRadius::same(8), fill, Stroke::new(1.5, t.amber), egui::StrokeKind::Inside);
+    let clip = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(12.0, 0.0)));
+    clip.galley(egui::pos2(rect.min.x + 12.0, rect.center().y - text.size().y / 2.0), text, t.text);
     response.clicked()
 }
 
@@ -2177,6 +2220,12 @@ fn more(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             set_sheet(ui.ctx(), Sheet::None);
             run(app, "ui.saveItem", json!({"kind": "fieldPackage"}));
         }
+        // When every flagged feature is excluded or the project just reopened with saved
+        // exclusions, the badge stays hidden: More still opens Needs attention so the user can
+        // review exclusions, Include, or run Check again.
+        if has_exclusions(app) && row(ui, t, "message_log", tl!("Needs Attention")) {
+            set_sheet(ui.ctx(), Sheet::Attention);
+        }
         group(ui, t, tl!("Position"));
         // The device's position, where the shell can report one (it asks the user's leave first).
         let ctx = ui.ctx().clone();
@@ -2261,6 +2310,11 @@ fn command_rows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, rows: &[(&str, &s
             run(app, command, Value::Null);
         }
     }
+}
+
+/// Whether any layer in the project has active Needs attention exclusions.
+fn has_exclusions(app: &RustGisApp) -> bool {
+    app.session.project.maps.iter().flat_map(|map| &map.layers).any(|layer| layer.exclusions.sizes() != (0, 0))
 }
 
 /// How many rows Remove Unused Copies takes in the More sheet: none on a computer, two while it
@@ -2356,6 +2410,129 @@ fn run(app: &mut RustGisApp, command: &str, params: Value) {
 mod tests {
     use super::*;
     use rustgis_ui_egui::rustgis_engine::data::VertexId;
+
+    /// Makes the project need attention: Hydrants, whose file is missing, and Parcels, two of
+    /// whose three features Check Geometry flagged (their rings cross themselves).
+    pub(crate) fn needing_attention(app: &mut RustGisApp) {
+        use rustgis_ui_egui::rustgis_engine::data::{Dataset, Field, FieldType, Geometry, Value as V};
+        use rustgis_ui_egui::rustgis_engine::geom::Coord;
+        let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/linked_geojson_order.rgis")).unwrap();
+        project["maps"][0]["layers"][0]["name"] = json!("Hydrants");
+        project["maps"][0]["layers"][0]["source"]["path"] = json!("/no-such-folder/hydrants.geojson");
+        app.session.run("project.openText", &json!({"text": project.to_string()})).unwrap();
+        let ring = |points: &[(f64, f64)]| Geometry::Polygon(vec![vec![points.iter().map(|&(x, y)| Coord::new(x, y)).collect()]]);
+        let mut ds = Dataset::new("Parcels", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+        for (i, x) in [0.0, 2.0].into_iter().enumerate() {
+            ds.push(Some(ring(&[(x, 0.0), (x + 1.0, 1.0), (x + 1.0, 0.0), (x, 1.0), (x, 0.0)])), vec![V::Int(i as i64)]);
+        }
+        ds.push(Some(ring(&[(4.0, 0.0), (5.0, 0.0), (5.0, 1.0), (4.0, 1.0), (4.0, 0.0)])), vec![V::Int(2)]);
+        rustgis_ui_egui::rustgis_engine::cmd::layer::add_dataset(&mut app.session, ds);
+        app.session.run("gp.run", &json!({"tool": "checkGeometry", "params": {"input": "Parcels"}})).unwrap();
+        assert_eq!(app.session.run("project.needsAttention", &Value::Null).unwrap().as_array().map(Vec::len), Some(2));
+    }
+
+    /// The map's badge says how many rows need attention, only while some do, and raises their
+    /// sheet, whose actions run as the desktop pane's do, less Repair Geometry's pane.
+    #[test]
+    fn the_badge_raises_what_needs_attention_and_its_actions_run() {
+        let mut held = Held::new();
+        // Tall enough for both rows in sight.
+        held.screen = Vec2::new(411.0, 1600.0);
+        assert!(held.find("2 need attention").is_none() && held.find("1 needs attention").is_none());
+        needing_attention(&mut held.app);
+        let badge = held.find("2 need attention").expect("the badge, once something needs attention");
+        held.touch(&[badge.center()]);
+        assert_eq!(sheet(&held.ctx), Sheet::Attention);
+        let words: Vec<String> = held.frame(Vec::new()).into_iter().map(|(text, _)| text).collect();
+        for word in ["Needs attention", "Couldn't read Hydrants.", "Invalid geometry in Parcels.", "Repair Data Source…", "Check again"] {
+            assert!(words.iter().any(|w| w == word), "{word} in {words:?}");
+        }
+        // Its form is in the Tools pane, which the phone doesn't have.
+        assert!(!words.iter().any(|w| w == "Repair Geometry…"), "{words:?}");
+        let select = held.find("Select flagged").expect("Select flagged");
+        held.touch(&[select.center()]);
+        let parcels = held.app.session.map().layer_by_name("Parcels").unwrap();
+        assert_eq!(parcels.selection.len(), 2);
+        // The badge again lowers the sheet.
+        let badge = held.find("2 need attention").expect("the badge stays while the rows do");
+        held.touch(&[badge.center()]);
+        assert_eq!(sheet(&held.ctx), Sheet::None);
+    }
+
+    /// Excluding asks for a reason typed in, which the sheet leaves for later: it offers no
+    /// Exclude, but lists what is excluded with Include, which takes it back.
+    #[test]
+    fn the_sheet_lists_exclusions_and_takes_them_back() {
+        let mut held = Held::new();
+        held.screen = Vec2::new(411.0, 1600.0);
+        needing_attention(&mut held.app);
+        let page = held.app.session.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        let fingerprint = page["features"][0]["subject"]["fingerprint"].clone();
+        let p = json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "feature", "fingerprints": [fingerprint], "reason": "Surveyed"});
+        held.app.session.run("attention.exclude", &p).unwrap();
+        let badge = held.find("2 need attention").expect("the badge: one feature is still flagged");
+        held.touch(&[badge.center()]);
+        let words: Vec<String> = held.frame(Vec::new()).into_iter().map(|(text, _)| text).collect();
+        assert!(!words.iter().any(|w| w == "Exclude…"), "{words:?}");
+        // The check's and the open's toasts lie over the sheet's foot, where this is.
+        held.app.map.toasts.clear();
+        // It is at the sheet's foot: a finger scrolls it up first.
+        let row = held.find("Invalid geometry in Parcels.").expect("the row");
+        held.touch(&[row.center(), row.center() - Vec2::new(0.0, 200.0), row.center() - Vec2::new(0.0, 400.0)]);
+        let header = held.find("Show excluded (1)").expect("what is excluded");
+        held.touch(&[header.center()]);
+        // Scrolled up until Include, at the foot, is in reach.
+        let mut include = None;
+        for _ in 0..8 {
+            include = held.find("Include");
+            if include.is_some() {
+                break;
+            }
+            let at = held.find("Needs attention").expect("the sheet's heading").center() + Vec2::new(0.0, 300.0);
+            held.touch(&[at, at - Vec2::new(0.0, 150.0), at - Vec2::new(0.0, 300.0)]);
+        }
+        let shown: Vec<String> = held.frame(Vec::new()).into_iter().map(|(text, _)| text).collect();
+        let include = include.unwrap_or_else(|| panic!("Include, once shown: {shown:?}"));
+        held.touch(&[include.center()]);
+        assert!(held.app.session.map().layer_by_name("Parcels").unwrap().exclusions.is_empty());
+    }
+
+    /// When all flagged items are excluded (or reopened as Not checked) and the badge count is
+    /// zero, More still opens Needs attention so exclusions remain reachable.
+    #[test]
+    fn exclusions_stay_reachable_from_more_when_badge_is_hidden() {
+        use rustgis_ui_egui::rustgis_engine::data::{Dataset, Field, FieldType, Geometry, Value as V};
+        use rustgis_ui_egui::rustgis_engine::geom::Coord;
+        let mut held = Held::new();
+        held.screen = Vec2::new(411.0, 1600.0);
+        // Only one geometry problem, then exclude it so the badge count drops to zero.
+        let ring = [(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)].into_iter().map(|(x, y)| Coord::new(x, y)).collect();
+        let mut ds = Dataset::new("Parcels", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![V::Int(1)]);
+        rustgis_ui_egui::rustgis_engine::cmd::layer::add_dataset(&mut held.app.session, ds);
+        held.app.session.run("gp.run", &json!({"tool": "checkGeometry", "params": {"input": "Parcels"}})).unwrap();
+        let page = held.app.session.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        let fp = page["features"][0]["subject"]["fingerprint"].clone();
+        held.app
+            .session
+            .run(
+                "attention.exclude",
+                &json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "feature", "fingerprints": [fp], "reason": "Surveyed"}),
+            )
+            .unwrap();
+        held.app.map.toasts.clear();
+        assert_eq!(held.app.needs_attention_count(), 0);
+        let more_btn = held.find("More").expect("More tab");
+        held.touch(&[more_btn.center()]);
+        let attention_row = held.find("Needs Attention").expect("Needs Attention row in More");
+        held.touch(&[attention_row.center()]);
+        assert_eq!(sheet(&held.ctx), Sheet::Attention);
+        let header = held.find("Show excluded (1)").expect("Show excluded header");
+        held.touch(&[header.center()]);
+        let include = held.find("Include").expect("Include button");
+        held.touch(&[include.center()]);
+        assert!(held.app.session.map().layer_by_name("Parcels").unwrap().exclusions.is_empty());
+    }
 
     /// Draws a frame of the interface for a phone's window with `shown` up.
     fn frame(app: &mut RustGisApp, ctx: &egui::Context, shown: Sheet) {
@@ -2486,7 +2663,7 @@ mod tests {
     fn every_sheet_draws_for_the_sample_and_for_an_empty_map() {
         let ctx = egui::Context::default();
         let mut app = RustGisApp::with_sample();
-        for shown in [Sheet::None, Sheet::Layers, Sheet::Capture, Sheet::More, Sheet::Assistant] {
+        for shown in [Sheet::None, Sheet::Layers, Sheet::Capture, Sheet::More, Sheet::Assistant, Sheet::Attention] {
             frame(&mut app, &ctx, shown);
             assert_eq!(sheet(&ctx), shown);
         }

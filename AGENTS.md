@@ -27,9 +27,10 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
 - Test both ways: lossy input gives the notice and its code, clean input none. Existing silent
   losses are bugs.
 - For the readers in `crates/engine/tests/integration/reading_loss_table.rs`, a loss code their
-  read path names needs a row there, with a case in `never_silent_reading.rs` or a reason it has
-  none; `UNCHECKED` counts the rows without a case: a new case lowers it, and a row added without
-  one raises it, which the pull request shows.
+  read path names needs a row there, with a case in `never_silent_reading.rs`, one GDAL writes in
+  `reading_loss_gdal.rs` (checked where GDAL runs), or a reason it has none; `UNCHECKED` counts the
+  rows without a case: a new case lowers it, and a row added without one raises it, which the pull
+  request shows.
 - A file or setting from a newer RustGIS is refused or kept unchanged, never saved again without
   what this version couldn't read; a reader checks the version it is given
   ([saved files](docs/maintaining.md#saved-files-and-settings)).
@@ -198,8 +199,9 @@ The engine test `command_surface_matches_the_snapshot` fails on any difference b
 commands and `crates/engine/command-surface.txt` (each command id with its parameter keys and optional
 marks, not the help text): a pull request that adds, removes or renames a command or a parameter runs
 `cargo xtask commands` and commits the file. A removal or rename is a coordinate-first change.
-`cargo xtask memory` (in CI on Linux) fails when a command line workflow's peak memory grows past
-its limit in `xtask/memory-limits.txt`; a change that lowers one commits the lower limit with it.
+`cargo xtask memory` (in CI on Linux) fails when what a command line workflow adds to loading's peak
+memory, or that peak itself, grows past its limit in MiB in `xtask/memory-limits.txt`; a change that
+lowers one commits the lower limit with it.
 `cargo xtask rows` (also in CI) fails when code outside `rustgis-data` reads or sets a `Feature`'s
 fields directly: `xtask/row-uses.txt` allows none, as a layer's rows are kept in columns (#2431). Use
 the accessors on `Features` (`row`, `rows`, `value`, `set_value`, …) and `Feature::new`/`into_parts`.
@@ -235,6 +237,9 @@ changed file such as `Cargo.lock` is outside every package and nothing includes 
 A new dependency must have a licence `deny.toml` allows (CI runs `cargo deny check licenses`); after
 changing dependencies, run `cargo xtask notices` to refresh the `THIRD-PARTY-LICENSES.txt` files the
 packages ship (the release build fails on stale ones).
+`server.json` lists the MCP server in the MCP Registry, published from CI for each release:
+`mcp-registry.yml` checks it on pull requests that change it or `packaging/docker/cli.Dockerfile`, whose
+`io.modelcontextprotocol.server.name` label must equal its `name`, or the release's listing is refused.
 Pull requests and pushes to `main` run CI on Linux (plus the Android and iOS builds when a pull
 request touches `apps/rustgis-mobile`); the daily `nightly.yml` run tests every platform (Linux,
 macOS, Windows x64 and ARM64), builds the mobile and release apps, runs the full multi-platform

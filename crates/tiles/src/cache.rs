@@ -90,6 +90,11 @@ impl Validators {
 pub type FetchedDone = Box<dyn FnOnce(Result<Fetched, String>) + Send>;
 /// Called once with a download's bytes or what is known of its failure (#509).
 pub type DoneDetailed = Box<dyn FnOnce(Result<Vec<u8>, Failure>) + Send>;
+/// A fetch's failure as [`FetchedDone`] has it, with the transport's network cause when it knows
+/// one (the native workers' timeouts and failed connections): for a remote read's typed error.
+pub(crate) type Caused = (String, Option<rustgis_data::source::remote::Transport>);
+/// A policy-aware fetch completing with its failure's network cause ([`Caused`]).
+pub(crate) type CausedDone = Box<dyn FnOnce(Result<Fetched, Caused>) + Send>;
 // The carrier lives with source I/O so lower-layer workers inherit the same context.
 pub use rustgis_data::source::remote::{Still, check_still, current_still, with_optional_still, with_still};
 fn check_current() -> Result<(), String> {
@@ -136,9 +141,9 @@ pub fn with_progress<T>(progress: Option<Arc<Progress>>, f: impl FnOnce() -> T) 
     f()
 }
 
-/// What downloads started here count into ([`with_progress`]).
-#[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only native downloads count progress"))]
-fn current_progress() -> Option<Arc<Progress>> {
+/// What downloads started here count into ([`with_progress`]): for a download of several requests
+/// started later, to count into the same.
+pub fn current_progress() -> Option<Arc<Progress>> {
     PROGRESS.with(|p| p.borrow().clone())
 }
 
@@ -1651,7 +1656,8 @@ fn signed_out_since(asked_at: u64) -> bool {
 }
 
 /// The resource a cache key reads: its address without a download budget, a byte range or a
-/// tail, and for a tile of a PMTiles, COG or MBTiles archive, the archive's address.
+/// tail, and for a tile of a PMTiles, COG or MBTiles archive (or a GeoTIFF member of a zip),
+/// the archive's address.
 fn resource_of(key: &str) -> &str {
     let key = split_download_limit(key).0;
     let key = split_tail(key).0;
@@ -1660,10 +1666,12 @@ fn resource_of(key: &str) -> &str {
     if crate::mbtiles::is_tile(key) || key.starts_with(crate::pmtiles::SCHEME) {
         return key.split_once('@').map_or(key, |(_, archive)| archive);
     }
-    if key.starts_with(crate::cog::SCHEME) {
-        return key.split_once('@').map_or(key, |(_, archive)| crate::cog::split(archive).0);
-    }
-    key
+    let key = if key.starts_with(crate::cog::SCHEME) {
+        key.split_once('@').map_or(key, |(_, archive)| crate::cog::split(archive).0)
+    } else {
+        key
+    };
+    key.split_once(crate::cog::MEMBER).map_or(key, |(archive, _)| archive)
 }
 
 /// Forgets what was read of one address (and of the archive or file it names), so it is read
@@ -2438,13 +2446,13 @@ pub fn download_limited(url: &str, max: usize, done: Done) {
 /// Like [`download_limited`], but a status in `omit` is an expected answer: its failure isn't
 /// recorded, only noted once per server (a file that may not be there, which the caller handles).
 pub fn download_limited_omitting(url: &str, max: usize, omit: &'static [u16], done: Done) {
-    download_detailed_within(url, max, DOWNLOAD_TIMEOUT, omit, Box::new(move |r| done(r.map_err(|f| f.text()))));
+    download_detailed_within(url, max, DOWNLOAD_TIMEOUT, omit, Box::new(move |r| done(r.map_err(|f| f.coded_text()))));
 }
 
 /// Like [`download_limited`], giving up after `timeout` natively (the browser's fetch keeps its
 /// own): a small answer that mustn't hold a thread for long (an ArcGIS layer's description).
 pub fn download_within(url: &str, max: usize, timeout: std::time::Duration, done: Done) {
-    download_detailed_within(url, max, timeout, &[], Box::new(move |r| done(r.map_err(|f| f.text()))));
+    download_detailed_within(url, max, timeout, &[], Box::new(move |r| done(r.map_err(|f| f.coded_text()))));
 }
 
 /// How long a download off the frame may take natively.
@@ -2467,7 +2475,7 @@ pub fn download_detailed_with_origin(url: &str, max: usize, done: DoneFetchedDet
 /// Like [`download_within`], preserving the final post-redirect [`crate::address::Origin`] and
 /// observed network reach alongside the bytes.
 pub fn download_within_with_origin(url: &str, max: usize, timeout: std::time::Duration, done: FetchedDone) {
-    download_fetched_reaching(url, max, timeout, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.text()))));
+    download_fetched_reaching(url, max, timeout, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.coded_text()))));
 }
 
 /// Like [`download_limited`], connecting no wider than `ceiling` and giving up after `timeout`
@@ -2484,19 +2492,33 @@ pub fn download_limited_reaching_with_origin(
 ) {
     let reaching = if ceiling == crate::address::Reach::Public { Reaching::Public } else { Reaching::Any };
     let timeout = timeout.unwrap_or(DOWNLOAD_TIMEOUT);
-    download_fetched_reaching(url, max, timeout, &[], reaching, Box::new(move |r| done(r.map_err(|f| f.text()))));
+    download_fetched_reaching(url, max, timeout, &[], reaching, Box::new(move |r| done(r.map_err(|f| f.coded_text()))));
 }
 
 /// Like [`download`], preserving the final post-redirect [`crate::address::Origin`] and observed
 /// network reach alongside the downloaded bytes.
 pub fn download_with_origin(url: &str, done: FetchedDone) {
-    download_fetched_reaching(url, MAX_DOWNLOAD, DOWNLOAD_TIMEOUT, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.text()))));
+    download_fetched_reaching(
+        url,
+        MAX_DOWNLOAD,
+        DOWNLOAD_TIMEOUT,
+        &[],
+        Reaching::Any,
+        Box::new(move |r| done(r.map_err(|f| f.coded_text()))),
+    );
 }
 
 /// Like [`download_public`], preserving the final post-redirect [`crate::address::Origin`] and
 /// observed network reach alongside the downloaded bytes.
 pub fn download_public_with_origin(url: &str, done: FetchedDone) {
-    download_fetched_reaching(url, MAX_DOWNLOAD, DOWNLOAD_TIMEOUT, &[], Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.text()))));
+    download_fetched_reaching(
+        url,
+        MAX_DOWNLOAD,
+        DOWNLOAD_TIMEOUT,
+        &[],
+        Reaching::Public,
+        Box::new(move |r| done(r.map_err(|f| f.coded_text()))),
+    );
 }
 
 /// Like [`download`], connecting only to public internet addresses: for data or catalog documents
@@ -2516,7 +2538,7 @@ pub fn download_public_limited(url: &str, max: usize, done: Done) {
 
 /// Like [`download_public_limited`], with expected HTTP statuses omitted from failure diagnostics.
 pub fn download_public_limited_omitting(url: &str, max: usize, omit: &'static [u16], done: Done) {
-    download_reaching(url, max, DOWNLOAD_TIMEOUT, omit, Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.text()))));
+    download_reaching(url, max, DOWNLOAD_TIMEOUT, omit, Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.coded_text()))));
 }
 
 /// Which addresses a native download may connect to.
@@ -2622,15 +2644,16 @@ pub fn download_blocking_omitting_at(url: &str, omit: &'static [u16], ceiling: c
     download_blocking_with_origin_within(url, MAX_DOWNLOAD, BLOCKING_TIMEOUT, omit, ceiling).map(|f| f.bytes).map_err(large_file_hint)
 }
 
+/// What [`large_file_hint`] adds, after a space, to the end of a waited-for download's timeout:
+/// where a large file goes instead. A line that says the transport's words in plain ones keeps it
+/// after them.
+pub const LARGE_FILE_HINT: &str = "(a large file: add it with Home › Add › Add Data › From URL, which downloads in the background)";
+
 /// A waited-for download's error, with where a large file goes instead when it timed out.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn large_file_hint(e: String) -> String {
     // A refusal isn't a timeout, whatever the server's answer says.
-    if http_status(&e).is_none() && (e.contains("timeout") || e.contains("timed out")) {
-        format!("{e} (a large file: add it with Home › Add › Add Data › From URL, which downloads in the background)")
-    } else {
-        e
-    }
+    if http_status(&e).is_none() && (e.contains("timeout") || e.contains("timed out")) { format!("{e} {LARGE_FILE_HINT}") } else { e }
 }
 
 /// Like [`download_blocking_limited`], giving up after `timeout` (with the bare error).
@@ -2670,7 +2693,7 @@ pub fn download_blocking_with_origin_within(
     let ceiling = ceiling.narrow(ceiling_for(url));
     crate::address::check_reach(url, ceiling)?;
     let agent = if ceiling == crate::address::Reach::Public { native::public_agent(timeout) } else { native::download_agent(timeout) };
-    native::fetch_answer(&agent, &download_address(url, max), ceiling, true, omit).map_err(|f| f.text())
+    native::fetch_answer(&agent, &download_address(url, max), ceiling, true, omit).map_err(|f| f.coded_text())
 }
 
 /// Downloads `url` into `out` a chunk at a time, never holding the body: up to `cap` bytes (not
@@ -2707,7 +2730,7 @@ pub fn download_blocking_into(
     let agent = if ceiling == crate::address::Reach::Public { native::public_agent(timeout) } else { native::download_agent(timeout) };
     let mut counted = Counted { out, written: 0 };
     native::fetch_answer_into(&agent, &download_address(url, MAX_DOWNLOAD), ceiling, &mut native::Sink { out: &mut counted, cap })
-        .map_err(|f| f.text())?;
+        .map_err(|f| f.coded_text())?;
     Ok(counted.written)
 }
 
@@ -3022,30 +3045,36 @@ fn is_web_target(target: &str) -> bool {
 
 /// Carries destination policy into the transport and returns provenance with the bytes.
 fn fetch_reached(url: String, ceiling: crate::address::Reach, done: FetchedDone, omit: &'static [u16]) {
+    fetch_reached_caused(url, ceiling, Box::new(move |r| done(r.map_err(|(e, _)| e))), omit);
+}
+
+/// [`fetch_reached`], keeping a failure's network cause where the native transport knows it. An
+/// installed fetcher's failures, and this policy's own refusals, have none.
+fn fetch_reached_caused(url: String, ceiling: crate::address::Reach, done: CausedDone, omit: &'static [u16]) {
     if let Err(e) = check_current() {
-        done(Err(e));
+        done(Err((e, None)));
         return;
     }
     let ceiling = ceiling.narrow(ceiling_for(&url));
     let still = current_still();
-    let done: FetchedDone = Box::new(move |r| with_optional_still(still, || done(r)));
+    let done: CausedDone = Box::new(move |r| with_optional_still(still, || done(r)));
     let target = resource_of(&url);
     if let Err(e) = crate::logins::check(target) {
-        done(Err(e.to_string()));
+        done(Err((e.to_string(), None)));
         return;
     }
     if ceiling == crate::address::Reach::Public
         && is_web_target(target)
         && let Err(e) = crate::address::check_reach(target, ceiling)
     {
-        done(Err(e));
+        done(Err((e, None)));
         return;
     }
     let key = url.clone();
-    let done: FetchedDone = Box::new(move |r| done(crate::logins::check(resource_of(&key)).map_err(str::to_string).and(r)));
+    let done: CausedDone = Box::new(move |r| done(crate::logins::check(resource_of(&key)).map_err(|e| (e.to_string(), None)).and(r)));
     let f = fetcher().lock().unwrap_or_else(|e| e.into_inner()).clone();
     match f {
-        Some(f) => f(url, ceiling, done, omit),
+        Some(f) => f(url, ceiling, Box::new(move |r| done(r.map_err(|e| (e, None)))), omit),
         None => native::fetch_reached(url, ceiling, done, omit),
     }
 }
@@ -3063,8 +3092,13 @@ pub(crate) fn fetch_counted_with_ceiling(url: String, ceiling: crate::address::R
 }
 
 pub(crate) fn fetch_counted_fetched(url: String, ceiling: crate::address::Reach, done: FetchedDone) {
+    fetch_counted_caused(url, ceiling, Box::new(move |r| done(r.map_err(|(e, _)| e))));
+}
+
+/// [`fetch_counted_fetched`], keeping a failure's network cause ([`Caused`]).
+pub(crate) fn fetch_counted_caused(url: String, ceiling: crate::address::Reach, done: CausedDone) {
     IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
-    fetch_reached(
+    fetch_reached_caused(
         url,
         ceiling,
         Box::new(move |r| {
@@ -3439,7 +3473,7 @@ mod native {
     struct Jobs {
         /// Waiting, oldest first: the address, its server, callback, initiating owner, the statuses
         /// whose failures the caller expects, and the open guard of the run that asked (#4005).
-        waiting: Vec<(String, String, FetchedDone, Capture, &'static [u16], Option<super::Still>, Reach, Option<Guard>)>,
+        waiting: Vec<(String, String, super::CausedDone, Capture, &'static [u16], Option<super::Still>, Reach, Option<Guard>)>,
         /// Fetches under way, by server.
         active: HashMap<String, usize>,
     }
@@ -3498,11 +3532,11 @@ mod native {
 
     /// Queues an explicitly selected address, keeping the byte-only public callback stable.
     pub(super) fn fetch(url: String, done: Done, omit: &'static [u16]) {
-        fetch_reached(url, Reach::Local, Box::new(move |r| done(r.map(|f| f.bytes))), omit);
+        fetch_reached(url, Reach::Local, Box::new(move |r| done(r.map(|f| f.bytes).map_err(|(e, _)| e))), omit);
     }
 
     /// Keeps the destination ceiling with queued work; the web build requires its own fetcher.
-    pub(super) fn fetch_reached(url: String, ceiling: Reach, done: FetchedDone, omit: &'static [u16]) {
+    pub(super) fn fetch_reached(url: String, ceiling: Reach, done: super::CausedDone, omit: &'static [u16]) {
         let capture = Capture::current();
         let q = queue();
         let dropped = {
@@ -3515,7 +3549,7 @@ mod native {
         q.ready.notify_all();
         // Answered once the queue is unlocked: `done` takes the cache's lock and wakes the app.
         if let Some((_, _, done, _, _, _, _, _)) = dropped {
-            done(Err(DROPPED.into()));
+            done(Err((DROPPED.into(), None)));
         }
     }
 
@@ -3974,6 +4008,8 @@ mod native {
             }
             let mut at = prepared.url.clone();
             let first_origin = crate::logins::origin(&at);
+            let first_host = host(&at);
+            let mut has_secret = false;
             let mut same_origin = true;
             let mut ceiling = initial;
             for redirects in 0..=5 {
@@ -3982,6 +4018,7 @@ mod native {
                 // An anonymous request carries no login (only an explicitly bound one applies).
                 let login = if same_origin && !prepared.anonymous { crate::logins::apply(&bound)? } else { None };
                 carried_login |= login.is_some();
+                has_secret |= !address_secrets(&at).is_empty();
                 let sending = if ceiling == Reach::Public { public } else { agent };
                 let mut req = sending.head(login.as_ref().map_or(at.as_str(), |a| a.url.as_str()));
                 if let Some((name, value)) = login.as_ref().and_then(|a| a.header.as_ref()) {
@@ -4000,7 +4037,8 @@ mod native {
                     req.config().timeout_global(agent.config().timeouts().global).build()
                 };
                 crate::logins::check(url).map_err(str::to_string)?;
-                let (resp, reached) = connected(|| req.call()).map_err(unanswered)?;
+                let shown = unanswered_url(redirects, carried_login || has_secret, &first_host, &at);
+                let (resp, reached) = connected(|| req.call()).map_err(|e| unanswered(e, shown))?;
                 ceiling = ceiling.narrow(reached);
                 diagnostics.answered(resp.status().as_u16());
                 let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
@@ -4093,7 +4131,7 @@ mod native {
             }
             super::check_current()?;
             crate::logins::check(url).map_err(str::to_string)?;
-            let (mut resp, reached) = connected(|| req.send(post.body.as_str())).map_err(unanswered)?;
+            let (mut resp, reached) = connected(|| req.send(post.body.as_str())).map_err(|e| unanswered(e, Some(target)))?;
             let status = resp.status().as_u16();
             diagnostics.answered(status);
             if !(200..300).contains(&status) {
@@ -4118,9 +4156,9 @@ mod native {
             let origin = Origin { url: bound, reach: reached.narrow(ceiling) };
             Ok(Fetched { validators: Default::default(), bytes: buf, origin })
         })();
-        diagnostics
-            .record(answer)
-            .map_err(|failure| if carried_login { crate::logins::scrub_error(&failure.message) } else { failure.message })
+        diagnostics.record(answer).map_err(|failure| {
+            failure.with_code(if carried_login { crate::logins::scrub_error(&failure.message) } else { failure.message.clone() })
+        })
     }
 
     /// [`super::post_named_blocking`] with `agent`.
@@ -4156,7 +4194,8 @@ mod native {
             crate::logins::check(url).map_err(str::to_string)?;
             let (mut resp, sha256) = match body {
                 super::Body::Json(text) => {
-                    let (resp, _) = connected(|| req.header("Content-Type", "application/json").send(text)).map_err(unanswered)?;
+                    let (resp, _) =
+                        connected(|| req.header("Content-Type", "application/json").send(text)).map_err(|e| unanswered(e, Some(target)))?;
                     (resp, None)
                 }
                 super::Body::File { field, name, path } => {
@@ -4187,7 +4226,7 @@ mod native {
                     {
                         return Err(e.to_string().into());
                     }
-                    let (resp, _) = sent.map_err(unanswered)?;
+                    let (resp, _) = sent.map_err(|e| unanswered(e, Some(target)))?;
                     (resp, Some(upload.digest()))
                 }
             };
@@ -4217,7 +4256,7 @@ mod native {
         })();
         diagnostics.record(answer).map_err(|failure| {
             let text = failure.text();
-            if carried_login { crate::logins::scrub_error(&text) } else { text }
+            failure.with_code(if carried_login { crate::logins::scrub_error(&text) } else { text })
         })
     }
 
@@ -4242,9 +4281,9 @@ mod native {
 
     /// A file framed as a multipart form, read a piece at a time: what has been sent of it is hashed
     /// and counted, and Cancel is looked at before each piece.
-    struct Upload {
+    pub(super) struct Upload<R = std::fs::File> {
         head: std::io::Cursor<Vec<u8>>,
-        file: std::fs::File,
+        file: R,
         /// What is left of the file to send: the size `Content-Length` was given for.
         left: u64,
         tail: std::io::Cursor<Vec<u8>>,
@@ -4253,8 +4292,8 @@ mod native {
         stopped: Option<String>,
     }
 
-    impl Upload {
-        fn new(head: Vec<u8>, file: std::fs::File, size: u64, tail: Vec<u8>) -> Self {
+    impl<R: std::io::Read> Upload<R> {
+        pub(super) fn new(head: Vec<u8>, file: R, size: u64, tail: Vec<u8>) -> Self {
             use sha2::Digest;
             Upload {
                 head: std::io::Cursor::new(head),
@@ -4266,9 +4305,14 @@ mod native {
             }
         }
 
-        fn digest(self) -> [u8; 32] {
+        pub(super) fn digest(self) -> [u8; 32] {
             use sha2::Digest;
             self.hash.finalize().into()
+        }
+
+        #[cfg(test)]
+        pub(super) fn stopped(&self) -> Option<&str> {
+            self.stopped.as_deref()
         }
 
         fn stop(&mut self, why: String) -> std::io::Error {
@@ -4278,7 +4322,7 @@ mod native {
         }
     }
 
-    impl std::io::Read for Upload {
+    impl<R: std::io::Read> std::io::Read for Upload<R> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             use sha2::Digest;
             if (self.head.position() as usize) < self.head.get_ref().len() {
@@ -4290,7 +4334,16 @@ mod native {
                 }
                 let most = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX)).min(UPLOAD_PIECE);
                 let Some(piece) = buf.get_mut(..most) else { return Ok(0) };
-                let n = self.file.read(piece)?;
+                // The file's own read error stops the upload as said, so the transport doesn't take
+                // it for a connection's and give it a network code (#4972).
+                // Interrupted (EINTR) is asked again, as `io::Read` callers do.
+                let n = loop {
+                    match self.file.read(piece) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(self.stop(format!("the file couldn't be read while it was sent: {e}"))),
+                    }
+                };
                 if n == 0 {
                     return Err(self.stop("the file got shorter while it was sent".into()));
                 }
@@ -4415,12 +4468,14 @@ mod native {
             // an agent's admitted read reaches the file it was admitted for only here (#4005).
             let result = with_guard(guard.clone(), || {
                 super::with_optional_still(still.clone(), || {
-                    super::check_current()?;
+                    super::check_current().map_err(|e| (e, None))?;
                     // A file's first read says what a refusing server answered (#3938); later reads and
                     // map tiles keep the status alone, so a server refusing many costs nothing more.
                     let detail = super::first_read(&url);
-                    fetch_answer(worker_agent(&url, ceiling), &url, ceiling, detail, omit)
-                        .map_err(|f| if detail { f.text() } else { f.message })
+                    fetch_answer(worker_agent(&url, ceiling), &url, ceiling, detail, omit).map_err(|f| {
+                        let cause = f.reason.transport();
+                        (if detail { f.text() } else { f.message }, cause)
+                    })
                 })
             });
             {
@@ -4532,10 +4587,21 @@ mod native {
         }
     }
 
-    /// A request that never got an answer: what kind of failure, for the user (#509).
-    fn unanswered(e: ureq::Error) -> Failure {
+    /// The URL `unanswered` may name in its message, or `None` when a credentialed request
+    /// redirected to a different host (which is server-chosen and may echo a secret, even after
+    /// revocation).
+    fn unanswered_url<'a>(redirects: usize, credentialed: bool, first_host: &str, at: &'a str) -> Option<&'a str> {
+        if redirects > 0 && credentialed && host(at) != first_host { None } else { Some(at) }
+    }
+
+    /// A request to `url` that never got an answer: what kind of failure, for the user (#509), and a
+    /// handshake the server refused said as such, with its host (#3891). When `url` is `None` (a
+    /// server-chosen cross-host redirect after a credentialed hop), both the host prefix and any
+    /// non-alert transport or resolver text are withheld so a redirected hostname cannot leak.
+    pub(super) fn unanswered(e: ureq::Error, url: Option<&str>) -> Failure {
         let reason = match &e {
             ureq::Error::Timeout(_) => Reason::Timeout,
+            ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => Reason::Timeout,
             // Refused here (an address on this computer or the local network), not unreachable.
             ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => Reason::Other,
             ureq::Error::HostNotFound
@@ -4545,7 +4611,16 @@ mod native {
             | ureq::Error::Rustls(_) => Reason::Unreachable,
             _ => Reason::Other,
         };
-        Failure::without_answer("", e.to_string(), reason)
+        let message = match url {
+            Some(url) => rustgis_data::http::error_text(&e, &host(url)),
+            None if rustgis_data::http::handshake_refused(&e) => rustgis_data::http::error_text(&e, ""),
+            None => match &e {
+                ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => redirect_refused(&io.to_string()),
+                _ if reason == Reason::Timeout => "redirect destination timed out".into(),
+                _ => "redirect destination could not be reached".into(),
+            },
+        };
+        Failure::without_answer("", message, reason)
     }
 
     /// An answer's `Retry-After` header, as sent.
@@ -4787,6 +4862,8 @@ mod native {
     ///   refusal status-only: a server may echo the token back.
     /// - An ArcGIS sign-in's token goes to the portal and the servers it covers, asked for at each
     ///   hop like Earthdata's, unless the connection's own ArcGIS token applies ([`implicit_arcgis`]).
+    /// - An Earth Engine sign-in's token goes to the tiles of its project's maps only, asked for at
+    ///   each hop and renewed first like Copernicus's, its refusal status-only too.
     pub(super) fn sign_ins(bare: bool, login: Option<&crate::logins::Applied>, at: &str) -> Vec<(&'static str, String, bool)> {
         let mut out = Vec::new();
         if bare {
@@ -4796,6 +4873,9 @@ mod native {
             out.push(("Authorization", auth, false));
         }
         if let Some(auth) = crate::copernicus::authorization_fresh(at) {
+            out.push(("Authorization", auth, true));
+        }
+        if let Some(auth) = crate::ee_maps::authorization_for(at) {
             out.push(("Authorization", auth, true));
         }
         if let Some(auth) = implicit_arcgis(bare, login, at) {
@@ -4952,6 +5032,7 @@ mod native {
             let mut at = prepared.url.clone();
             let mut ceiling = initial;
             let first_origin = crate::logins::origin(&at);
+            let first_host = host(&at);
             let mut same_origin = true;
             let mut redirects = 0;
             let mut resp = loop {
@@ -5003,7 +5084,7 @@ mod native {
                 crate::logins::check(url).map_err(str::to_string)?;
                 let (mut resp, reached) = connected(|| req.call()).map_err(|e| {
                     dropped_now.set(matches!(&e, ureq::Error::Io(io) if dropped(io)));
-                    unanswered(e)
+                    unanswered(e, unanswered_url(redirects, carried_login || !secrets.is_empty(), &first_host, &at))
                 })?;
                 ceiling = ceiling.narrow(reached);
                 let status = resp.status().as_u16();
@@ -5016,6 +5097,10 @@ mod native {
                 }
                 if status == 401 && !prepared.anonymous && crate::copernicus::is_data_host(&at) {
                     return Err(Failure::without_answer("", crate::copernicus::refused_message(url), Reason::Status(status)));
+                }
+                // An Earth Engine map's tile refused, or its map gone (not a routine missing tile).
+                if !bare && let Some(message) = crate::ee_maps::tile_refused(&at, status) {
+                    return Err(Failure::without_answer("", message.to_string(), Reason::Status(status)));
                 }
                 // A store that serves ranges but not the last bytes by their count (GitHub's release
                 // files, on Azure storage, answer `bytes=-n` with 501): the file's length from a
@@ -5237,8 +5322,8 @@ mod native {
     use super::{Done, DoneFetchedDetailed, FetchedDone};
 
     /// Keeps the destination ceiling with queued work; the web build requires its own fetcher.
-    pub(super) fn fetch_reached(url: String, _ceiling: crate::address::Reach, done: super::FetchedDone, _omit: &'static [u16]) {
-        done(Err(rustgis_data::diagnostics::message_with_address(&url, "this build has no way to fetch tiles")));
+    pub(super) fn fetch_reached(url: String, _ceiling: crate::address::Reach, done: super::CausedDone, _omit: &'static [u16]) {
+        done(Err((rustgis_data::diagnostics::message_with_address(&url, "this build has no way to fetch tiles"), None)));
     }
 
     pub(super) fn fetch(url: String, done: Done, _omit: &'static [u16]) {
@@ -6078,16 +6163,23 @@ mod tests {
         assert!(!network.url.contains("private-download-key"));
     }
 
+    /// A connection refused and a request past its time limit keep their cause, both in the
+    /// network history and for a remote read's error (#4972); a server's refusal has no
+    /// network cause.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn network_diagnostics_preserve_connection_and_timeout_causes() {
         let _turn = turn();
         use rustgis_data::diagnostics::{History, NetworkKind};
+        use rustgis_data::source::remote::Transport;
         let history = History::default();
         let _scope = history.enter();
+        let cause = |agent: &ureq::Agent, url: &str| {
+            native::fetch_answer(agent, url, crate::address::Reach::Local, false, &[]).unwrap_err().reason.transport()
+        };
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let url = format!("http://{closed}/connection-refused-1155");
-        native::get(&native::agent(), &url, &[]).unwrap_err();
+        assert_eq!(cause(&native::agent(), &url), Some(Transport::Unreachable));
         let records = network_records(&history, &url);
         assert_eq!(records.len(), 1);
         let network = records[0].network.as_ref().unwrap();
@@ -6102,7 +6194,7 @@ mod tests {
             let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
             drop(stream);
         });
-        native::get(&native::download_agent(std::time::Duration::from_millis(40)), &url, &[]).unwrap_err();
+        assert_eq!(cause(&native::download_agent(std::time::Duration::from_millis(40)), &url), Some(Transport::Timeout));
         tx.send(()).unwrap();
         server.join().unwrap();
         let records = network_records(&history, &url);
@@ -6110,6 +6202,230 @@ mod tests {
         let network = records[0].network.as_ref().unwrap();
         assert_eq!((network.status, network.kind), (None, NetworkKind::Timeout));
         assert!(network.duration_ms.is_some_and(|duration| duration >= 1));
+
+        let base = serve_bytes(vec![refusal("404 Not Found", "", b"")]);
+        assert_eq!(cause(&native::agent(), &format!("{base}/missing-4972")), None);
+
+        // A time limit the OS reports as an I/O error is a time-out too, not an unreachable server.
+        let timed_out = native::unanswered(ureq::Error::Io(std::io::ErrorKind::TimedOut.into()), Some("https://example.com/"));
+        assert_eq!(timed_out.reason.transport(), Some(Transport::Timeout));
+        assert!(timed_out.coded_text().starts_with("[error.network-timeout] "), "{}", timed_out.coded_text());
+    }
+
+    /// A whole download its caller keeps as text (`download_blocking`, the `download*` callbacks)
+    /// leads with the network code when the transport knows the cause, the transport's words
+    /// after it; the history keeps its kind, and a server's refusal stays uncoded (#4972).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_whole_download_kept_as_text_leads_with_its_network_code() {
+        let _turn = turn();
+        use rustgis_data::diagnostics::{History, NetworkKind};
+        use rustgis_data::error::ErrorCode;
+        let history = History::default();
+        let _scope = history.enter();
+        let kinds = || history.records().iter().filter_map(|r| r.network.as_ref().map(|n| n.kind)).collect::<Vec<_>>();
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let e = download_blocking(&format!("http://{closed}/parcels-4972.fgb")).unwrap_err();
+        let words = e.strip_prefix("[error.network-unreachable] ").unwrap_or_default();
+        assert!(!words.is_empty() && ErrorCode::from_message(words).is_none(), "{e}");
+        assert_eq!(kinds(), [NetworkKind::Connection]);
+
+        // Off the frame, on the download's own thread, with a time limit a held connection reaches.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+            drop(stream);
+        });
+        let (sent, landed) = std::sync::mpsc::channel();
+        download_within(
+            &format!("http://{held}/parcels-4972.fgb"),
+            MAX_DOWNLOAD,
+            std::time::Duration::from_millis(40),
+            Box::new(move |r| sent.send(r).unwrap()),
+        );
+        let e = landed.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap_err();
+        tx.send(()).unwrap();
+        // Unblocks the accept if the client gave up before it connected; refused once it's gone.
+        let _ = std::net::TcpStream::connect(held);
+        server.join().unwrap();
+        assert!(e.starts_with("[error.network-timeout] ") && ErrorCode::from_message(&e) == Some(ErrorCode::NetworkTimeout), "{e}");
+        assert_eq!(kinds(), [NetworkKind::Connection, NetworkKind::Timeout]);
+
+        let base = serve_bytes(vec![refusal("404 Not Found", "", b"")]);
+        assert_eq!(download_blocking(&format!("{base}/missing-4972.fgb")).unwrap_err(), "http status: 404");
+    }
+
+    /// A POST that can't connect leads its error with the transport's network code, as a download
+    /// does (#4972); a refused POST keeps its status, uncoded, word for word.
+    #[test]
+    fn a_post_that_cannot_connect_leads_with_its_network_code() {
+        let _turn = turn();
+        use rustgis_data::error::ErrorCode;
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let e = post_json_named_blocking_with_origin(&format!("http://{closed}/search"), "{}").unwrap_err();
+        let words = e.strip_prefix("[error.network-unreachable] ").unwrap_or_default();
+        assert!(!words.is_empty() && ErrorCode::from_message(words).is_none(), "{e}");
+        let e = post_named_blocking(&format!("http://{closed}/apply"), Body::Json("{}"), std::time::Duration::from_secs(5)).unwrap_err();
+        assert!(e.starts_with("[error.network-unreachable] "), "{e}");
+
+        let base = serve_bytes(vec![refusal("404 Not Found", "", b"")]);
+        let e = post_blocking_within(&format!("{base}/missing"), &Post::json("{}".into()), std::time::Duration::from_secs(5), false);
+        assert_eq!(e.unwrap_err(), "http status: 404");
+    }
+
+    /// Accepts one TCP connection within 10 s so a test server never hangs if a client fails early.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn accept_within(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: a non-blocking accept, polled
+                }
+                Err(e) => panic!("no client connected: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        stream
+    }
+
+    /// A local server that accepts one connection and answers the TLS ClientHello with a fatal
+    /// `handshake_failure` alert record (#3891).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_handshake_refusal() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_within(&listener);
+            let mut hello = [0u8; 16 << 10];
+            let _ = stream.read(&mut hello);
+            // An alert record (TLS 1.2): fatal, handshake_failure.
+            stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]).unwrap();
+            // Read on until the client closes, so unread bytes don't reset the connection first.
+            while matches!(stream.read(&mut hello), Ok(n) if n > 0) {}
+        });
+        (at, server)
+    }
+
+    /// A server that ends the TLS handshake with a fatal `handshake_failure` alert, as one that
+    /// accepts only RSA key exchange answers rustls (#3891): the download names its host and what
+    /// happened, keeps ureq's words after it and its network code before it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_handshake_names_the_host() {
+        let _turn = turn();
+        let (at, server) = spawn_handshake_refusal();
+        let e = download_blocking(&format!("https://{at}/parcels-3891.fgb")).unwrap_err();
+        server.join().unwrap();
+        let expected = format!(
+            "[error.network-unreachable] {at} refused the secure connection RustGIS offers. It may accept only older \
+             TLS settings, such as RSA key exchange, which RustGIS's TLS doesn't support, or it may require a client \
+             certificate; the web app, which connects through the browser's TLS, may reach it. Details: io: received \
+             fatal alert: HandshakeFailure"
+        );
+        assert_eq!(e, expected);
+    }
+
+    /// A redirect to a different host after a credentialed hop (URL secret or revoked login) omits
+    /// the server-chosen redirect host from both the returned TLS refusal and network history,
+    /// while an anonymous redirect still names the refusing host (#3891).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_handshake_after_credentialed_redirect_hides_the_redirect_host() {
+        use crate::failure::Reason;
+        use crate::logins::{self, Method};
+        use rustgis_data::diagnostics::{Capture, Filter, History};
+        use std::io::Write;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let _turn = turn();
+
+        // GET with a URL secret redirecting to a different host that refuses the handshake.
+        let (tls_at, tls_server) = spawn_handshake_refusal();
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: https://{tls_at}/hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let base = serve_bytes(vec![redirect.into_bytes()]);
+        let history = History::default();
+        let _scope = history.enter();
+        let failure = native::get_detailed(&native::agent(), &format!("{base}/start?api_key=secret-3891")).unwrap_err();
+        tls_server.join().unwrap();
+        let recorded = format!("{failure:?}\n{}", history.report(Filter::All));
+        assert!(failure.message.starts_with("The server refused the secure connection RustGIS offers."), "{failure:?}");
+        assert!(!recorded.contains(&tls_at.to_string()), "redirect host leaked into failure or diagnostics: {recorded}");
+
+        // HEAD with a login revoked while the redirected TLS handshake is in flight.
+        let (received_tx, received_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let tls_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_at = tls_listener.local_addr().unwrap();
+        let tls_server = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stream = accept_within(&tls_listener);
+            let mut hello = [0u8; 16 << 10];
+            let _ = stream.read(&mut hello);
+            received_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]).unwrap();
+            while matches!(stream.read(&mut hello), Ok(n) if n > 0) {}
+        });
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: https://{tls_at}/hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let head_base = serve_bytes(vec![redirect.into_bytes()]);
+        let binding = logins::activate(&head_base, "head-tls-redirect", Method::Header("X-Key".into()), "secret-head-3891", true).unwrap();
+        let url = logins::bind(&binding, &format!("{head_base}/start")).unwrap();
+        let head_history = History::default();
+        let _head_scope = head_history.enter();
+        let capture = Capture::current();
+        let worker = std::thread::spawn(move || {
+            let _scope = capture.enter();
+            native::head_with(&native::agent(), &url)
+        });
+        received_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(logins::deactivate(&binding));
+        release_tx.send(()).unwrap();
+        let err = worker.join().unwrap().unwrap_err();
+        tls_server.join().unwrap();
+        let head_recorded = format!("{err}\n{}", head_history.report(Filter::All));
+        assert!(err.starts_with("The server refused the secure connection RustGIS offers."), "{err}");
+        assert!(!head_recorded.contains(&tls_at.to_string()), "redirect host leaked into HEAD failure or diagnostics: {head_recorded}");
+
+        // Anonymous GET redirecting to a different host still names the refusing redirect host.
+        let (tls_at, tls_server) = spawn_handshake_refusal();
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: https://{tls_at}/hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let anon_base = serve_bytes(vec![redirect.into_bytes()]);
+        let failure = native::get_detailed(&native::agent(), &format!("{anon_base}/public")).unwrap_err();
+        tls_server.join().unwrap();
+        assert!(failure.message.starts_with(&format!("{tls_at} refused the secure connection RustGIS offers.")), "{failure:?}");
+
+        // Non-alert errors on a hidden redirect hop (resolver refusal, certificate name mismatch,
+        // timeout) also withhold the redirected host while preserving their failure reason.
+        let resolver_err = || {
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "secret-hop.example resolves to this computer or the local network, which isn't fetched from here",
+            ))
+        };
+        let hidden_resolver = native::unanswered(resolver_err(), None);
+        assert_eq!(
+            (hidden_resolver.message.as_str(), hidden_resolver.reason),
+            ("redirect destination is not allowed: resolves to this computer or the local network", Reason::Other)
+        );
+        assert!(crate::address::is_refusal(&hidden_resolver.message));
+        assert!(!hidden_resolver.message.contains("secret-hop.example"));
+        assert!(native::unanswered(resolver_err(), Some("https://secret-hop.example/")).message.contains("secret-hop.example"));
+
+        let cert_err = ureq::Error::Io(std::io::Error::other("certificate not valid for name \"secret-hop.example\""));
+        let hidden_cert = native::unanswered(cert_err, None);
+        assert_eq!((hidden_cert.message.as_str(), hidden_cert.reason), ("redirect destination could not be reached", Reason::Unreachable));
+
+        let hidden_timeout = native::unanswered(ureq::Error::Io(std::io::ErrorKind::TimedOut.into()), None);
+        assert_eq!((hidden_timeout.message.as_str(), hidden_timeout.reason), ("redirect destination timed out", Reason::Timeout));
     }
 
     /// A local read (a PMTiles archive's part on disk) that fails is not network traffic: the
@@ -8556,6 +8872,37 @@ Connection: close
         assert_eq!(native::get(&agent, &format!("{}/a.tif{RANGE}0-99", serve_bytes(vec![response])), &[]).unwrap(), data);
     }
 
+    /// The last bytes of a file answered whole (200) are read one byte past what was asked, no
+    /// further: a longer file is refused as a server without ranges before it all comes (#5216: a
+    /// zip's tail, asked for a window of one of its members).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_last_bytes_answered_whole_read_no_further_than_asked() {
+        use std::io::Write;
+        // Larger than any socket buffers: Linux lets a loopback connection's grow to tens of MiB
+        // (`tcp_rmem`, `tcp_wmem`), so a quarter of this is past what they can hold. The server
+        // stops when the connection closes, so the size costs nothing when the fetch refuses.
+        const BODY: usize = 256 << 20;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\nConnection: close\r\n\r\n");
+            let chunk = [0u8; 64 << 10];
+            let mut sent = 0;
+            while sent < BODY && stream.write_all(&chunk).is_ok() {
+                sent += chunk.len();
+            }
+            sent
+        });
+        let e = native::get(&native::agent(), &format!("{DOWNLOAD}http://{addr}/a.zip{TAIL}65536"), &[]).unwrap_err();
+        assert!(e.contains(super::NO_RANGES), "{e}");
+        // What the socket buffers hold, at most: far less than the body the server offered.
+        let sent = server.join().unwrap();
+        assert!(sent < BODY / 4, "{sent} of {BODY} bytes sent");
+    }
+
     /// A refused request keeps who refused it (#509); the plain error reads as it always has.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -10376,7 +10723,7 @@ Connection: close
             let _turn = turn();
             let (tx, rx) = std::sync::mpsc::channel();
             let url = format!("https://example.invalid/data.bin{RANGE}0-{}", u64::MAX);
-            native::fetch_reached(url, crate::address::Reach::Public, Box::new(move |r| tx.send(r).unwrap()), &[]);
+            native::fetch_reached(url, crate::address::Reach::Public, Box::new(move |r| tx.send(r.map_err(|(e, _)| e)).unwrap()), &[]);
             let err = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap_err();
             assert!(err.contains("overflows"), "{err}");
         }

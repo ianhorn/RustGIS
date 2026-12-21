@@ -5345,6 +5345,7 @@ dependencies = [
  "rustgis-engine",
  "rustix 1.1.6",
  "serde_json",
+ "sevenz-rust2",
  "sha2 0.11.3",
  "tempfile",
  "ureq",
@@ -5437,6 +5438,7 @@ dependencies = [
 name = "rustgis-engine"
 version = "0.11.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "getrandom 0.4.4",
  "iana-time-zone",
@@ -5574,6 +5576,7 @@ version = "0.11.0"
 dependencies = [
  "pyo3",
  "pyo3-build-config",
+ "rustgis-cli",
  "rustgis-data",
  "rustgis-engine",
  "rustgis-keychain",
@@ -5613,6 +5616,7 @@ dependencies = [
 name = "rustgis-tiles"
 version = "0.11.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "brotli 9.0.0",
  "brotli-decompressor 6.0.1",
@@ -5621,6 +5625,7 @@ dependencies = [
  "image",
  "log",
  "miniz_oxide 0.9.1",
+ "ring",
  "roxmltree",
  "rusqlite",
  "rustgis-data",
@@ -5628,6 +5633,7 @@ dependencies = [
  "ruzstd",
  "serde_json",
  "sha2 0.11.3",
+ "tiff",
  "tiny-skia 0.12.0",
  "ureq",
  "web-time",
