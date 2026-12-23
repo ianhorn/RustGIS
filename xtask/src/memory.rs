@@ -18,7 +18,10 @@
 //! well under its limit is reported, so the limit can come down with the fix that lowered it
 //! (`--update` writes the measured values plus their headroom). The limits only ever move down.
 //!
-//! Without `--cli`, it builds the release `rustgis-cli` first.
+//! Without `--cli`, it builds the dev `rustgis-cli` first, the build CI measures. A release build
+//! adds within 1.5 MiB of it in each scenario, but its load peaks 36 MiB lower, so a local run
+//! would pass a `load_mib` CI fails, and `--update` would write a load limit CI can't meet. A
+//! `--cli` given by hand with `--update` should be a dev build for the same reason.
 //!
 //! `cargo xtask memory --formats` only reports (#4648): what each file format takes once read, as
 //! a multiple of its size on disk, for the sizing of an ArcGIS package's datasets
@@ -36,6 +39,10 @@ use std::process::{Command, Stdio};
 const ROWS: usize = 60_000;
 /// Rows in the join table, keyed on every other row of the main table.
 const JOIN_ROWS: usize = ROWS / 2;
+/// Tiles of the generated virtual point cloud, and the points in each (#4900): all of them shown,
+/// as the list holds fewer than its sample's cap.
+const TILES: usize = 4;
+const TILE_POINTS: usize = 60_000;
 /// Attribute fields besides the coordinates: text, whole numbers and decimals in turn.
 const FIELDS: usize = 60;
 /// The memory the command line plans its limits for (`RUSTGIS_MEMORY_BYTES`), whatever the
@@ -46,10 +53,9 @@ const MEMORY: u64 = 8 << 30;
 const THREADS: &str = "4";
 /// Headroom over what a scenario adds, in MiB: 15 plus 5% of it, about what the earlier limits on
 /// ratios allowed (0.10 plus 5% of a ratio, at a load peak of 106 MiB). Over 40 runs on GitHub
-/// runners what a scenario adds moved by up to 14 MiB between runs, and the release build this
-/// check makes without `--cli` adds within 1.5 MiB of the dev build CI runs, though its peaks are
-/// 36 MiB lower. A copy of half the table (the export scenario) adds about 26 MiB, past every
-/// limit's headroom.
+/// runners what a scenario adds moved by up to 14 MiB between runs, and a release build adds within
+/// 1.5 MiB of the dev build this check and CI run, though its peaks are 36 MiB lower. A copy of
+/// half the table (the export scenario) adds about 26 MiB, past every limit's headroom.
 fn margin(added: f64) -> f64 {
     15.0 + added * 0.05
 }
@@ -134,6 +140,14 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
             ],
             save: false,
         },
+        // Each part is written into the archive as it is made: neither the parts nor the archive
+        // is held, so this adds a few batches of records, not a copy of the table.
+        Scenario {
+            name: "export_zip",
+            what: "Export the table to a zipped Shapefile",
+            cmds: vec![format!(r#"share.exportLayer={{"layer":"rows","path":{}}}"#, path("export.zip"))],
+            save: false,
+        },
         Scenario {
             name: "select",
             what: "a click and a rectangle select, through the index of the points' boxes (#2330)",
@@ -147,6 +161,13 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
         Scenario { name: "edits_24", what: "24 one-cell edits: Undo holds as much as its budget", cmds: edits(24), save: false },
         Scenario { name: "edits_32", what: "32 one-cell edits", cmds: edits(32), save: false },
         Scenario { name: "save", what: "1 one-cell edit, then save the project", cmds: edits(1), save: true },
+        // What a list of tiles holds once read beside the table, as a multiple of the layer (#4900).
+        Scenario {
+            name: "vpc",
+            what: "add a virtual point cloud of 4 LAS tiles, 240,000 points",
+            cmds: vec![format!(r#"layer.addData={{"path":{},"name":"cloud"}}"#, path("cloud.vpc"))],
+            save: false,
+        },
         // A fifth of the table: a publish in the dev build CI runs takes about a minute for all of it.
         Scenario {
             name: "publish_geojson",
@@ -157,6 +178,20 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
                 format!(r#"layer.addData={{"path":{},"name":"g","stream":false}}"#, path("part.geojson")),
                 r#"edit.setValue={"layer":"g","row":0,"field":"f1","value":0}"#.into(),
                 r#"source.publish={"layer":"g"}"#.into(),
+            ],
+            save: false,
+        },
+        // The same fifth to a Shapefile: Publish to Source writes it twice in memory and reads it
+        // back, so what it adds is a few times the file.
+        Scenario {
+            name: "publish_shapefile",
+            what: "a fifth of the table to a Shapefile, add it, 1 one-cell edit, then Publish to Source",
+            cmds: vec![
+                r#"gp.run={"tool":"exportFeatures","params":{"input":"rows","where":"f1 < 200000","output":"part"}}"#.into(),
+                format!(r#"share.exportLayer={{"layer":"part","path":{}}}"#, path("part.shp")),
+                format!(r#"layer.addData={{"path":{},"name":"s"}}"#, path("part.shp")),
+                r#"edit.setValue={"layer":"s","row":0,"field":"f1","value":0}"#.into(),
+                r#"source.publish={"layer":"s"}"#.into(),
             ],
             save: false,
         },
@@ -226,7 +261,53 @@ fn write_tables(dir: &Path) -> Result<(), String> {
     for k in 0..JOIN_ROWS {
         let _ = writeln!(join, "{},{},code {},{:.2}", k * 2, rng.below(1_000_000), rng.below(100), rng.below(100_000) as f64 / 100.0);
     }
-    std::fs::write(dir.join("join.csv"), join).map_err(|e| format!("join.csv: {e}"))
+    std::fs::write(dir.join("join.csv"), join).map_err(|e| format!("join.csv: {e}"))?;
+    write_tiles(dir, &mut rng)
+}
+
+/// Writes [`TILES`] LAS 1.2 tiles of [`TILE_POINTS`] points (format 0, in longitude/latitude) and
+/// `cloud.vpc`, the list naming them, into `dir`.
+fn write_tiles(dir: &Path, rng: &mut Rng) -> Result<(), String> {
+    const HEADER: usize = 227;
+    const RECORD: usize = 20;
+    const SCALE: f64 = 1e-7;
+    let mut features = Vec::new();
+    for tile in 0..TILES {
+        let mut b = vec![0u8; HEADER];
+        b[0..4].copy_from_slice(b"LASF");
+        b[24] = 1;
+        b[25] = 2;
+        b[94..96].copy_from_slice(&(HEADER as u16).to_le_bytes());
+        b[96..100].copy_from_slice(&(HEADER as u32).to_le_bytes());
+        b[105..107].copy_from_slice(&(RECORD as u16).to_le_bytes());
+        b[107..111].copy_from_slice(&(TILE_POINTS as u32).to_le_bytes());
+        for i in 0..3 {
+            b[131 + i * 8..139 + i * 8].copy_from_slice(&SCALE.to_le_bytes());
+        }
+        let (x0, y0) = (-93.5 + 0.1 * tile as f64, 44.8);
+        // max x, min x, max y, min y, max z, min z.
+        for (at, v) in [(179, x0 + 0.1), (187, x0), (195, y0 + 0.1), (203, y0), (211, 1.0), (219, 0.0)] {
+            b[at..at + 8].copy_from_slice(&f64::to_le_bytes(v));
+        }
+        for _ in 0..TILE_POINTS {
+            let mut r = [0u8; RECORD];
+            let x = ((x0 + rng.below(100_000) as f64 / 1e6) / SCALE).round() as i32;
+            let y = ((y0 + rng.below(100_000) as f64 / 1e6) / SCALE).round() as i32;
+            let z = (rng.below(10_000_000) as f64 / 1e7 / SCALE).round() as i32;
+            for (k, v) in [x, y, z].into_iter().enumerate() {
+                r[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            r[12..14].copy_from_slice(&(rng.below(4096) as u16).to_le_bytes());
+            r[14] = 0x09;
+            r[15] = 2 + (rng.below(2) as u8) * 4;
+            b.extend_from_slice(&r);
+        }
+        let name = format!("tile{tile}.las");
+        std::fs::write(dir.join(&name), b).map_err(|e| format!("{name}: {e}"))?;
+        features.push(serde_json::json!({"type": "Feature", "properties": {"pc:count": TILE_POINTS}, "assets": {"data": {"href": format!("./{name}")}}}));
+    }
+    let list = serde_json::json!({"type": "FeatureCollection", "features": features});
+    std::fs::write(dir.join("cloud.vpc"), list.to_string()).map_err(|e| format!("cloud.vpc: {e}"))
 }
 
 /// `rustgis-cli run`'s options for every measured run: no installed plugins, the built-in
@@ -370,18 +451,18 @@ fn updated(text: &str, measured: &[(String, f64)], limits: &[(String, f64)]) -> 
     out
 }
 
-/// Builds the release `rustgis-cli` when no `--cli` is given, and returns the executable Cargo
-/// reports for it, wherever the target directory is configured.
+/// Builds the dev `rustgis-cli`, the one CI measures, when no `--cli` is given, and returns the
+/// executable Cargo reports for it, wherever the target directory is configured.
 fn build_cli(root: &Path) -> Result<PathBuf, String> {
-    println!("$ cargo build --release --locked -p rustgis-cli");
+    println!("$ cargo build --locked -p rustgis-cli");
     let out = Command::new(env!("CARGO"))
-        .args(["build", "--release", "--locked", "-p", "rustgis-cli", "--message-format=json-render-diagnostics"])
+        .args(["build", "--locked", "-p", "rustgis-cli", "--message-format=json-render-diagnostics"])
         .current_dir(root)
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err("cargo build --release -p rustgis-cli failed".into());
+        return Err("cargo build -p rustgis-cli failed".into());
     }
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -472,8 +553,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "memory: the peak grew past its limit\n  {}\nA scenario holds more memory than it did: look for a new copy of the layer's rows in the commands it runs. \
-             Limits only come down; if the growth is deliberate and unavoidable, raise its line in {LIMITS} and say why in the pull request.",
+            "memory: the peak grew past its limit\n  {}\nFind what allocates or retains more memory in the listed scenario and reduce its peak. \
+             A deliberate, unavoidable increase in {LIMITS} needs a maintainer's approval comment using the line printed by CI's No limit raised check.",
             over.join("\n  ")
         ))
     }

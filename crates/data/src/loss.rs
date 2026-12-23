@@ -155,6 +155,12 @@ loss_codes! {
         "Unsupported details of a saved data source were left out when this session replaced its configuration.",
         "Review the saved data source and re-enter its details in a version of RustGIS that supports them.",
     ),
+    DroppedSortOrder => (
+        "dropped.sort-order",
+        Dropped,
+        "A file written again no longer says its rows are sorted: they are written in the layer's order, which edits may have changed.",
+        "If a program relies on the file's sort order, sort the file again with that program after publishing.",
+    ),
     DroppedCells => (
         "dropped.cells",
         Dropped,
@@ -242,7 +248,7 @@ loss_codes! {
     DroppedMask => (
         "dropped.mask",
         Dropped,
-        "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
+        "A layer's mask was cleared because its map no longer has a compatible mask layer by that name.",
         "Copy or add the mask layer with the layer it masks."
     ),
     DroppedMaskCoverage => (
@@ -308,7 +314,7 @@ loss_codes! {
     DroppedChartShape => (
         "dropped.chart-shape",
         Dropped,
-        "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.",
+        "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room; a range draws its rows as bars when its second field is gone from its layer, a row past its maximum to the end of its scale, and nothing but its placeholder when its labels, values and marks leave its rows no room.",
         "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
     ),
     DroppedCurve => (
@@ -327,7 +333,7 @@ loss_codes! {
         "dropped.reference",
         Dropped,
         "Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.",
-        "Correct the file so it holds the item referred to, or add what was left out again.",
+        "Correct the file so it holds the item referred to, or add what was left out again. After deleting a relationship's key field, Undo brings the relationship back; otherwise define it again.",
     ),
     DroppedSymbolLayers => (
         "dropped.symbol-layers",
@@ -344,7 +350,7 @@ loss_codes! {
     DroppedQgisExport => (
         "dropped.qgis-export",
         Dropped,
-        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, sizes and widths by a field's range of values, sizes, colours and angles from fields or expressions on a marker of several marks, a line of several strokes or a polygon of several fills, masks, and points' hash marks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).",
+        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, colours, outline widths and angles from expressions (and a field's angle under one) on a marker of several marks, colours and widths from expressions (widths by a field's range of values too) on a line of several strokes or a polygon of several fills, sizes from fields or expressions on marks of no size or of a symbol of no size, and masks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).",
         "Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.",
     ),
     DroppedArrowLine => (
@@ -362,14 +368,20 @@ loss_codes! {
     DroppedReliefColor => (
         "dropped.relief-color",
         Dropped,
-        "A Shaded Relief's tones (its shadow, flat-ground and highlight colors) or its color ramp were left out because another way of coloring the relief replaced them: tones replace a color ramp, a color ramp or a light color replaces the tones, as a relief takes one of them, and another Symbology type than Shaded Relief replaces the tones with its own colors.",
-        "Set the one that was left out again, keeping only one of the tones and a color ramp on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`\"grey\": true` on `raster.symbology`) and apply the preset again.",
+        "A Shaded Relief's tones (its shadow, flat-ground and highlight colors), its color ramp or its colored light were left out because another way of coloring the relief replaced them: tones replace a color ramp or a colored light, a color ramp or a light color replaces the tones, as a relief takes one of them, and another Symbology type than Shaded Relief replaces the tones with its own colors.",
+        "Set the one that was left out again, keeping only tones or a color ramp and colored light on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`\"grey\": true` on `raster.symbology`) and apply the preset again.",
     ),
     DroppedLegendSetting => (
         "dropped.legend-setting",
         Dropped,
         "A legend dropped what it held for a layer, such as its label, its class labels or the classes it leaves out, because the layer was renamed to a name another layer already has, and a legend holds them by layer name.",
         "Rename the layer to a name no other layer has, then set the label, class labels or hidden classes on the legend again.",
+    ),
+    DroppedLegendDetail => (
+        "dropped.legend-detail",
+        Dropped,
+        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code or a text a file gives a class is kept but not drawn, and a title takes the classLabels text's place.",
+        "List the sizes one under another (`sizes`: `rows`); clear the class's details (`null` or `{}`) before putting a code or shortened text (at most 200 characters) in its title; take off either the classLabels text or the title.",
     ),
     DroppedLabelMove => (
         "dropped.label-move",
@@ -455,6 +467,12 @@ loss_codes! {
         "Elevation tiles of a hillshade or color-relief layer couldn't be read (a server error, a timeout or a tile that isn't heights), so the ground they cover was drawn flat, without shading or color.",
         "Check the layer's elevation tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
     ),
+    DroppedRasterTiles => (
+        "dropped.raster-tiles",
+        Dropped,
+        "Tiles of a raster-dem source drawn by a plain raster layer (not hillshade or color relief) couldn't be read (a server error, a timeout or a tile that isn't a picture), so their parts of the layer's picture were left out.",
+        "Check the raster-dem source's tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
+    ),
     DroppedElevationTiles => (
         "dropped.elevation-tiles",
         Dropped,
@@ -513,7 +531,7 @@ loss_codes! {
         "changed.encoding",
         Changed,
         "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
-        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
     ),
     ChangedRounded => (
         "changed.rounded",
@@ -701,6 +719,12 @@ loss_codes! {
         "A height or other value was interpolated across cells with no value: a place on a line whose cell is no-data, or that lies between vertices with no-data between them, got a value from the nearest vertices with one on either side.",
         "Fill the no-data cells of the elevation model (Fill Depressions, or Fill No Data) before measuring, or check the rows the notice counts."
     ),
+    ApproximatedKrigingFallback => (
+        "approximated.kriging-fallback",
+        Approximated,
+        "Ordinary Kriging could not solve the kriging equations of some cells or cross-validated points, so each of them took the inverse distance weighting of its nearest points instead, with the variogram's sill as its variance: a stand-in, not a kriging estimate or a measure of its uncertainty.",
+        "Run Ordinary Kriging again with a small `nugget`, such as 1% of the `sill`. Joining points that lie almost at one place can be enough, and so can fewer `neighbours` or the Spherical or Exponential `model` when the `model` is Gaussian. Each of these changes the estimates, so check the new surface and its variance."
+    ),
     ApproximatedSightLine => (
         "approximated.sight-line",
         Approximated,
@@ -779,6 +803,12 @@ loss_codes! {
         "An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt), an ArcGIS style (.stylx, .style), or a style beside a dataset or a text file (.qml, .sld), none of which is used when the package is added, so it was left out.",
         "Use the toolbox or the ArcGIS style in ArcGIS; the package's data is added without them. A QGIS style (.qml) beside a file, with exactly its name, is applied when that file is added by itself, from the folder the package was unpacked to; apply one beside a geodatabase to its layers with Import QGIS Style. RustGIS does not read a .sld style."
     ),
+    DroppedColorKey => (
+        "dropped.color-key",
+        Dropped,
+        "A layout's colorbar or bivariate key was drawn as an empty placeholder, as its layer is no longer drawn in a way it can show.",
+        "Draw the layer again in a way the element shows, which its notice says, or pick another layer for it. For a bivariate key whose order no longer names the classes, give the order again, or null for the usual one."
+    ),
     DroppedElement => (
         "dropped.element",
         Dropped,
@@ -800,14 +830,14 @@ loss_codes! {
     ApproximatedQgisExport => (
         "approximated.qgis-export",
         Approximated,
-        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, image markers written as circles, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, classes switched off that only expressions paint written switched on, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.",
+        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols of a layer that isn't of points written as one symbol of their base size, sizes and widths by a field's range of values left out under an expression's, markers smaller than a point, lines of no width or stacked marks larger or farther off than RustGIS draws them by such a range, a range too narrow for QGIS, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, image markers written as circles, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, classes switched off that only expressions paint written switched on, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.",
         "Check the layer in QGIS after loading the style, and set the part the notice names by hand there.",
     ),
     ApproximatedQgisImport => (
         "approximated.qgis-import",
         Approximated,
-        "A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a layer's look otherwise than QGIS draws it: a heat map's radius, its colour ramp where RustGIS's fade from clear can't follow it, its render quality or its legend's colour bar, or the heat map left out on a layer that isn't of points or is drawn as tiles; point clusters' or displacement's colour, opacity, shape, distances, placement or labels, or grouping left out on a layer that isn't of points, is drawn as tiles or is under a heat map; or a 2.5D renderer's features drawn flat, some (a height of 0 or less, or no number) or all (a height or symbol RustGIS's extrusion doesn't take, a layer in degrees or not of polygons, a field the layer hasn't).",
-        "Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and shows its legend as the layer's point symbol, which can't be set).",
+        "A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a layer's look otherwise than QGIS draws it: a heat map's radius, its colour ramp where RustGIS's fade from clear can't follow it, its render quality or its legend's colour bar, or the heat map left out on a layer that isn't of points or is drawn as tiles; point clusters' or displacement's colour, opacity, shape, distances, placement or labels, or grouping left out on a layer that isn't of points, is drawn as tiles or is under a heat map; or a 2.5D renderer's features drawn flat, some (a height of 0 or less, or no number) or all (a height or symbol RustGIS's extrusion doesn't take, a layer in degrees or not of polygons, a field the layer hasn't); sizes or widths by a field the layer hasn't are drawn at its symbols' own; a curve drawn by hand in a size, width or angle assistant isn't followed; line markers' dashes are drawn solid, their round ends square, and their square or round ends scaled with their length when sized by expression; or the offsets of a marker's layers sized by expression are scaled with its size where QGIS leaves them.",
+        "Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and draws its own colour bar in legends, which takes no QGIS legend settings).",
     ),
     ApproximatedServiceStyle => (
         "approximated.service-style",
@@ -833,6 +863,18 @@ loss_codes! {
         "The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.",
         "If the coordinates are in another unit, or have a place on the globe, give the coordinate system (\"crs\" when adding the data, or Define Projection)."
     ),
+    AssumedImageSize => (
+        "assumed.image-size",
+        Assumed,
+        "A control point file says the size of the image it was made for, and the layer's file has another size, so RustGIS read the points' pixel positions as they are.",
+        "Check the points on the layer. If the layer is a scaled copy of that image, scale the columns and rows of the points by the ratio of the two sizes, or load the points on the image they were made for."
+    ),
+    AssumedPointsFormat => (
+        "assumed.points-format",
+        Assumed,
+        "A control point file starts its header with mapX, as a QGIS points file does, but has no residual column, so RustGIS read it as a CSV: the rows are the sourceY it holds, not with their sign changed.",
+        "If the file is a QGIS points file, load it as a QGIS points file (format \"points\" in raster.gcpRead; the pane does this for a .points name)."
+    ),
     AssumedBandColours => (
         "assumed.band-colours",
         Assumed,
@@ -842,8 +884,8 @@ loss_codes! {
     AssumedEncoding => (
         "assumed.encoding",
         Assumed,
-        "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
-        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8."
+        "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, Latin-1 for a DXF, or Windows-1252 for a MapInfo file).",
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8. Export a MapInfo file again as UTF-8, or correct the Charset line of its .mif."
     ),
     AssumedExtrusionDirection => (
         "assumed.extrusion-direction",

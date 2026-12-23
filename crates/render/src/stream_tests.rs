@@ -29,6 +29,7 @@ impl FeatureSource for Chunks {
             null_text: Vec::new(),
             notes: Default::default(),
             not_utf8: Vec::new(),
+            every_row: None,
         })
     }
     fn streams_chunks(&self) -> bool {
@@ -113,6 +114,7 @@ fn complete_chunks_preserve_painter_order_filters_transparency_labels_and_select
                 null_text: Vec::new(),
                 notes: Default::default(),
                 not_utf8: Vec::new(),
+                every_row: None,
             })
         }
         fn streams_chunks(&self) -> bool {
@@ -832,6 +834,8 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
@@ -1194,6 +1198,7 @@ fn pitched_mixed_sources_keep_windows_and_pending_on_the_owner() {
                 null_text: Vec::new(),
                 notes: Default::default(),
                 not_utf8: Vec::new(),
+                every_row: None,
             })
         }
     }
@@ -1598,6 +1603,15 @@ fn layout_failure_policy_only_requires_active_complete_sources_and_masks() {
     assert!(layout::frame_requires_complete(&map, &view), "a needed hidden complete mask is authoritative");
     map.layer_mut(plain).unwrap().visible = false;
     assert!(!layout::frame_requires_complete(&map, &view));
+    // A tone's mask (#5200) as a layer's own, of a tone that shows.
+    let mut tiles = rustgis_map::TileLayer::new("tiles", rustgis_map::TileKind::Raster, "https://tiles.test/{z}/{x}/{y}.png");
+    let by = rustgis_map::effects::ToneMask { layer: "mask".into(), inside: false, feather: 0.0 };
+    tiles.tone = Some(rustgis_map::effects::Tone { mask: Some(by), ..Default::default() });
+    map.tiles.push(tiles);
+    assert!(!layout::frame_requires_complete(&map, &view));
+    map.tiles[0].tone.as_mut().unwrap().saturation = -100.0;
+    assert!(layout::frame_requires_complete(&map, &view));
+    map.tiles.clear();
     map.layer_mut(mask).unwrap().visible = true;
     assert!(layout::frame_requires_complete(&map, &view));
     let mut group = rustgis_map::LayerGroup::new("hidden group");
@@ -3183,7 +3197,7 @@ fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
     layer.shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 10.0, color: Rgba::new(0, 0, 0, 0), opacity: 0.8 });
     layer.glow = Some(OuterGlow { spread: 10.0, blur: 10.0, color: Rgba::new(255, 255, 255, 0), opacity: 0.9 });
     assert!(shadow_pad_for(&layer, &base_view, scale).is_none());
-    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer).is_none());
+    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer, 0.0).is_none());
 
     // Small blur (blur=1 at ppp=1): renderer pads 5 px (blur_reach=4 + 1), glow (spread=1, blur=1) pads 7 px.
     layer.glow = None;
@@ -3199,7 +3213,7 @@ fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
     // Directional anisotropic reach on a 16:9 view: dx=-40 grows only max_x by 41 * map_per_px.
     layer.glow = None;
     layer.shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 });
-    let (_, grown_own) = grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer).expect("grown box");
+    let (_, grown_own) = grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer, 0.0).expect("grown box");
     let grown_own = grown_own.expect("projected box");
     assert_eq!(grown_own.min_x, base_own.min_x);
     assert_eq!(grown_own.min_y, base_own.min_y);
@@ -3213,7 +3227,7 @@ fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
         View { pixels_per_point: 0.0, ..base_view },
         View { camera: Camera::new(Coord::new(0.0, 0.0), f64::NAN), ..base_view },
     ] {
-        assert!(grown_for_shadow(&flat, Some(base_own), &bad, scale, &layer).is_none());
+        assert!(grown_for_shadow(&flat, Some(base_own), &bad, scale, &layer, 0.0).is_none());
     }
 
     // A pad exceeding the memory limit (such as a large reference-scale shadow) is skipped,
@@ -3226,7 +3240,7 @@ fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
     }
     let _guard = RestorePadLimit(shadow::PAD_LIMIT.with(|c| c.replace(Some(1_000))));
     assert!(shadow_pad_for(&layer, &base_view, scale).is_none());
-    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer).is_none());
+    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer, 0.0).is_none());
 }
 
 /// Recording windowed source in EPSG:4326 for shadow-reach sync tests (#4613).
@@ -3259,7 +3273,7 @@ impl FeatureSource for RecordingWindow {
 }
 
 /// Builds a map with one streamed EPSG:4326 point layer backed by [`RecordingWindow`].
-fn recording_stream_map(
+pub(super) fn recording_stream_map(
     points: &[(f64, f64)],
     shadow: Option<rustgis_map::effects::DropShadow>,
 ) -> (Map, std::sync::Arc<std::sync::Mutex<Vec<Option<Extent>>>>, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>) {
@@ -3383,4 +3397,56 @@ fn streamed_shadow_reaches_render_and_sync_tilted() {
     let ext_pt = asked_pt.lock().unwrap()[0].expect("plain tilted extent");
     assert!(ext_st.max_x > ext_pt.max_x, "shadowed tilted sync must read farther: {ext_st:?} vs {ext_pt:?}");
     assert_eq!(asked_st.lock().unwrap().len(), 1, "bands share one read for the same layer");
+}
+
+/// A streamed layer wholly transparent, unlabelled and unselected isn't read (a read of this one
+/// fails), as a hidden one isn't; one whose file is gone fails as reading it would; shown, it is
+/// read.
+#[test]
+fn a_streamed_layer_wholly_transparent_is_not_read() {
+    struct Gone(Chunks);
+    impl FeatureSource for Gone {
+        fn info(&self) -> &SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, request: &Request) -> rustgis_data::Result<Batch> {
+            self.0.read(request)
+        }
+        fn streams_chunks(&self) -> bool {
+            true
+        }
+        fn same_as_opened(&self) -> rustgis_data::Result<bool> {
+            Err(rustgis_data::DataError::Format("the file is gone".into()))
+        }
+    }
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
+    ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    let mut map = Map::new("transparent");
+    map.add_dataset(ds.clone());
+    map.layers[0] = streamed(&map.layers[0], 0);
+    map.layers[0].transparency = 100.0;
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: map.camera, sky: false };
+    let tilted = View { camera: Camera { pitch: 60.0, ..map.camera }, ..view };
+    // Shown, its points would stand up tilted, from a read of all its rows (`needs_tilted_snapshot`).
+    let complete = std::iter::once(map.layers[0].id).collect();
+    let tilted_scale = map.ground_res_at(&tilted.camera) / rustgis_geom::PIXEL_M;
+    map.layers[0].transparency = 50.0;
+    assert!(needs_tilted_snapshot(&map, &map.layers[0], &complete, tilted_scale));
+    map.layers[0].transparency = 100.0;
+    for backend in [Backend::Cpu, Backend::Gpu] {
+        assert!(render_with_backend(&mut map, &view, true, backend).is_some(), "{backend:?}");
+        assert!(map.layers[0].source.as_ref().unwrap().error.is_none(), "{backend:?}");
+    }
+    assert!(render(&mut map, &tilted).is_some(), "tilted view skips snapshot traversal");
+    assert!(map.layers[0].source.as_ref().unwrap().error.is_none(), "tilted view leaves no error");
+    map.layers[0].transparency = 50.0;
+    assert!(render(&mut map, &view).is_none(), "shown, it is read");
+    let info = map.layers[0].source.as_ref().unwrap().info().unwrap().clone();
+    map.layers[0].source = Some(SourceLayer::from_path("gone.shp", None, Box::new(Gone(Chunks { info, ds, size: 1 }))));
+    map.layers[0].transparency = 100.0;
+    assert!(render(&mut map, &view).is_none());
+    assert!(map.layers[0].source.as_ref().unwrap().error.as_ref().unwrap().contains("gone"));
+    map.layers[0].source.as_mut().unwrap().error = None;
+    assert!(render(&mut map, &tilted).is_none(), "tilted too");
+    assert!(map.layers[0].source.as_ref().unwrap().error.as_ref().unwrap().contains("gone"), "tilted too");
 }

@@ -295,12 +295,18 @@ enum Tls {
     Verified(Option<std::path::PathBuf>),
 }
 
+/// Host-scoped passwords from libpq's password file, keyed by the `(host, port)` each configured
+/// host is matched by ([`spec_pgpass_key`]), so a multi-host connection never hands one endpoint's
+/// password-file entry to another.
+type HostPasswords = std::collections::BTreeMap<(String, u16), String>;
+
 /// A connection to a server, shared by every layer read from it (a database of many tables
 /// shouldn't take as many of its connections): a small pool of clients
 /// ([`Pool::read_size`], one for a connection that saves), each statement or transaction on one
 /// of them, so a slow read holds up the other layers only when every client is busy.
 pub struct Conn {
     config: postgres::Config,
+    host_passwords: HostPasswords,
     tls: Tls,
     /// Whether the connection isn't encrypted (`sslmode=disable`, or `prefer` when the server
     /// offered no TLS). Once one of its clients is encrypted it stays encrypted: it never goes
@@ -337,6 +343,7 @@ impl Conn {
         let first = first.map(|client| PgClient { client, plain, epoch: 0 });
         Conn {
             config,
+            host_passwords: HostPasswords::new(),
             tls,
             plain: AtomicBool::new(plain),
             writable,
@@ -344,6 +351,15 @@ impl Conn {
             reconnect_gen: std::sync::atomic::AtomicU64::new(0),
             clients: Pool::new(size, first),
         }
+    }
+
+    fn with_host_passwords(mut self, host_passwords: HostPasswords) -> Self {
+        self.host_passwords = host_passwords;
+        self
+    }
+
+    fn redact(&self, error: DataError) -> DataError {
+        redacted_with(&self.config, &self.host_passwords, error)
     }
 
     /// Server-side cluster + database identity (`<system_identifier>:<datname>`), cached on this
@@ -416,7 +432,7 @@ impl Conn {
 
     fn reconnect_client(&self) -> Result<PgClient> {
         let cfg = self.reconnect_cfg();
-        let (mut client, plain) = open_client(&cfg, &self.tls, self.writable)?;
+        let (mut client, plain) = open_client(&cfg, &self.host_passwords, &self.tls, self.writable)?;
         self.admit(plain)?;
         let new_id = server_identity_on(&mut client).ok().flatten();
         let mut slot = self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -443,7 +459,7 @@ impl Conn {
             let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
             let r = f(client);
             if !client.is_closed() || attempt == 1 || r.is_ok() {
-                return r.map_err(|e| redacted(&self.config, err(e)));
+                return r.map_err(|e| self.redact(err(e)));
             }
             // The closed client isn't given back; the next is taken like any other.
             drop(lease);
@@ -484,7 +500,7 @@ impl Conn {
             Err(_) if dropped => {
                 Err(DataError::Format(format!("the connection dropped during the {during}: it may have been {done}, so check the table")))
             }
-            Err(e) => Err(redacted(&self.config, err(e))),
+            Err(e) => Err(self.redact(err(e))),
         }
     }
 
@@ -506,7 +522,7 @@ impl Conn {
             let closed = lease.client.as_ref().is_none_or(|c| c.client.is_closed());
             match r {
                 Some(Ok(v)) => return Ok(v),
-                Some(Err(e)) if attempt == 1 || !closed => return Err(redacted(&self.config, err(e))),
+                Some(Err(e)) if attempt == 1 || !closed => return Err(self.redact(err(e))),
                 _ => {}
             }
             drop(lease);
@@ -533,7 +549,7 @@ impl Conn {
                 let plain = leased.plain;
                 match leased.client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start() {
                     // A walk that failed is rolled back as `t` goes, before its client is let go.
-                    Ok(mut t) => Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| redacted(&self.config, err(e))))),
+                    Ok(mut t) => Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e))))),
                     Err(e) => Err(e),
                 }
             };
@@ -548,7 +564,7 @@ impl Conn {
             };
             let closed = lease.client.as_ref().is_none_or(|c| c.client.is_closed());
             if attempt == 1 || !closed {
-                return Err(redacted(&self.config, err(e)));
+                return Err(self.redact(err(e)));
             }
             // The closed client isn't given back; the next is taken like any other.
             drop(lease);
@@ -609,51 +625,370 @@ impl Drop for Snapshot<'_> {
 }
 
 /// Connects, with the password taken out of any error: a server or the client may echo what it was given.
-fn open_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
-    connect_client(config, tls, writable).map_err(|e| redacted(config, e))
+fn open_client(config: &postgres::Config, host_passwords: &HostPasswords, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
+    connect_client(config, host_passwords, tls, writable).map_err(|e| redacted_with(config, host_passwords, e))
 }
 
-fn redacted(config: &postgres::Config, error: DataError) -> DataError {
-    match config.get_password().and_then(|p| std::str::from_utf8(p).ok()) {
-        Some(password) => error.redact_secret(password),
-        None => error,
+fn redacted_with(config: &postgres::Config, host_passwords: &HostPasswords, error: DataError) -> DataError {
+    let mut secrets: Vec<&str> = Vec::with_capacity(host_passwords.len() + 1);
+    if let Some(password) = config.get_password().and_then(|p| std::str::from_utf8(p).ok()) {
+        secrets.push(password);
     }
+    secrets.extend(host_passwords.values().map(String::as_str));
+    error.redact_secrets(&secrets)
+}
+
+/// One configured host/address paired with its port, before any DNS resolution.
+#[derive(Clone, Debug)]
+enum HostSpec<'a> {
+    Addr {
+        host: Option<&'a str>,
+        addr: std::net::IpAddr,
+        port: u16,
+    },
+    Tcp {
+        name: &'a str,
+        port: u16,
+    },
+    #[cfg(unix)]
+    Unix {
+        path: &'a std::path::Path,
+        port: u16,
+    },
+    Raw,
+}
+
+/// SplitMix64 Fisher-Yates shuffle so `load_balance_hosts=random` needs no extra dependency.
+fn shuffle_with<T>(items: &mut [T], mut state: u64) {
+    if items.len() < 2 {
+        return;
+    }
+    for i in (1..items.len()).rev() {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let j = usize::try_from(z % (i as u64 + 1)).unwrap_or(0);
+        items.swap(i, j);
+    }
+}
+
+fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+/// Configured hosts paired with their ports without resolving DNS yet.
+fn host_specs(config: &postgres::Config) -> Vec<HostSpec<'_>> {
+    let ports = config.get_ports();
+    let port_for = |i: usize| ports.get(i).or_else(|| ports.first()).copied().unwrap_or(5432);
+    if !config.get_hostaddrs().is_empty() {
+        if (!config.get_hosts().is_empty() && config.get_hosts().len() != config.get_hostaddrs().len())
+            || (ports.len() > 1 && ports.len() != config.get_hostaddrs().len())
+        {
+            return vec![HostSpec::Raw];
+        }
+        return config
+            .get_hostaddrs()
+            .iter()
+            .enumerate()
+            .map(|(i, addr)| {
+                let host = match config.get_hosts().get(i) {
+                    Some(postgres::config::Host::Tcp(name)) => Some(name.as_str()),
+                    #[cfg(unix)]
+                    Some(postgres::config::Host::Unix(_)) => None,
+                    None => None,
+                };
+                HostSpec::Addr { host, addr: *addr, port: port_for(i) }
+            })
+            .collect();
+    }
+    // No host is the default local socket.
+    if config.get_hosts().is_empty() {
+        return vec![HostSpec::Raw];
+    }
+    // A mismatched port list is the driver's error to report, not ours to pick a port for.
+    if ports.len() > 1 && ports.len() != config.get_hosts().len() {
+        return vec![HostSpec::Raw];
+    }
+    let specs: Vec<_> = config
+        .get_hosts()
+        .iter()
+        .enumerate()
+        .map(|(i, host)| {
+            let port = port_for(i);
+            match host {
+                postgres::config::Host::Tcp(name) => HostSpec::Tcp { name: name.as_str(), port },
+                #[cfg(unix)]
+                postgres::config::Host::Unix(path) => HostSpec::Unix { path: path.as_path(), port },
+            }
+        })
+        .collect();
+    if specs.is_empty() { vec![HostSpec::Raw] } else { specs }
+}
+
+fn default_resolve(name: &str, port: u16) -> std::io::Result<Vec<std::net::IpAddr>> {
+    use std::net::ToSocketAddrs;
+    Ok((name, port).to_socket_addrs()?.map(|addr| addr.ip()).collect())
+}
+
+/// Resolve one host entry into per-address `postgres::Config` candidates.
+fn resolve_host_candidates(
+    config: &postgres::Config,
+    spec: &HostSpec<'_>,
+    resolve: &mut impl FnMut(&str, u16) -> std::io::Result<Vec<std::net::IpAddr>>,
+    shuffle_seed: Option<u64>,
+) -> Vec<postgres::Config> {
+    match *spec {
+        HostSpec::Addr { host, addr, port } => vec![connect_config_at(config, host, Some(addr), None, port)],
+        HostSpec::Tcp { name, port } => match resolve(name, port) {
+            Ok(mut addrs) if !addrs.is_empty() => {
+                if let Some(seed) = shuffle_seed {
+                    shuffle_with(&mut addrs, seed);
+                }
+                addrs.into_iter().map(|addr| connect_config_at(config, Some(name), Some(addr), None, port)).collect()
+            }
+            Ok(_) | Err(_) => vec![connect_config_at(config, Some(name), None, None, port)],
+        },
+        #[cfg(unix)]
+        HostSpec::Unix { path, port } => vec![connect_config_at(config, None, None, Some(path), port)],
+        HostSpec::Raw => vec![config.clone()],
+    }
+}
+
+fn load_balance_seed(config: &postgres::Config) -> Option<u64> {
+    (config.get_load_balance_hosts() == postgres::config::LoadBalanceHosts::Random).then(random_seed)
+}
+
+/// Configured hosts in attempt order, paired with their per-host address shuffle seed (if any).
+fn planned_hosts(config: &postgres::Config, shuffle_seed: Option<u64>) -> Vec<(HostSpec<'_>, Option<u64>)> {
+    let mut specs = host_specs(config);
+    if let Some(seed) = shuffle_seed {
+        shuffle_with(&mut specs, seed);
+    }
+    specs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, spec)| {
+            let host_seed = shuffle_seed.map(|s| s.wrapping_add(idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            (spec, host_seed)
+        })
+        .collect()
+}
+
+/// Every address the configured hosts name, one connection setting each: libpq stops trying a
+/// host's addresses once one gives an answer, so a refused login is not hidden by a later
+/// address that refuses the connection (#5371).
+#[cfg(test)]
+fn connect_candidates(config: &postgres::Config) -> Vec<postgres::Config> {
+    let seed = load_balance_seed(config);
+    let mut resolve = default_resolve;
+    planned_hosts(config, seed)
+        .iter()
+        .flat_map(|(spec, host_seed)| resolve_host_candidates(config, spec, &mut resolve, *host_seed))
+        .collect()
+}
+
+/// Whether `e` came from TLS negotiation or an unsupported authentication method rather than a
+/// transport failure (matches `tokio-postgres` 0.7's `Kind::Tls` / `Kind::Authentication` Display
+/// text).
+fn is_tls_or_auth_error(e: &postgres::Error) -> bool {
+    matches!(e.to_string().as_str(), "error performing TLS handshake" | "authentication error")
+}
+
+/// [`resolve_host_candidates`]'s copy of the connection settings for one host address.
+fn connect_config_at(
+    config: &postgres::Config,
+    host: Option<&str>,
+    hostaddr: Option<std::net::IpAddr>,
+    path: Option<&std::path::Path>,
+    port: u16,
+) -> postgres::Config {
+    let mut one = postgres::Config::new();
+    if let Some(v) = config.get_user() {
+        one.user(v);
+    }
+    if let Some(v) = config.get_password() {
+        one.password(v);
+    }
+    if let Some(v) = config.get_dbname() {
+        one.dbname(v);
+    }
+    if let Some(v) = config.get_options() {
+        one.options(v);
+    }
+    if let Some(v) = config.get_application_name() {
+        one.application_name(v);
+    }
+    one.ssl_mode(config.get_ssl_mode());
+    one.ssl_negotiation(config.get_ssl_negotiation());
+    if let Some(v) = config.get_connect_timeout() {
+        one.connect_timeout(*v);
+    }
+    if let Some(v) = config.get_tcp_user_timeout() {
+        one.tcp_user_timeout(*v);
+    }
+    one.keepalives(config.get_keepalives());
+    one.keepalives_idle(config.get_keepalives_idle());
+    if let Some(v) = config.get_keepalives_interval() {
+        one.keepalives_interval(v);
+    }
+    if let Some(v) = config.get_keepalives_retries() {
+        one.keepalives_retries(v);
+    }
+    one.target_session_attrs(config.get_target_session_attrs());
+    one.channel_binding(config.get_channel_binding());
+    one.load_balance_hosts(config.get_load_balance_hosts());
+    if let Some(host) = host {
+        one.host(host);
+    }
+    if let Some(addr) = hostaddr {
+        one.hostaddr(addr);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    #[cfg(unix)]
+    if let Some(path) = path {
+        one.host_path(path);
+    }
+    one.port(port);
+    one
+}
+
+/// The error a connection attempt was given, with the server's own message or the transport
+/// cause.
+fn connect_error(e: postgres::Error) -> DataError {
+    let message = match e.as_db_error() {
+        Some(db) => db.message().to_string(),
+        // The cause ("password authentication failed", "connection refused"), not just
+        // "error connecting to server".
+        None => std::error::Error::source(&e).map(|s| format!("{e}: {s}")).unwrap_or_else(|| e.to_string()),
+    };
+    if refused_login(&e) { DataError::Login(message) } else { DataError::Format(message) }
 }
 
 /// Connects with `config` over `tls`, setting up the session: read only unless `writable`, the
 /// statement timeout, full float precision, and dates as ISO text in UTC. The second value says
 /// whether the connection is unencrypted (`sslmode=disable`, or `prefer` when the server offered
 /// no TLS).
-fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
-    let handshake = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut client = match tls {
-        Tls::Disable => config.connect(postgres::NoTls),
-        Tls::Unverified | Tls::Verified(_) => config
-            .connect(TrackTls { inner: tokio_postgres_rustls::MakeRustlsConnect::new(rustls_config(tls)?), handshake: handshake.clone() }),
+fn connect_client(
+    config: &postgres::Config,
+    host_passwords: &HostPasswords,
+    tls: &Tls,
+    writable: bool,
+) -> Result<(postgres::Client, bool)> {
+    let seed = load_balance_seed(config);
+    connect_client_with(config, host_passwords, tls, writable, default_resolve, seed)
+}
+
+/// How `connect_client_with` responds to an error from a connect or session-init step.
+enum AttemptFlow {
+    Return(DataError),
+    NextHost,
+    NextAddress,
+}
+
+/// Classifies a connect or session-init error. On total failure, precedence is:
+/// 1) first login refusal (`DataError::Login`), so credential callers always see a rejected login;
+/// 2) first protocol/server error (DB error, TLS handshake, or unsupported auth), kept over later
+///    transport or failover errors;
+/// 3) last transport error.
+fn record_attempt_error(
+    e: postgres::Error,
+    multi_host: bool,
+    login_error: &mut Option<postgres::Error>,
+    preferred_error: &mut Option<postgres::Error>,
+    last_error: &mut Option<postgres::Error>,
+) -> AttemptFlow {
+    if refused_login(&e) {
+        if !multi_host {
+            return AttemptFlow::Return(connect_error(e));
+        }
+        login_error.get_or_insert(e);
+        return AttemptFlow::NextHost;
     }
-    .map_err(|e| {
-        let message = match e.as_db_error() {
-            Some(db) => db.message().to_string(),
-            // The cause ("password authentication failed", "connection refused"), not just
-            // "error connecting to server".
-            None => std::error::Error::source(&e).map(|s| format!("{e}: {s}")).unwrap_or_else(|| e.to_string()),
-        };
-        if refused_login(&e) { DataError::Login(message) } else { DataError::Format(message) }
-    })?;
-    let plain = match tls {
-        Tls::Disable => true,
-        Tls::Unverified => !handshake.load(std::sync::atomic::Ordering::Relaxed),
-        Tls::Verified(_) => false,
+    if e.as_db_error().is_some() {
+        if !multi_host {
+            return AttemptFlow::Return(connect_error(e));
+        }
+        preferred_error.get_or_insert(e);
+        return AttemptFlow::NextHost;
+    }
+    if is_tls_or_auth_error(&e) {
+        preferred_error.get_or_insert(e);
+        return AttemptFlow::NextAddress;
+    }
+    *last_error = Some(e);
+    AttemptFlow::NextAddress
+}
+
+fn connect_client_with(
+    config: &postgres::Config,
+    host_passwords: &HostPasswords,
+    tls: &Tls,
+    writable: bool,
+    mut resolve: impl FnMut(&str, u16) -> std::io::Result<Vec<std::net::IpAddr>>,
+    shuffle_seed: Option<u64>,
+) -> Result<(postgres::Client, bool)> {
+    let tls_config = match tls {
+        Tls::Disable => None,
+        Tls::Unverified | Tls::Verified(_) => Some(rustls_config(tls)?),
     };
-    let read_only = if writable { "" } else { "SET default_transaction_read_only = on; " };
-    // Dates as text in ISO 8601 whatever the server's own settings, and `timestamptz` in UTC
-    // (`+00`), so a date-time with a zone reads as that instant.
-    client
-        .batch_execute(&format!(
-            "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
-        ))
-        .map_err(err)?;
-    Ok((client, plain))
+    let planned = planned_hosts(config, shuffle_seed);
+    let multi_host = planned.len() > 1;
+    let mut login_error = None;
+    let mut preferred_error = None;
+    let mut last_error = None;
+    for (spec, host_seed) in &planned {
+        let host_pw = if !host_passwords.is_empty() { host_passwords.get(&spec_pgpass_key(config, spec)) } else { None };
+        for mut candidate in resolve_host_candidates(config, spec, &mut resolve, *host_seed) {
+            if candidate.get_password().is_none_or(<[u8]>::is_empty)
+                && let Some(pw) = host_pw
+            {
+                candidate.password(pw);
+            }
+            let handshake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let attempt = match &tls_config {
+                None => candidate.connect(postgres::NoTls),
+                Some(config) => candidate.connect(TrackTls {
+                    inner: tokio_postgres_rustls::MakeRustlsConnect::new(config.clone()),
+                    handshake: handshake.clone(),
+                }),
+            };
+            let mut client = match attempt {
+                Ok(client) => client,
+                Err(e) => match record_attempt_error(e, multi_host, &mut login_error, &mut preferred_error, &mut last_error) {
+                    AttemptFlow::Return(err) => return Err(err),
+                    AttemptFlow::NextHost => break,
+                    AttemptFlow::NextAddress => continue,
+                },
+            };
+            let plain = match tls {
+                Tls::Disable => true,
+                Tls::Unverified => !handshake.load(std::sync::atomic::Ordering::Relaxed),
+                Tls::Verified(_) => false,
+            };
+            let read_only = if writable { "" } else { "SET default_transaction_read_only = on; " };
+            // Dates as text in ISO 8601 whatever the server's own settings, and `timestamptz` in UTC
+            // (`+00`), so a date-time with a zone reads as that instant.
+            if let Err(e) = client.batch_execute(&format!(
+                "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
+            )) {
+                match record_attempt_error(e, multi_host, &mut login_error, &mut preferred_error, &mut last_error) {
+                    AttemptFlow::Return(err) => return Err(err),
+                    AttemptFlow::NextHost => break,
+                    AttemptFlow::NextAddress => continue,
+                }
+            }
+            return Ok((client, plain));
+        }
+    }
+    Err(login_error
+        .or(preferred_error)
+        .or(last_error)
+        .map(connect_error)
+        .unwrap_or_else(|| DataError::Format("no host to connect to".into())))
 }
 
 /// Tracks whether the final socket connected by `tokio-postgres` completed a TLS handshake,
@@ -785,9 +1120,16 @@ fn tls_note(tls: &Tls, plain: bool) -> Option<&'static str> {
     }
 }
 
+/// Credentials that identify a live connection pool entry.
+#[derive(Clone, PartialEq, Eq)]
+enum LiveAuth {
+    Shared(Option<String>),
+    PerHost(HostPasswords),
+}
+
 /// A live connection: its connection string, the password it was opened with, and whether it
 /// writes.
-type Live = (String, Option<String>, bool, Weak<Conn>);
+type Live = (String, LiveAuth, bool, Weak<Conn>);
 
 /// Live connections, so layers of one server share one.
 fn live() -> &'static Mutex<Vec<Live>> {
@@ -818,14 +1160,14 @@ pub fn connect_writable(dsn: &str, ask: bool) -> Result<Arc<Conn>> {
     connect_as(dsn, ask, true)
 }
 
-fn find_live(live: &mut Vec<Live>, dsn: &str, password: &Option<String>, writable: bool) -> Option<Arc<Conn>> {
+fn find_live(live: &mut Vec<Live>, dsn: &str, password: &LiveAuth, writable: bool) -> Option<Arc<Conn>> {
     live.retain(|(_, _, _, w)| w.strong_count() > 0);
     live.iter()
         .filter(|(d, p, wr, _)| d == dsn && p == password && *wr == writable)
         .find_map(|(_, _, _, w)| w.upgrade().filter(|c| c.has_open_client()))
 }
 
-fn finish_live(live: &mut Vec<Live>, dsn: &str, password: Option<String>, writable: bool, conn: Arc<Conn>) -> Arc<Conn> {
+fn finish_live(live: &mut Vec<Live>, dsn: &str, password: LiveAuth, writable: bool, conn: Arc<Conn>) -> Arc<Conn> {
     let want_plain = conn.is_plain();
     live.retain(|(_, _, _, w)| w.strong_count() > 0);
     if let Some(c) = live
@@ -858,26 +1200,38 @@ fn connect_as(dsn: &str, ask: bool, writable: bool) -> Result<Arc<Conn>> {
 
 fn connect_with(dsn: &str, ask: bool, writable: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let (mut config, tls) = config(dsn)?;
+    // Precedence matches libpq: an explicit typed/remembered password or DSN `password=` takes
+    // priority over ambient `PGPASSWORD` and the password file (which only apply when `ask`).
+    let mut host_passwords = HostPasswords::new();
     let password = given.map(str::to_string).or_else(|| super::duckdb::remembered_password(dsn)).or_else(|| {
-        if !ask {
+        if !ask || config.get_password().is_some_and(|p| !p.is_empty()) {
             return None;
         }
-        super::duckdb::ambient_password("postgres").or_else(|| pgpass(&config))
+        if let Some(p) = super::duckdb::ambient_password("postgres") {
+            return Some(p);
+        }
+        if host_specs(&config).len() <= 1 {
+            pgpass(&config)
+        } else {
+            host_passwords = pgpass_for_hosts(&config);
+            None
+        }
     });
+    let live_auth = if !host_passwords.is_empty() { LiveAuth::PerHost(host_passwords.clone()) } else { LiveAuth::Shared(password.clone()) };
     // A connection opened with another password (one given since) or one whose client already
     // closed isn't shared.
-    if let Some(c) = find_live(&mut live().lock().unwrap_or_else(|e| e.into_inner()), dsn, &password, writable) {
+    if let Some(c) = find_live(&mut live().lock().unwrap_or_else(|e| e.into_inner()), dsn, &live_auth, writable) {
         return Ok(c);
     }
     if let Some(p) = &password {
         config.password(p);
     }
     // Connecting can take as long as the timeout: other connections don't wait for it.
-    let (client, plain) = open_client(&config, &tls, writable)?;
-    let conn = Arc::new(Conn::new(config, tls, plain, writable, Some(client)));
+    let (client, plain) = open_client(&config, &host_passwords, &tls, writable)?;
+    let conn = Arc::new(Conn::new(config, tls, plain, writable, Some(client)).with_host_passwords(host_passwords));
     let mut live = live().lock().unwrap_or_else(|e| e.into_inner());
     // Another layer may have connected meanwhile; stale closed or downgraded slots are replaced.
-    Ok(finish_live(&mut live, dsn, password, writable, conn))
+    Ok(finish_live(&mut live, dsn, live_auth, writable, conn))
 }
 
 /// A connection string's client configuration, with libpq's defaults (`PGHOST`, `PGPORT`,
@@ -951,6 +1305,15 @@ fn config(dsn: &str) -> Result<(postgres::Config, Tls)> {
                         c.connect_timeout(Duration::from_secs(s.unsigned_abs()));
                     }
                 }
+                "load_balance_hosts" => match v.trim().to_ascii_lowercase().as_str() {
+                    "disable" => {
+                        c.load_balance_hosts(postgres::config::LoadBalanceHosts::Disable);
+                    }
+                    "random" => {
+                        c.load_balance_hosts(postgres::config::LoadBalanceHosts::Random);
+                    }
+                    other => return Err(DataError::Format(format!("the connection: load_balance_hosts '{other}'"))),
+                },
                 "sslmode" => sslmode = Some(v.to_ascii_lowercase()),
                 "sslrootcert" => rootcert = Some(v),
                 _ => {}
@@ -1012,9 +1375,7 @@ const IGNORED: &[&str] = &["sslcert", "sslkey", "sslcrl", "gssencmode", "sslcomp
 #[cfg(unix)]
 const DEFAULT_SOCKET_DIRS: &[&str] = &["/var/run/postgresql", "/run/postgresql", "/tmp"];
 
-/// The password for a connection in libpq's password file (`PGPASSFILE`, else `~/.pgpass`, or
-/// `%APPDATA%\postgresql\pgpass.conf`), which libpq ignores when others can read it.
-fn pgpass(config: &postgres::Config) -> Option<String> {
+fn read_pgpass_file() -> Option<String> {
     let path = std::env::var_os("PGPASSFILE").map(std::path::PathBuf::from).or_else(|| {
         if cfg!(windows) {
             std::env::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("postgresql").join("pgpass.conf"))
@@ -1029,12 +1390,58 @@ fn pgpass(config: &postgres::Config) -> Option<String> {
             return None;
         }
     }
-    let text = std::fs::read_to_string(&path).ok()?;
+    std::fs::read_to_string(&path).ok()
+}
+
+/// The password for a connection in libpq's password file (`PGPASSFILE`, else `~/.pgpass`, or
+/// `%APPDATA%\postgresql\pgpass.conf`), which libpq ignores when others can read it.
+fn pgpass(config: &postgres::Config) -> Option<String> {
+    let text = read_pgpass_file()?;
     let host = pgpass_host(config);
     let port = config.get_ports().first().copied().unwrap_or(5432).to_string();
     let user = config.get_user().unwrap_or_default().to_string();
     let db = config.get_dbname().map(str::to_string).unwrap_or_else(|| user.clone());
     pgpass_find(&text, &[&host, &port, &db, &user])
+}
+
+/// The `(host, port)` key a password file uses for one configured host spec.
+fn spec_pgpass_key(config: &postgres::Config, spec: &HostSpec<'_>) -> (String, u16) {
+    match *spec {
+        HostSpec::Addr { host, addr, port } => (host.map(str::to_string).unwrap_or_else(|| addr.to_string()), port),
+        HostSpec::Tcp { name, port } => (name.to_string(), port),
+        #[cfg(unix)]
+        HostSpec::Unix { path, port } => {
+            let host = if DEFAULT_SOCKET_DIRS.iter().any(|d| path == std::path::Path::new(d)) {
+                "localhost".into()
+            } else {
+                path.display().to_string()
+            };
+            (host, port)
+        }
+        HostSpec::Raw => (pgpass_host(config), config.get_ports().first().copied().unwrap_or(5432)),
+    }
+}
+
+/// Host-scoped password-file entries matching the endpoints configured in `config`.
+fn pgpass_for_hosts(config: &postgres::Config) -> HostPasswords {
+    let Some(text) = read_pgpass_file() else {
+        return HostPasswords::new();
+    };
+    pgpass_for_hosts_in(&text, config)
+}
+
+fn pgpass_for_hosts_in(text: &str, config: &postgres::Config) -> HostPasswords {
+    let user = config.get_user().unwrap_or_default().to_string();
+    let db = config.get_dbname().map(str::to_string).unwrap_or_else(|| user.clone());
+    let mut out = HostPasswords::new();
+    for spec in host_specs(config) {
+        let (host, port) = spec_pgpass_key(config, &spec);
+        let port_s = port.to_string();
+        if let Some(pw) = pgpass_find(text, &[&host, &port_s, &db, &user]) {
+            out.insert((host, port), pw);
+        }
+    }
+    out
 }
 
 /// The host a password file names a connection by.
@@ -1228,6 +1635,9 @@ pub fn families(conn: &Conn, table: &Table) -> Result<Vec<Family>> {
 // ---------------------------------------------------------------------------------------------
 // The source
 
+/// What opening a table says when looking for Z and M values failed.
+const ZM_UNKNOWN: &str = "couldn't tell whether it has Z or M values, which RustGIS doesn't keep";
+
 /// A table's rows read to be edited ([`PostgisSource::read_editable`]).
 #[derive(Debug, Default)]
 pub struct Editable {
@@ -1246,6 +1656,11 @@ pub struct Editable {
     pub unread_dates: Vec<usize>,
     /// Rows whose geometry kept only some of its parts ([`super::part_kept_note`]).
     pub part_kept: usize,
+    /// Rows whose geometry had Z or M values, which are dropped ([`crate::zm_note`]).
+    pub zm_dropped: u64,
+    /// Rows the condition keeps that are left out for their SRID, in a column that doesn't fix it
+    /// ([`PostgisSource::other_srid_note`]); `None` when the server couldn't count them.
+    pub other_srid: Option<u64>,
 }
 
 impl Editable {
@@ -1368,6 +1783,17 @@ impl PostgisSource {
     /// Opens a table's geometry column (`family`: the one family to read of a column of mixed
     /// types). `crs` (`EPSG:…`) is the coordinate system of a geometry that doesn't say its own.
     pub fn open(conn: Arc<Conn>, table: Table, family: Option<Family>, crs: Option<&str>) -> Result<Self> {
+        Self::open_with(conn, table, family, crs, true)
+    }
+
+    /// Opens a table's geometry column for editing (`pg.addLayer`, `pg.discardEdits`, `pg.save`):
+    /// skips the open-time other-SRID scan because [`Self::read_editable`] counts other-SRID rows
+    /// under the layer's condition and [`Self::notes_beside_rows`] omits open-time SRID notes.
+    pub fn open_for_editing(conn: Arc<Conn>, table: Table, family: Option<Family>, crs: Option<&str>) -> Result<Self> {
+        Self::open_with(conn, table, family, crs, false)
+    }
+
+    fn open_with(conn: Arc<Conn>, table: Table, family: Option<Family>, crs: Option<&str>, check_other_srid: bool) -> Result<Self> {
         // Probe and cache server identity while opening off the UI thread so reopened project and
         // layer-file PostGIS sources participate in the server-identity replace guard (#4975).
         let _ = conn.server_identity();
@@ -1376,13 +1802,33 @@ impl PostgisSource {
         // The SRID: the column's, else its rows', else the one given.
         let mut srid = if table.geography && table.srid == 0 { 4326 } else { table.srid };
         if srid == 0 {
-            let sql = format!("SELECT ST_SRID({g}) FROM {} WHERE {g} IS NOT NULL LIMIT 1", table.sql_from());
-            srid = conn.with(|c| c.query_typed_opt(sql.as_str(), &[]))?.and_then(|r| r.try_get::<_, i32>(0).ok()).unwrap_or(0);
+            let from = table.sql_from();
+            let base = format!("SELECT ST_SRID({g}) FROM {from} WHERE {g} IS NOT NULL AND NOT ST_IsEmpty({g})");
+            let scoped = family.filter(|_| table.declared_family().is_none()).map(|family| {
+                let dimensions = match family {
+                    Family::Points => "0",
+                    Family::Lines => "1",
+                    Family::Polygons => "2, 3",
+                };
+                format!("{base} AND ST_Dimension({g}) IN ({dimensions}) LIMIT 1")
+            });
+            let row = if let Some(sql) = scoped {
+                // Bounded like the other opening probes: when `families()` timed out on a large
+                // table and guessed all three families, an absent family would otherwise scan the
+                // whole table until the session timeout. Fall back to the first non-empty row.
+                match conn.snapshot(Some(PROBE_TIMEOUT), |c| match c.query_typed_opt(sql.as_str(), &[]) {
+                    Err(e) if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) => Ok(None),
+                    r => r.map(Some),
+                })? {
+                    Some(row) => row,
+                    None => conn.with(|c| c.query_typed_opt(format!("{base} LIMIT 1").as_str(), &[]))?,
+                }
+            } else {
+                conn.with(|c| c.query_typed_opt(format!("{base} LIMIT 1").as_str(), &[]))?
+            };
+            srid = row.and_then(|r| r.try_get::<_, i32>(0).ok()).unwrap_or(0);
         }
         let raw_srid = srid;
-        if table.srid == 0 && !table.geography && raw_srid != 0 {
-            notes.push(format!("the column doesn't fix a coordinate system: rows in one other than EPSG:{raw_srid} are left out"));
-        }
         let given = crs.map(str::trim).filter(|c| !c.is_empty());
         let mut native = g.clone();
         if srid == 0 {
@@ -1507,12 +1953,38 @@ impl PostgisSource {
             catalog.unwrap_or_else(|| Catalog { indexed: src.has_index(), estimate: src.row_estimate(), extent: src.estimated_extent() });
         src.info.indexed = catalog.indexed;
         let zm = src.probe(&catalog);
+        if check_other_srid {
+            src.check_other_srid(catalog.estimate);
+        }
         match zm {
             Some(true) => src.info.drop_zm(None),
             Some(false) => {}
-            None => src.info.notes.push("couldn't tell whether it has Z or M values, which RustGIS doesn't keep"),
+            None => src.info.notes.push(ZM_UNKNOWN),
         }
         Ok(src)
+    }
+
+    /// What opening the table noted, for rows read to be edited: without what [`Editable`] counts
+    /// in those rows, their Z and M values and the rows in another coordinate system.
+    pub fn notes_beside_rows(&self) -> impl Iterator<Item = &crate::loss::Note> {
+        self.info.notes.iter().filter(|note| {
+            note.loss != Some(crate::loss::LossCode::DroppedZm) && note.text != ZM_UNKNOWN && !note.text.starts_with(super::ANY_SRID)
+        })
+    }
+
+    /// What a read to edit says of the rows it left out for their SRID ([`Editable::other_srid`]).
+    pub fn other_srid_note(&self, rows: Option<u64>) -> Option<crate::loss::Note> {
+        if !self.any_srid() {
+            return None;
+        }
+        let other = format!("in one other than EPSG:{}", self.raw_srid);
+        let text = match rows {
+            Some(0) => return None,
+            Some(1) => format!("{}: 1 row {other} is left out", super::ANY_SRID),
+            Some(n) => format!("{}: {n} rows {other} are left out", super::ANY_SRID),
+            None => format!("{}: rows {other} are left out, and couldn't be counted", super::ANY_SRID),
+        };
+        Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text))
     }
 
     /// The table's single-column integer primary key, if it has one.
@@ -1543,19 +2015,19 @@ impl PostgisSource {
         })?;
         let limit = limit.clamp(1, MAX_EDITABLE);
         let from = self.table.sql_from();
-        let mut filter = self.filter(false);
-        if let Some(c) = condition.map(str::trim).filter(|c| !c.is_empty()) {
-            if c.contains(';') {
-                return Err(DataError::Format("the condition: one SQL expression, without ';'".into()));
-            }
-            filter = format!("{filter} AND ({c})");
+        let condition = condition.map(str::trim).filter(|c| !c.is_empty());
+        if condition.is_some_and(|c| c.contains(';')) {
+            return Err(DataError::Format("the condition: one SQL expression, without ';'".into()));
         }
+        let and = condition.map(|c| format!(" AND ({c})")).unwrap_or_default();
+        let filter = self.filter(false) + &and;
+        let others = self.any_srid().then(|| format!("SELECT count(*) FROM {from} WHERE {}{and}", self.filter_srid(false, "<>")));
         let version = self.select.len();
         let mut cols: Vec<String> = self.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
         cols.push(format!("xmin::text::int8 AS c{version}"));
         let sql = format!("SELECT {} FROM {from} WHERE {filter} ORDER BY {} LIMIT {limit}", cols.join(", "), ident(key));
         let rel = format!("{}.{}", ident(&self.table.schema), ident(&self.table.name));
-        let (matched, rows, writable) = self.conn.snapshot(None, |t| {
+        let (matched, rows, writable, other_srid) = self.conn.snapshot(None, |t| {
             let n: i64 = t.query_typed_one(format!("SELECT count(*) FROM {from} WHERE {filter}").as_str(), &[])?.try_get(0)?;
             let writable: bool = t
                 .query_typed_one(
@@ -1563,7 +2035,19 @@ impl PostgisSource {
                     &[(&rel, Type::TEXT)],
                 )?
                 .try_get(0)?;
-            Ok((u64::try_from(n).unwrap_or(0), t.query_typed(sql.as_str(), &[])?, writable))
+            let rows = t.query_typed(sql.as_str(), &[])?;
+            // Last, as an error ends the transaction, and the rows read stand without this count: a
+            // condition that compares the geometry with one in the SRID read fails on the rows in
+            // another, and the count may time out (Cancel sends no request to a snapshot).
+            let other = match &others {
+                None => Some(0),
+                Some(sql) => match t.query_typed_one(sql.as_str(), &[]).and_then(|r| r.try_get::<_, i64>(0)) {
+                    Ok(n) => u64::try_from(n).ok(),
+                    Err(e) if e.code().is_some() && !t.is_closed() => None,
+                    Err(e) => return Err(e),
+                },
+            };
+            Ok((u64::try_from(n).unwrap_or(0), rows, writable, other))
         })?;
         let mut out = Editable {
             features: Vec::with_capacity(rows.len()),
@@ -1573,13 +2057,17 @@ impl PostgisSource {
             writable,
             unread_dates: Vec::new(),
             part_kept: 0,
+            zm_dropped: 0,
+            other_srid,
         };
         for r in &rows {
             // Dates that aren't ones are counted in the rows kept.
             let mut unread = Vec::new();
             let decoded = self.feature(r, &mut unread);
             let row_version = r.try_get::<_, Option<i64>>(version).ok().flatten();
+            let kept = out.features.len();
             out.push_decoded(decoded, row_version, &unread);
+            out.zm_dropped += u64::from(out.features.len() > kept && row_wkb(r).is_some_and(wkb::has_zm));
         }
         Ok(out)
     }
@@ -1854,11 +2342,22 @@ impl PostgisSource {
     /// The `WHERE` condition: a geometry, of the family read, and with `in_extent`, in the extent
     /// given as `$1`–`$4` (in the column's coordinates).
     fn filter(&self, in_extent: bool) -> String {
+        self.filter_srid(in_extent, "=")
+    }
+
+    /// Whether the column fixes no SRID, so only its rows in [`Self::raw_srid`] are read.
+    fn any_srid(&self) -> bool {
+        self.table.srid == 0 && !self.table.geography && self.raw_srid != 0
+    }
+
+    /// [`Self::filter`] with how the SRID compares with the one read: `=`, or `<>` for the rows
+    /// left out.
+    fn filter_srid(&self, in_extent: bool, compare: &str) -> String {
         let g = self.table.geom();
         let mut w = format!("{g} IS NOT NULL AND NOT ST_IsEmpty({g})");
         // A column of no fixed SRID: only the rows in the one read (others would fail the read).
-        if self.table.srid == 0 && !self.table.geography && self.raw_srid != 0 {
-            w.push_str(&format!(" AND ST_SRID({g}) = {}", self.raw_srid));
+        if self.any_srid() {
+            w.push_str(&format!(" AND ST_SRID({g}) {compare} {}", self.raw_srid));
         }
         if in_extent {
             let col = ident(&self.table.column);
@@ -1878,6 +2377,45 @@ impl PostgisSource {
             w.push_str(&format!(" AND ST_Dimension({g}) IN ({dims})"));
         }
         w
+    }
+
+    /// Counts other-SRID rows within the same bound as the other opening probes. Large tables
+    /// (at or above [`EXACT_COUNT_BELOW`]) and tables whose row count already timed out skip the
+    /// scan and say only that rows in another SRID are left out; a completed zero is silent.
+    fn check_other_srid(&mut self, estimate: Option<f64>) {
+        if !self.any_srid() {
+            return;
+        }
+        let srid = i64::from(self.raw_srid);
+        if estimate.is_some_and(|n| n >= EXACT_COUNT_BELOW) {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::LargeTable));
+            return;
+        }
+        if self.info.count.is_none() {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount));
+            return;
+        }
+        let sql = format!("SELECT count(*) FROM {} WHERE {}", self.table.sql_from(), self.filter_srid(false, "<>"));
+        let probe = self.conn.snapshot(Some(PROBE_TIMEOUT), |c| match c.query_typed_one(sql.as_str(), &[]) {
+            Err(e) if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) => Ok(None),
+            r => r.map(Some),
+        });
+        match probe {
+            Ok(Some(row)) => match row.try_get::<_, i64>(0).ok().and_then(|n| u64::try_from(n).ok()) {
+                Some(rows) => {
+                    if let Some(note) = super::other_srid_note(srid, rows) {
+                        self.info.notes.push(note);
+                    }
+                }
+                None => self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount)),
+            },
+            Ok(None) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::TimedOut(u64::from(PROBE_TIMEOUT))));
+            }
+            Err(e) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::Error(&e.to_string())));
+            }
+        }
     }
 }
 
@@ -2585,8 +3123,8 @@ impl PostgisSource {
                 }
             });
             let sent = match made {
-                Ok(None) => token.cancel_query(postgres::NoTls).map_err(|e| redacted(&self.conn.config, err(e)).to_string()),
-                Ok(Some(c)) => token.cancel_query(c.clone()).map_err(|e| redacted(&self.conn.config, err(e)).to_string()),
+                Ok(None) => token.cancel_query(postgres::NoTls).map_err(|e| self.conn.redact(err(e)).to_string()),
+                Ok(Some(c)) => token.cancel_query(c.clone()).map_err(|e| self.conn.redact(err(e)).to_string()),
                 Err(e) => Err(e.clone()),
             };
             let mut s = sends.lock().unwrap_or_else(|e| e.into_inner());
@@ -2607,7 +3145,7 @@ impl PostgisSource {
             if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
                 stopped.set(true);
             }
-            redacted(&self.conn.config, err(e))
+            self.conn.redact(err(e))
         };
         let (say, listen) = std::sync::mpsc::channel::<Say>();
         let walked = std::thread::scope(|scope| {
@@ -3297,6 +3835,68 @@ mod tests {
     }
 
     #[test]
+    fn other_srid_filter_keeps_the_layer_family_and_clean_counts_are_silent() {
+        let mut src = source("GEOMETRY");
+        src.raw_srid = 4326;
+        src.srid = 4326;
+        src.family = Some(Family::Points);
+        assert!(src.any_srid());
+        assert_eq!(
+            src.filter_srid(false, "<>"),
+            "\"geom\" IS NOT NULL AND NOT ST_IsEmpty(\"geom\") AND ST_SRID(\"geom\") <> 4326 AND ST_Dimension(\"geom\") IN (0)"
+        );
+        assert!(src.other_srid_note(Some(0)).is_none());
+        let loss = src.other_srid_note(Some(3)).unwrap();
+        assert_eq!(loss.loss, Some(crate::loss::LossCode::DroppedFeature));
+        assert!(loss.text.contains("3 rows in one other than EPSG:4326"), "{}", loss.text);
+        src.table.srid = 4326;
+        assert!(!src.any_srid() && src.other_srid_note(Some(3)).is_none());
+    }
+
+    /// Both ordinary live opening and editable loading count rows excluded by another row-level
+    /// SRID, while an unconstrained column whose rows share one SRID says nothing.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_other_srids_are_counted_and_clean_tables_are_silent() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let conn = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}srid_{}", std::process::id());
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {0}_mixed, {0}_clean", self.1)));
+            }
+        }
+        let _dropped = Dropped(&conn, &name);
+        conn.with(|c| {
+            c.batch_execute(&format!(
+                "DROP TABLE IF EXISTS {name}_mixed, {name}_clean; \
+                 CREATE TABLE {name}_mixed (id integer PRIMARY KEY, geom geometry); \
+                 INSERT INTO {name}_mixed VALUES (1, ST_SetSRID(ST_Point(1, 2), 4326)), (2, ST_SetSRID(ST_Point(3, 4), 3857)); \
+                 CREATE TABLE {name}_clean (id integer PRIMARY KEY, geom geometry); \
+                 INSERT INTO {name}_clean VALUES (1, ST_SetSRID(ST_Point(1, 2), 4326)), (2, ST_SetSRID(ST_Point(3, 4), 4326));"
+            ))
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        let open = |suffix: &str| {
+            let table = find_table(&conn, &format!("{name}_{suffix}")).unwrap_or_else(|e| panic!("{e}"));
+            PostgisSource::open(conn.clone(), table, Some(Family::Points), None).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let mixed = open("mixed");
+        let losses: Vec<_> = mixed.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature)).collect();
+        assert_eq!(losses.len(), 1, "{:?}", mixed.info().notes);
+        assert!(losses[0].contains("1 row was left out") && losses[0].contains("EPSG:"), "{}", losses[0].text);
+        let editable = mixed.read_editable(None, 10).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((editable.features.len(), editable.other_srid), (1, Some(1)));
+        assert_eq!(mixed.other_srid_note(editable.other_srid).and_then(|n| n.loss), Some(crate::loss::LossCode::DroppedFeature));
+
+        let clean = open("clean");
+        assert!(!clean.info().notes.iter().any(|n| n.contains("doesn't fix a coordinate system")), "{:?}", clean.info().notes);
+        assert_eq!(clean.read_editable(None, 10).map(|e| e.other_srid).ok(), Some(Some(0)));
+    }
+
+    #[test]
     fn table_names() {
         let t = |schema: &str, several| Table {
             schema: schema.into(),
@@ -3446,7 +4046,7 @@ mod tests {
         assert_eq!(dropped_plain.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Prefer);
 
         let dsn = "host=db.example dbname=gis user=me";
-        let pw = None;
+        let pw = LiveAuth::Shared(None);
         let mut pool: Vec<Live> = vec![(dsn.to_string(), pw.clone(), false, Arc::downgrade(&dropped_tls))];
         assert!(find_live(&mut pool, dsn, &pw, false).is_none());
         let replaced = finish_live(&mut pool, dsn, pw.clone(), false, dropped_plain.clone());
@@ -3737,6 +4337,30 @@ mod tests {
         assert_eq!(stored, (text.to_string(), "new".to_string()));
     }
 
+    /// The rows read to edit stand when counting those left out for their SRID times out.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_rows_stand_when_the_others_cannot_be_counted() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let conn = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}other_srid_{}", std::process::id());
+        let setup = format!(
+            "DROP TABLE IF EXISTS {name}; CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry); \
+             INSERT INTO {name} VALUES (1, 'SRID=4326;POINT(1 2)'), (2, 'SRID=3857;POINT(3 4)'); SET statement_timeout = '500ms'"
+        );
+        conn.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(conn.clone(), find_table(&conn, &name).unwrap(), None, None).unwrap_or_else(|e| panic!("{e}"));
+        let counted = src.read_editable(None, 10);
+        // Slow only on the row in the other system.
+        let timed_out = src.read_editable(Some("ST_SRID(geom) = 4326 OR pg_sleep(60)::text IS NULL"), 10);
+        conn.with(|c| c.batch_execute(&format!("DROP TABLE {name}"))).unwrap_or_else(|e| panic!("{e}"));
+        for (read, others) in [(counted, Some(1)), (timed_out, None)] {
+            let read = read.unwrap_or_else(|e| panic!("{others:?}: {e}"));
+            assert_eq!((read.features.len(), read.matched, read.other_srid), (1, 1, others));
+        }
+    }
+
     /// Layers of one server read side by side, each statement on a client of its own, up to the
     /// pool's size; a layer read alongside others reads what it reads alone.
     #[test]
@@ -3901,5 +4525,472 @@ mod tests {
         let two = skipped_editable_note(out.skipped).unwrap();
         assert_eq!(two.loss, Some(crate::loss::LossCode::DroppedFeature));
         assert!(two.text.contains("2 rows") && two.text.contains("weren't loaded"), "{}", two.text);
+    }
+
+    #[test]
+    fn connect_candidates_give_each_address_of_a_host_one_attempt() {
+        use std::net::ToSocketAddrs;
+        let (config, _) = config("host=localhost port=5432 user=me sslmode=verify-full").unwrap();
+        let addresses: Vec<_> = ("localhost", 5432).to_socket_addrs().unwrap().map(|addr| addr.ip()).collect();
+        let candidates = connect_candidates(&config);
+        assert_eq!(candidates.len(), addresses.len().max(1));
+        for (candidate, addr) in candidates.iter().zip(&addresses) {
+            assert_eq!(candidate.get_ssl_mode(), postgres::config::SslMode::Require);
+            assert_eq!(candidate.get_ports().first(), Some(&5432));
+            assert_eq!(candidate.get_hosts().len(), 1);
+            assert_eq!(candidate.get_hostaddrs(), std::slice::from_ref(addr));
+        }
+    }
+
+    fn read_startup(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut hdr = [0u8; 4];
+        if stream.read_exact(&mut hdr).is_ok() {
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut rest = vec![0u8; len.saturating_sub(4)];
+            let _ = stream.read_exact(&mut rest);
+        }
+    }
+
+    fn pg_error_response(sqlstate: &str, message: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(b'S');
+        body.extend_from_slice(b"FATAL\0");
+        body.push(b'C');
+        body.extend_from_slice(sqlstate.as_bytes());
+        body.push(0);
+        body.push(b'M');
+        body.extend_from_slice(message.as_bytes());
+        body.push(0);
+        body.push(0);
+        let mut msg = vec![b'E'];
+        msg.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    fn accept_within(listener: &std::net::TcpListener, timeout: Duration) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(timeout)).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "timed out waiting for test connection");
+                    std::thread::sleep(Duration::from_millis(5)); // test-wait: poll nonblocking accept until deadline
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        }
+    }
+
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn tls_handshake_error_survives_later_connection_refused() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&listener, Duration::from_secs(5));
+                let mut req = [0u8; 8];
+                let _ = stream.read_exact(&mut req);
+                let _ = stream.write_all(b"S");
+                let _ = stream.write_all(b"not-tls\r\n");
+            })
+            .unwrap();
+        let dead = closed_port();
+        let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={port},{dead} user=me sslmode=require")).unwrap();
+        let err = connect_client_with(&cfg, &HostPasswords::new(), &tls, false, default_resolve, None).err().unwrap();
+        server.join().unwrap();
+        assert!(err.to_string().contains("TLS handshake"), "expected TLS error, got: {err}");
+    }
+
+    #[test]
+    fn single_host_tls_error_tries_next_address_and_preserves_login_or_tls() {
+        use std::io::{Read, Write};
+        // Single host resolving to two addresses: address 1 fails TLS handshake, address 2
+        // completes startup and session initialization -> connection succeeds instead of stopping
+        // after address 1.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                // Attempt 1: advertise TLS ('S') then send invalid TLS bytes.
+                let mut s1 = accept_within(&listener, Duration::from_secs(5));
+                let mut req = [0u8; 8];
+                let _ = s1.read_exact(&mut req);
+                let _ = s1.write_all(b"S");
+                let _ = s1.write_all(b"not-tls\r\n");
+                drop(s1);
+                // Attempt 2: decline TLS ('N') under sslmode=prefer, accept startup and session init.
+                let mut s2 = accept_within(&listener, Duration::from_secs(5));
+                let _ = s2.read_exact(&mut req);
+                let _ = s2.write_all(b"N");
+                read_startup(&mut s2);
+                let _ = s2.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']);
+                // Read simple query message from `batch_execute` ('Q' + 4-byte length + SQL).
+                let mut qhdr = [0u8; 5];
+                if s2.read_exact(&mut qhdr).is_ok() {
+                    let len = u32::from_be_bytes([qhdr[1], qhdr[2], qhdr[3], qhdr[4]]) as usize;
+                    let mut rest = vec![0u8; len.saturating_sub(4)];
+                    let _ = s2.read_exact(&mut rest);
+                }
+                let _ = s2.write_all(&[b'C', 0, 0, 0, 8, b'S', b'E', b'T', 0, b'Z', 0, 0, 0, 5, b'I']);
+                let mut drain = [0u8; 16];
+                let _ = s2.read(&mut drain);
+            })
+            .unwrap();
+        let (cfg, tls) = config(&format!("host=dual.invalid port={port} user=me sslmode=prefer")).unwrap();
+        let (client, plain) = connect_client_with(
+            &cfg,
+            &HostPasswords::new(),
+            &tls,
+            false,
+            |_, _| Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+            None,
+        )
+        .unwrap();
+        assert!(plain);
+        drop(client);
+        server.join().unwrap();
+
+        // Multi-host: host 1 fails TLS handshake, host 2 rejects password (`28P01`). The login
+        // refusal (`DataError::Login`) must not be hidden by the earlier TLS error.
+        let tls_reject = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_port = tls_reject.local_addr().unwrap().port();
+        let t1 = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&tls_reject, Duration::from_secs(5));
+                let mut req = [0u8; 8];
+                let _ = stream.read_exact(&mut req);
+                let _ = stream.write_all(b"S");
+                let _ = stream.write_all(b"not-tls\r\n");
+            })
+            .unwrap();
+        let login_reject = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let login_port = login_reject.local_addr().unwrap().port();
+        let t2 = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&login_reject, Duration::from_secs(5));
+                let mut req = [0u8; 8];
+                let _ = stream.read_exact(&mut req);
+                let _ = stream.write_all(b"N");
+                read_startup(&mut stream);
+                let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
+            })
+            .unwrap();
+        let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={tls_port},{login_port} user=me sslmode=prefer")).unwrap();
+        let err = connect_client_with(&cfg, &HostPasswords::new(), &tls, false, default_resolve, None).err().unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(matches!(err, DataError::Login(_)), "expected DataError::Login, got: {err:?}");
+    }
+
+    #[test]
+    fn login_error_survives_later_session_init_disconnect() {
+        use std::io::{Read, Write};
+        let auth_fail = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = auth_fail.local_addr().unwrap().port();
+        let s1 = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&auth_fail, Duration::from_secs(5));
+                read_startup(&mut stream);
+                let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
+            })
+            .unwrap();
+        let init_drop = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = init_drop.local_addr().unwrap().port();
+        let s2 = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&init_drop, Duration::from_secs(5));
+                read_startup(&mut stream);
+                // AuthenticationOk + ReadyForQuery, then disconnect when session init query arrives.
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']);
+                let mut q = [0u8; 1];
+                let _ = stream.read(&mut q);
+            })
+            .unwrap();
+        let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={port1},{port2} user=me sslmode=disable")).unwrap();
+        let err = connect_client_with(&cfg, &HostPasswords::new(), &tls, false, default_resolve, None).err().unwrap();
+        s1.join().unwrap();
+        s2.join().unwrap();
+        assert!(matches!(err, DataError::Login(_)), "expected DataError::Login, got: {err:?}");
+    }
+
+    #[test]
+    fn unsupported_auth_error_survives_later_connection_refused() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&listener, Duration::from_secs(5));
+                read_startup(&mut stream);
+                // AuthenticationKerberosV5 ('R', len=8, code=2)
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 2]);
+            })
+            .unwrap();
+        let dead = closed_port();
+        let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={port},{dead} user=me sslmode=disable")).unwrap();
+        let err = connect_client_with(&cfg, &HostPasswords::new(), &tls, false, default_resolve, None).err().unwrap();
+        server.join().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("authentication error"), "expected auth error, got: {msg}");
+    }
+
+    #[test]
+    fn connect_client_resolves_hosts_lazily() {
+        use std::io::Write;
+        // Multi-host: host 1 is attempted before host 2 is resolved (an eager implementation
+        // would log resolve:two.invalid before attempt:one.invalid).
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = listener.local_addr().unwrap().port();
+        let server_events = events.clone();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&listener, Duration::from_secs(5));
+                read_startup(&mut stream);
+                server_events.lock().unwrap().push("attempt:one.invalid".into());
+                // Drop stream so client receives EOF and moves on to host 2.
+            })
+            .unwrap();
+        let dead = closed_port();
+        let (multi_cfg, multi_tls) = config(&format!("host=one.invalid,two.invalid port={port1},{dead} user=me sslmode=disable")).unwrap();
+        let _ = connect_client_with(
+            &multi_cfg,
+            &HostPasswords::new(),
+            &multi_tls,
+            false,
+            |name, _| {
+                events.lock().unwrap().push(format!("resolve:{name}"));
+                Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)])
+            },
+            None,
+        );
+        server.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["resolve:one.invalid", "attempt:one.invalid", "resolve:two.invalid"]);
+
+        // Single-host: only the configured host is resolved.
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&listener2, Duration::from_secs(5));
+                read_startup(&mut stream);
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 2]);
+            })
+            .unwrap();
+        let (single_cfg, single_tls) = config(&format!("host=first.invalid port={port2} user=me sslmode=disable")).unwrap();
+        let mut seen_single = Vec::new();
+        let _ = connect_client_with(
+            &single_cfg,
+            &HostPasswords::new(),
+            &single_tls,
+            false,
+            |name, p| {
+                seen_single.push((name.to_string(), p));
+                Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)])
+            },
+            None,
+        );
+        server2.join().unwrap();
+        assert_eq!(seen_single, vec![("first.invalid".to_string(), port2)]);
+    }
+
+    #[test]
+    fn multi_host_pgpass_scopes_passwords_to_matching_host() {
+        use std::io::{Read, Write};
+        let host_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = host_a.local_addr().unwrap().port();
+        let host_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = host_b.local_addr().unwrap().port();
+        let pgpass_text = format!("a.invalid:{port_a}:gis:me:secret-for-a\n");
+
+        let (cfg, tls) = config(&format!("host=a.invalid,b.invalid port={port_a},{port_b} dbname=gis user=me sslmode=disable")).unwrap();
+        let host_passwords = pgpass_for_hosts_in(&pgpass_text, &cfg);
+        assert_eq!(host_passwords.get(&("a.invalid".into(), port_a)).map(String::as_str), Some("secret-for-a"));
+        assert!(!host_passwords.contains_key(&("b.invalid".into(), port_b)));
+
+        let saw_a_pw = Arc::new(Mutex::new(None::<String>));
+        let saw_b_pw = Arc::new(Mutex::new(None::<String>));
+        let saw_a_clone = saw_a_pw.clone();
+        let s_a = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&host_a, Duration::from_secs(5));
+                read_startup(&mut stream);
+                // AuthenticationCleartextPassword ('R', len=8, code=3)
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+                let mut tag = [0u8; 5];
+                if stream.read_exact(&mut tag).is_ok() && tag[0] == b'p' {
+                    let len = u32::from_be_bytes([tag[1], tag[2], tag[3], tag[4]]) as usize;
+                    let mut pw = vec![0u8; len.saturating_sub(4)];
+                    if stream.read_exact(&mut pw).is_ok() {
+                        *saw_a_clone.lock().unwrap() = Some(String::from_utf8_lossy(&pw).trim_end_matches('\0').to_string());
+                    }
+                }
+                let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
+            })
+            .unwrap();
+        let saw_b_clone = saw_b_pw.clone();
+        let s_b = std::thread::Builder::new()
+            .spawn(move || {
+                let mut stream = accept_within(&host_b, Duration::from_secs(5));
+                read_startup(&mut stream);
+                // Request cleartext password: client has no password for host B, so it must fail
+                // with password missing instead of sending host A's secret.
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf)
+                    && n > 0
+                {
+                    *saw_b_clone.lock().unwrap() = Some(String::from_utf8_lossy(&buf[..n]).to_string());
+                }
+            })
+            .unwrap();
+
+        let err = connect_client_with(
+            &cfg,
+            &host_passwords,
+            &tls,
+            false,
+            |_, _| Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+            None,
+        )
+        .err()
+        .unwrap();
+        s_a.join().unwrap();
+        s_b.join().unwrap();
+        assert_eq!(saw_a_pw.lock().unwrap().as_deref(), Some("secret-for-a"));
+        assert!(saw_b_pw.lock().unwrap().is_none(), "host B must never receive host A's password");
+        assert!(matches!(err, DataError::Login(_)), "expected DataError::Login, got: {err:?}");
+
+        // Overlapping host passwords redact against the original message so a shorter prefix
+        // cannot expose a longer password's tail.
+        let mut overlapping = HostPasswords::new();
+        overlapping.insert(("a.invalid".into(), 5432), "prefix-".into());
+        overlapping.insert(("b.invalid".into(), 5432), "prefix-sensitive-tail".into());
+        let masked = redacted_with(&cfg, &overlapping, DataError::Login("rejected prefix-sensitive-tail for user".into()));
+        assert!(matches!(masked, DataError::Login(_)));
+        assert_eq!(masked.to_string(), "rejected ******** for user");
+
+        // Self-overlapping secrets are also masked across every overlapping match.
+        let self_overlap = DataError::Format("echo ababababa end".into()).redact_secrets(&["ababa"]);
+        assert_eq!(self_overlap.to_string(), "echo ******** end");
+
+        // An explicit non-empty password in the DSN is kept over host_passwords, while an empty
+        // `password=''` falls back to host_passwords as in libpq.
+        for (dsn_pw, expected) in [("from-dsn", "from-dsn"), ("''", "from-pgpass")] {
+            let host_c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port_c = host_c.local_addr().unwrap().port();
+            let saw_c_pw = Arc::new(Mutex::new(None::<String>));
+            let saw_c_clone = saw_c_pw.clone();
+            let s_c = std::thread::Builder::new()
+                .spawn(move || {
+                    let mut stream = accept_within(&host_c, Duration::from_secs(5));
+                    read_startup(&mut stream);
+                    let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+                    let mut tag = [0u8; 5];
+                    if stream.read_exact(&mut tag).is_ok() && tag[0] == b'p' {
+                        let len = u32::from_be_bytes([tag[1], tag[2], tag[3], tag[4]]) as usize;
+                        let mut pw = vec![0u8; len.saturating_sub(4)];
+                        if stream.read_exact(&mut pw).is_ok() {
+                            *saw_c_clone.lock().unwrap() = Some(String::from_utf8_lossy(&pw).trim_end_matches('\0').to_string());
+                        }
+                    }
+                    let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
+                })
+                .unwrap();
+            let (dsn_pw_cfg, dsn_pw_tls) =
+                config(&format!("host=c.invalid port={port_c} dbname=gis user=me password={dsn_pw} sslmode=disable")).unwrap();
+            let mut pgpass_for_c = HostPasswords::new();
+            pgpass_for_c.insert(("c.invalid".into(), port_c), "from-pgpass".into());
+            let _ = connect_client_with(
+                &dsn_pw_cfg,
+                &pgpass_for_c,
+                &dsn_pw_tls,
+                false,
+                |_, _| Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+                None,
+            );
+            s_c.join().unwrap();
+            assert_eq!(saw_c_pw.lock().unwrap().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn load_balance_hosts_random_shuffles_and_preserves_host_port_pairs() {
+        let dsn = "postgresql://me@a:5433,b:5434,c:5435,d:5436/db?sslmode=disable&load_balance_hosts=disable";
+        let (disabled, _) = config(dsn).unwrap();
+        let specs = host_specs(&disabled);
+        let pairs: Vec<_> = specs
+            .iter()
+            .filter_map(|s| match s {
+                HostSpec::Tcp { name, port } => Some((*name, *port)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pairs, vec![("a", 5433), ("b", 5434), ("c", 5435), ("d", 5436)]);
+
+        // Keyword connection string honors load_balance_hosts=disable, random, and rejects invalid values.
+        let (kw_default, _) = config("host=a,b port=5433,5434 user=me sslmode=disable").unwrap();
+        assert_eq!(kw_default.get_load_balance_hosts(), postgres::config::LoadBalanceHosts::Disable);
+        let (kw_disable, _) = config("host=a,b port=5433,5434 user=me sslmode=disable load_balance_hosts=disable").unwrap();
+        assert_eq!(kw_disable.get_load_balance_hosts(), postgres::config::LoadBalanceHosts::Disable);
+        let (kw_random, _) = config("host=a,b,c,d port=5433,5434,5435,5436 user=me sslmode=disable load_balance_hosts=random").unwrap();
+        assert_eq!(kw_random.get_load_balance_hosts(), postgres::config::LoadBalanceHosts::Random);
+        assert!(config("host=a,b user=me load_balance_hosts=bogus").is_err());
+
+        let (randomized, _) = config(&dsn.replace("load_balance_hosts=disable", "load_balance_hosts=random")).unwrap();
+        assert_eq!(randomized.get_load_balance_hosts(), postgres::config::LoadBalanceHosts::Random);
+        let expected_set: std::collections::BTreeSet<_> = pairs.into_iter().collect();
+        for cfg in [&randomized, &kw_random] {
+            let mut distinct_orders = std::collections::BTreeSet::new();
+            for seed in 0..8u64 {
+                let got: Vec<_> = planned_hosts(cfg, Some(seed))
+                    .iter()
+                    .filter_map(|(item, _)| match item {
+                        HostSpec::Tcp { name, port } => Some((*name, *port)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(got.iter().copied().collect::<std::collections::BTreeSet<_>>(), expected_set);
+                distinct_orders.insert(got);
+            }
+            assert!(distinct_orders.len() > 1, "expected random shuffling across seeds");
+        }
+
+        // Per-host resolved addresses also shuffle under Random.
+        let spec = HostSpec::Tcp { name: "multi", port: 5432 };
+        let mut ip_orders = std::collections::BTreeSet::new();
+        for seed in 0..8u64 {
+            let got: Vec<_> = resolve_host_candidates(
+                &randomized,
+                &spec,
+                &mut |_, _| {
+                    Ok(vec![
+                        "127.0.0.1".parse().unwrap(),
+                        "127.0.0.2".parse().unwrap(),
+                        "127.0.0.3".parse().unwrap(),
+                        "127.0.0.4".parse().unwrap(),
+                    ])
+                },
+                Some(seed),
+            )
+            .into_iter()
+            .map(|c| c.get_hostaddrs()[0])
+            .collect();
+            ip_orders.insert(got);
+        }
+        assert!(ip_orders.len() > 1, "expected per-host address shuffling across seeds");
     }
 }

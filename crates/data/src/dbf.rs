@@ -48,6 +48,19 @@ impl DbfEncoding {
         }
     }
 
+    /// Decode a whole text file, and count the malformed sequences its decoder replaced with U+FFFD.
+    /// A single-byte set may pass a byte it has no letter for as a control character, which isn't
+    /// counted. The bytes are taken as they are: in a code page a byte order mark is ordinary
+    /// letters. Literal U+FFFD characters already in the file aren't counted.
+    pub(crate) fn decode_file(&self, bytes: &[u8]) -> (String, usize) {
+        use shapefile::dbase::Encoding as _;
+        match self {
+            Self::Standard(encoding) => decode_in_pieces(encoding, bytes),
+            Self::Oem(_) => (self.decoder().decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes)).into_owned(), 0),
+            Self::Utf8 => decode_in_pieces(rs::UTF_8, bytes),
+        }
+    }
+
     /// Whether `text` holds bytes this encoding can't read. Its decoder puts U+FFFD in place of
     /// them without a word, so the read counts them itself ([`not_utf8`]). It asks the decoder
     /// `dbase` calls, so a count is of the values that were replaced. A DOS page gives every
@@ -130,6 +143,29 @@ impl DbfEncoding {
         match number {
             Ok(number) => Self::from_number(number),
             Err(_) => Self::from_label(&upper),
+        }
+    }
+}
+
+/// Decode a whole file's `bytes`, and count the malformed sequences replaced with U+FFFD. They go
+/// through a small buffer, as a decoder given a whole file takes three bytes of memory for each of
+/// its bytes.
+fn decode_in_pieces(encoding: &'static rs::Encoding, bytes: &[u8]) -> (String, usize) {
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut piece = String::with_capacity(1 << 16);
+    let (mut text, mut lost, mut rest) = (String::with_capacity(bytes.len()), 0usize, bytes);
+    loop {
+        let (result, read) = decoder.decode_to_string_without_replacement(rest, &mut piece, true);
+        text.push_str(&piece);
+        piece.clear();
+        rest = rest.get(read..).unwrap_or_default();
+        match result {
+            rs::DecoderResult::InputEmpty => return (text, lost),
+            rs::DecoderResult::OutputFull => {}
+            rs::DecoderResult::Malformed(_, _) => {
+                text.push('\u{fffd}');
+                lost += 1;
+            }
         }
     }
 }
@@ -412,13 +448,62 @@ pub(crate) struct Column {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// A `.dbf` read as its bytes, without decoding a value: its columns, and each record that isn't
-/// marked deleted, as the bytes of each of its columns. `None` when the header doesn't describe
-/// records that fit the file.
+/// marked deleted ([`RawTable::records`]), whose cells are views of the file's bytes. It holds one
+/// slice a record, not one a cell: a cell is found from where its column lies in the record.
 pub(crate) struct RawTable<'a> {
     pub columns: Vec<Column>,
-    pub records: Vec<Vec<&'a [u8]>>,
-    /// The records marked deleted, which aren't among `records`.
+    /// Each record that isn't marked deleted, its deletion flag and all.
+    records: Vec<&'a [u8]>,
+    /// Where each column's cell lies in a record.
+    cells: Vec<std::ops::Range<usize>>,
+    /// The records marked deleted, which aren't among the records.
     pub deleted: usize,
+}
+
+/// A record of a [`RawTable`]: the bytes of each of its columns.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct RawRecord<'t, 'a> {
+    bytes: &'a [u8],
+    cells: &'t [std::ops::Range<usize>],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> RawRecord<'_, 'a> {
+    /// The bytes of column `column`'s cell.
+    pub fn get(&self, column: usize) -> Option<&'a [u8]> {
+        self.bytes.get(self.cells.get(column)?.clone())
+    }
+
+    /// The bytes of each column's cell, in column order.
+    pub fn cells(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+        let bytes = self.bytes;
+        self.cells.iter().map(move |at| bytes.get(at.clone()).unwrap_or_default())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> RawTable<'a> {
+    /// How many records aren't marked deleted.
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// The `k`th record that isn't marked deleted.
+    pub fn record(&self, k: usize) -> Option<RawRecord<'_, 'a>> {
+        self.records.get(k).map(|bytes| RawRecord { bytes, cells: &self.cells })
+    }
+
+    /// The records that aren't marked deleted, in file order.
+    pub fn records(&self) -> impl ExactSizeIterator<Item = RawRecord<'_, 'a>> + '_ {
+        self.records.iter().map(|bytes| RawRecord { bytes, cells: &self.cells })
+    }
+
+    /// Every record's cells, for a test to index.
+    #[cfg(test)]
+    pub fn rows(&self) -> Vec<Vec<&'a [u8]>> {
+        self.records().map(|r| r.cells().collect()).collect()
+    }
 }
 
 /// Scans only the 1-byte deletion flag of each declared record without allocating a [`RawTable`].
@@ -466,22 +551,27 @@ pub(crate) fn raw_table(dbf: &[u8]) -> Option<RawTable<'_>> {
     if !trailing.is_empty() && trailing != [0x1a] {
         return None;
     }
+    // Each record is as wide as its columns together (checked above), so every cell is in it.
+    let mut at = 1;
+    let cells = columns
+        .iter()
+        .map(|c| {
+            let end = at + usize::from(c.len);
+            let cell = at..end;
+            at = end;
+            cell
+        })
+        .collect();
     let (mut records, mut deleted) = (Vec::new(), 0);
+    records.try_reserve_exact(count.min(body.len() / record_len)).ok()?;
     for record in body.chunks_exact(record_len).take(count) {
         if record.first() == Some(&b'*') {
             deleted += 1;
             continue;
         }
-        let mut at = 1;
-        let mut values = Vec::with_capacity(columns.len());
-        for c in &columns {
-            let end = at + usize::from(c.len);
-            values.push(record.get(at..end)?);
-            at = end;
-        }
-        records.push(values);
+        records.push(record);
     }
-    Some(RawTable { columns, records, deleted })
+    Some(RawTable { columns, records, cells, deleted })
 }
 
 /// Reads the column descriptors for Publish without decoding field values.

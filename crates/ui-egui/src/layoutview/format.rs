@@ -1,6 +1,7 @@
 //! The Format pane of the selected layout element; each element's own rows are in its file under `format/`.
 
 mod anchor;
+mod bivariate;
 mod chart;
 mod checklist;
 mod colorbar;
@@ -21,6 +22,8 @@ use crate::points::Unit;
 use crate::theme::{Tokens, semibold};
 use crate::widgets::Dragged;
 use anchor::*;
+use bivariate::*;
+pub(super) use bivariate::{class_orders, order_settles};
 use chart::*;
 use colorbar::*;
 use egui::{Color32, Ui, vec2};
@@ -119,6 +122,8 @@ pub(super) fn field_change(field: &Field, current: &str, text: String, place: Op
         },
         // An emptied unit label gives the unit's abbreviation back.
         Field::Own("unitLabel") if text.is_empty() => json!({"unitLabel": Value::Null}),
+        // A bivariate key's order box is a list.
+        Field::Own(key @ ("xClasses" | "yClasses")) => json!({*key: order_named(&text)}),
         Field::Own(key) => json!({*key: text}),
         Field::Label { layer, class: None } => json!({"labels": {&**layer: text}}),
         Field::Label { layer, class: Some(class) } => json!({"classLabels": {&**layer: {&**class: text}}}),
@@ -240,11 +245,10 @@ pub(super) fn outline_rows(
 ) {
     egui::Grid::new(grid).num_columns(2).show(ui, |ui| {
         ui.label(tl!("Color"));
-        let mut c = crate::theme::c32(line.color);
-        let resp = crate::widgets::color_button(ui, &mut c);
-        if resp.changed() {
+        let (resp, picked) = crate::widgets::rgba_button(ui, line.color);
+        if let Some(c) = picked {
             crate::widgets::one_step_per_press(app, &resp);
-            update(app, json!({line.key: {"color": crate::theme::rgba(c).hex()}}));
+            update(app, json!({line.key: {"color": c.hex()}}));
         }
         ui.end_row();
         let input_label = ui.label(tl!("Line width"));
@@ -414,6 +418,7 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                     ElementKind::Text { .. } => text_rows(app, ui, &e, &update),
                     ElementKind::Legend { .. } => legend_property_rows(app, ui, li, &e, &update),
                     ElementKind::Colorbar { .. } => colorbar_rows(app, ui, layout, li, &e, &update),
+                    ElementKind::Bivariate(_) => bivariate_rows(app, ui, layout, li, &e, &update),
                     ElementKind::MapFrame { .. } => frame_rows(app, ui, li, &e, &update),
                     ElementKind::NorthArrow { .. } => north_arrow_rows(app, ui, &e, &update),
                     ElementKind::Picture { .. } => picture_rows(app, ui, li, &e, &update),
@@ -424,8 +429,8 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                     ElementKind::Line { .. } => line_rows(app, ui, li, &e, &update),
                     _ => {}
                 }
-                // A legend's, colorbar's, table's or chart's ink (#2257), on and off as a background
-                // is: off is the default dark grey, which isn't the same as a dark grey ink (a table
+                // A legend's, colorbar's, table's, chart's or bivariate key's ink (#2257), on and off
+                // as a background is: off is the default dark grey, which isn't the same as a dark grey ink (a table
                 // keeps its white cells only without one). Turned on, it starts white over a dark
                 // colour and dark grey otherwise (`first_ink`), so its text never disappears.
                 if e.kind.takes_ink() {
@@ -439,11 +444,10 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                             update(app, json!({"color": ink}));
                         }
                         let Some(current) = ink else { return };
-                        let mut c = crate::theme::c32(current);
-                        let resp = crate::widgets::color_button(ui, &mut c);
-                        if resp.changed() {
+                        let (resp, picked) = crate::widgets::rgba_button(ui, current);
+                        if let Some(c) = picked {
                             crate::widgets::one_step_per_press(app, &resp);
-                            update(app, json!({"color": crate::theme::rgba(c).hex()}));
+                            update(app, json!({"color": c.hex()}));
                         }
                     });
                     ui.end_row();
@@ -470,11 +474,10 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                 |ui| {
                     for (label, key, current) in [("Fill", "fill", b.fill), ("Outline", "outline", b.outline)] {
                         ui.label(tl!(label));
-                        let mut c = crate::theme::c32(current);
-                        let resp = crate::widgets::color_button(ui, &mut c);
-                        if resp.changed() {
+                        let (resp, picked) = crate::widgets::rgba_button(ui, current);
+                        if let Some(c) = picked {
                             crate::widgets::one_step_per_press(app, &resp);
-                            update(app, json!({"background": {key: crate::theme::rgba(c).hex()}}));
+                            update(app, json!({"background": {key: c.hex()}}));
                         }
                         ui.end_row();
                     }

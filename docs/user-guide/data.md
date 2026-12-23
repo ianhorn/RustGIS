@@ -29,7 +29,7 @@ Formats](data-formats.md).
 | GRIB editions 1 and 2, simple packing, GRIB2's complex packing and its CCSDS packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
 | Arc/Info binary grids (a folder with `hdr.adf`; integer cells, by path) | Yes (desktop, command line and Python) | No |
-| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address) | By address (the same download path; not yet tried in a browser) |
+| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address, where `layer.addUrl` with `"bbox"` fetches only the data file's rows that hold the box, by range) | By address (the same download path; not yet tried in a browser) |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | Through GDAL: JPEG 2000, ERDAS Imagine, NetCDF, HDF, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
@@ -48,7 +48,8 @@ database or a file read through GDAL) asks which to add when it is picked, dropp
 double-clicked in the Browser: **Choose Layers** lists them, all ticked, with **Select All**,
 **Select None** and a filter for a long list. Turn **Ask Which Layers to Add** off in the Add Data
 menu to add every layer, as before. Scripts pick one with `layer.addData`'s `"layer"`;
-`info.fileLayers` lists them.
+`info.fileLayers` lists them. A File Geodatabase added whole (everything ticked) puts the layers
+of each feature dataset in a group named after it.
 A DXF drawing opens **Import DXF** when it is picked, dropped or double-clicked: it asks for the
 coordinate system the drawing's coordinates are in (the map's, to start with; blank keeps them as
 they are) and whether its blocks (图块) are drawn. Drawings dropped together ask one after the
@@ -60,9 +61,10 @@ You can also put each set in a separate folder.
 
 A KML, KMZ, GPX, OpenStreetMap, DXF, LandXML or GeoRSS file, a zip of Shapefiles or a File
 Geodatabase that RustGIS reads itself, with layers of several geometry types, adds its polygons
-first and its points last, so its points are drawn on top, and a KML's ground overlays go under
-them. A name given goes to the first map layer added, the bottom one (a standalone table only gets
-it when the file has no map layer). A GeoPackage adds its tables in name order, and a file read
+first and its points last, so its points are drawn on top (in a geodatabase with feature
+datasets, within each dataset), and a KML's ground overlays go under them. A name given goes to the
+first map layer added, the bottom one (a standalone table only gets it when the file has no map
+layer). A GeoPackage adds its tables in name order, and a file read
 through GDAL keeps its layers in the file's order and orders only the types within each layer.
 GeoPackage attribute-only tables are not supported. Adding a whole file reports their count in one
 notice. Tile and other unsupported GeoPackage contents are also counted by type. The omission counts
@@ -551,10 +553,12 @@ uses TLS but doesn't check the server's certificate. On networks you don't trust
 web's roots. `disable` turns TLS off. The connection is a libpq connection string
 (`host=localhost port=5432 dbname=gis user=postgres`) or a `postgresql://user@host/dbname`
 address; what it leaves out comes from `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`, as with
-libpq. **List Tables** (`info.databaseTables`) shows the tables and views with a geometry or
-geography column, and every one of them becomes a layer unless one is chosen (`table`,
-`schema.table`, or `table:column` for one of several geometry columns). The connection is read
-only.
+libpq. Multiple hosts can be listed and optionally ordered with `load_balance_hosts=random`, and
+an explicit `password` in the connection string takes precedence over `PGPASSWORD` and the
+password file (matched per host), as in libpq. **List Tables** (`info.databaseTables`) shows the
+tables and views with a geometry or geography column, and every one of them becomes a layer unless
+one is chosen (`table`, `schema.table`, or `table:column` for one of several geometry columns).
+The connection is read only.
 
 A table of more than 100,000 rows (or any, with `"stream": true`) is read in place a view at a
 time, like a large GeoParquet: the view's box is matched against the column's spatial index, and
@@ -1101,7 +1105,7 @@ it geocodes, and plugins need the network permission.
 ## Read an area from a web file
 
 In **Home › Add › Add Data › From URL…**, enter the address of an indexed FlatGeobuf or a
-GeoParquet with a bbox covering. To load an ordinary vector layer for analysis or editing,
+GeoParquet with a bbox covering or row-group statistics that give each group's box (GeoParquet 2.0). To load an ordinary vector layer for analysis or editing,
 fill in **Area** with four comma-separated coordinates in the file's coordinate system.
 RustGIS fetches byte ranges from the server and keeps whole features whose bounds touch the box.
 Use a smaller box if the read exceeds its feature or memory limit. If the server cannot serve
@@ -1877,6 +1881,16 @@ spectral profiles and the tools that read its file all give the values in physic
 window of one (`"bbox"`) is scaled as well. A raster from a web service (Add Service Layer: a
 GeoTIFF answer or a WCS coverage) and a raster a geoprocessing tool, a GeoLibre tool or a plugin
 makes are scaled in the same way; `"scaled": false` on `service.add` keeps a service's stored values.
+On a raster layer already added, **Show Stored Values** and **Show Physical Units** (its menu, the
+Source tab of its properties, or the `raster.scaled` command) read it again the other way, and Undo
+switches back. The style's ranges, classes, mask and Z factor are not converted. Switching is refused
+when the source, read again, gives no scale or offset or, for a file kept in the project, a different
+one: an upload or zip member whose scale came from its sidecar, or a scaled window of a cloud-optimised GeoTIFF added with a `"bbox"`,
+which the project keeps already scaled. It is refused too when the file no longer has the bands the
+style draws, or the map can no longer show it (a local engineering drawing and a place on the globe
+never share a map), and in the web app for a raster read from its address as the map draws (a tiled
+file read in place, or one behind a sign-in or on S3), which can't be checked before it is replaced.
+A GeoPackage coverage's scale and offset are always applied.
 A dated series and a data cube's file, drawn as tile layers, keep their stored values and say so,
 unless `"scaled": true` on Add Data or `layer.addUrl` asks for physical units: the map then draws
 their values scaled, and their stretch and a `range` given with it are in those units. Tile layers
@@ -2431,8 +2445,8 @@ itself, and so does another Symbology type. To put tones back on a relief with a
 color left out or `null` is its default, and a new object replaces the whole. Left out, the layer's tones
 are kept. A relief preset keeps them, and applied to a layer with a color ramp, which a preset leaves as
 it is, the tones are left out and that is said (`dropped.relief-color`). A file that sets tones beside a ramp or a light color is
-repaired as it opens (the tones are taken off, said as `changed.repaired`). A color ramp or a light color given with `"tones": null` to a toned relief takes the tones off, `layer.ramp` and another Symbology type do so without it, and tones given to a relief with a ramp take the ramp off; each is said as `dropped.relief-color`. A project that sets tones needs
-`shaded-relief-tones`. The Shaded Relief panel has no buttons for them yet.
+repaired as it opens (the tones are taken off, said as `changed.repaired`). A color ramp or a light color given with `"tones": null` to a toned relief takes the tones off, `layer.ramp` and another Symbology type do so without it, and tones given to a relief with a ramp or colored light take them off; each is said as `dropped.relief-color`. A project that sets tones needs
+`shaded-relief-tones`. In the Shaded Relief panel, **Tones** turns them on, with a color for the shadow, the flat ground and the highlight, and takes a color ramp or a colored light off when it does; unchecked, it takes the tones off.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its
@@ -2634,8 +2648,8 @@ the styles without what they use. Other style files are written as before.
 Packages are zip files. Project and map packages can newly embed a combined 512 MiB of linked
 raster files on the desktop (128 MiB in the web app); a raster that doesn't fit stays linked.
 Already embedded uploads are retained. Local streamed vector files, databases and web layers
-stay linked to their sources. A mobile map package keeps only the visible layers and simplifies their
-geometry, for phones and tablets; what simplifying changes or leaves alone (a latitude past a pole
+stay linked to their sources. A mobile map package keeps only the visible layers (and, still hidden,
+the layers that mask them) and simplifies their geometry, for phones and tablets; what simplifying changes or leaves alone (a latitude past a pole
 taken as the pole, a one-vertex line part left out, a feature left as it was or too intricate to
 simplify whole) is said, as Simplify says it. Styles can also be imported from the layers of a
 layer file, map file or project. Data › Layer Templates adds empty layers with ready-made schemas

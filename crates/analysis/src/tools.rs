@@ -9,6 +9,7 @@ mod contour;
 mod dissolve_lines;
 mod flowpath;
 mod geometry;
+mod hot_spot;
 mod lidar;
 mod network_analysis;
 mod repair_geometry;
@@ -1023,6 +1024,48 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: pivot_table,
+    },
+    ToolSpec {
+        id: "getisOrdGiStar",
+        name: "Hot Spot Analysis (Getis-Ord Gi*)",
+        toolbox: "Analysis › Statistics",
+        summary: "Finds where high or low values of a field cluster among points: a z-score, p-value and hot or cold spot bin for each point, from the point and its nearest neighbors.",
+        params: &[
+            P {
+                name: "input",
+                label: "Input Features",
+                kind: K::Layer,
+                required: true,
+                default: "",
+                help: "The point layer to analyze. Selected points only when there is a selection; points with no value or no single location are kept with empty results and reported.",
+            },
+            P {
+                name: "field",
+                label: "Value Field",
+                kind: K::NumericField,
+                required: true,
+                default: "",
+                help: "The numeric field whose clustering is measured. It must not be the same for every point.",
+            },
+            P {
+                name: "neighbors",
+                label: "Neighbors",
+                kind: K::Number,
+                required: false,
+                default: "8",
+                help: "A whole number of nearest points each point is compared with, besides itself. The layer needs at least two more points than this.",
+            },
+            P {
+                name: "fdr",
+                label: "Correct for Multiple Testing (FDR)",
+                kind: K::Bool,
+                required: false,
+                default: "true",
+                help: "On: the bins (gi_bin) use Benjamini-Hochberg-adjusted p-values, which keeps few false hot spots among many points. Off: they use the raw p-values. gi_p is always the raw two-sided p-value.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
+        ],
+        run: hot_spot::run,
     },
     ToolSpec {
         id: "tabulateIntersection",
@@ -7921,9 +7964,19 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         OutputLayer::Raster { file_name: format!("{name}.tif"), name: name.clone(), bytes: pred_bytes },
         OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
     ];
+    let mut raster_lost = raster_losses(&r);
     // Each point predicted from the others (#4523): a row each, and ArcGIS's summary.
     let cross = if validate {
-        let rows = crate::kriging::cross_validate(&pts, &params, neighbours, geographic)?;
+        let (rows, unsolved) = crate::kriging::cross_validate_counting(&pts, &params, neighbours, geographic)?;
+        if unsolved > 0 {
+            // In the cells' loss when there is one, so a run says it once.
+            let code = rustgis_data::loss::LossCode::ApproximatedKrigingFallback;
+            let which = format!("{name}_cv: {unsolved} of {} point(s)", rows.len());
+            match raster_lost.iter_mut().find(|l| l.code == code) {
+                Some(cells) => cells.text = format!("{}; {which} likewise", cells.text),
+                None => raster_lost.push(rustgis_data::loss::LossMessage { code, text: crate::kriging::unsolved_text(&which) }),
+            }
+        }
         let summary = crate::kriging::summarize(&rows);
         // With no point predicted with a variance, there is no standardized error to give.
         let standardized = |v: f64| if summary.standardized == 0 { "n/a".to_string() } else { figure(v) };
@@ -7972,7 +8025,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             .into_iter()
             .chain(beyond_note.map(projection_point_loss))
             .chain(note_loss(&crs_note))
-            .chain(raster_losses(&r))
+            .chain(raster_lost)
             .chain(cut_loss(extent_note))
             .collect(),
         output: Output::Layers(layers),
@@ -8254,13 +8307,13 @@ fn raster_crs_of(layer_crs: Option<Crs>, how: &str, name: &str, p: &Json, tool: 
             None => (Crs::LonLat, None),
         }),
         // Asked for: degrees, with what its definition says (a grid it names that isn't applied).
-        text if Crs::parse(text).is_ok_and(|c| c == Crs::LonLat) => Ok((
+        text if Crs::parse_typed(text).is_ok_and(|c| c == Crs::LonLat) => Ok((
             Crs::LonLat,
             rustgis_data::raster::wkt::typed_crs_note(text, Crs::LonLat)
                 .map(|note| note.prefixed(&format!("{tool}: its coordinate system"))),
         )),
         text => {
-            let (crs, note) = projected_crs(text).map_err(|e| match Crs::parse(text) {
+            let (crs, note) = projected_crs(text).map_err(|e| match Crs::parse_typed(text) {
                 Ok(c) if c.is_geographic() => format!("{e}; EPSG:4326 makes it in degrees"),
                 _ => e,
             })?;
@@ -10699,12 +10752,21 @@ const MAX_PIVOT_CELLS: usize = 10_000_000;
 /// field's name and any suffix that tells two names apart.
 const MAX_PIVOT_NAME: usize = 64;
 
-/// The fields of its layer parameter `param` that a run of `tool` with `params` reads, by their
-/// places in `schema` (that layer's fields, no rows needed), in ascending order, when it reads
-/// nothing else of that layer: no geometry and no other field. A layer read in place is then read
-/// for those fields alone. `None` for a tool that reads more, or parameters it would refuse, which
-/// the whole read then reports as before. The fields are found as the tool finds them.
-pub fn fields_read(tool: &str, param: &str, schema: &Dataset, params: &Json) -> Option<Vec<usize>> {
+/// Which fields of a layer a tool reads when it needs none of its geometry ([`fields_read`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldsRead {
+    /// Only the fields at these places in the layer's schema, in ascending order.
+    Selected(Vec<usize>),
+    /// Every field the layer's source currently has (sized from the source header, not only the
+    /// layer's saved fields).
+    All,
+}
+
+/// The fields of its layer parameter `param` that a run of `tool` with `params` reads, when it
+/// reads nothing else of that layer: no geometry and no other field. A layer read in place is then
+/// read for those fields alone. `None` for a tool that reads more, or parameters it would refuse,
+/// which the whole read then reports as before. The fields are found as the tool finds them.
+pub fn fields_read(tool: &str, param: &str, schema: &Dataset, params: &Json) -> Option<FieldsRead> {
     let mut keep = match (tool, param) {
         ("summaryStatistics", "input") => {
             let mut keep: Vec<usize> =
@@ -10724,16 +10786,21 @@ pub fn fields_read(tool: &str, param: &str, schema: &Dataset, params: &Json) -> 
             keep
         }
         // Join Field reads the key and the fields it transfers of its source, and nothing of its
-        // geometry. Without Transfer Fields it transfers them all, and a read of every field
-        // without geometry measured no faster than a whole read (slower in a GeoPackage, whose
-        // whole read runs on several threads): read whole then.
+        // geometry. Without Transfer Fields it transfers them all: every field the source has,
+        // still without the geometry, which a GeoPackage reads on several threads as its whole
+        // read is.
         ("joinField", "joinTable") => {
             let mut p = params.as_object()?.clone();
             normalize_join_field_params(&mut p);
             let p = Json::Object(p);
             let mut keep = vec![find_field_case_insensitive(schema, s(&p, "joinField")).ok()?];
-            for name in transfer_fields(&p).ok()?? {
-                keep.push(find_field_case_insensitive(schema, &name).ok()?);
+            match transfer_fields(&p).ok()? {
+                Some(names) => {
+                    for name in names {
+                        keep.push(find_field_case_insensitive(schema, &name).ok()?);
+                    }
+                }
+                None => return Some(FieldsRead::All),
             }
             keep
         }
@@ -10751,7 +10818,7 @@ pub fn fields_read(tool: &str, param: &str, schema: &Dataset, params: &Json) -> 
     };
     keep.sort_unstable();
     keep.dedup();
-    (!keep.is_empty()).then_some(keep)
+    (!keep.is_empty()).then_some(FieldsRead::Selected(keep))
 }
 
 /// Pivot Table: a row for each combination of the row fields' values (one row without them), then
@@ -11543,6 +11610,15 @@ impl JoinMatch {
     }
 }
 
+/// Whether `a` contains `b`, by geo's `Contains` except for a multipoint in polygons
+/// ([`crate::multipoint::contains_points`]).
+fn geo_contains(a: &geo::Geometry<f64>, b: &geo::Geometry<f64>) -> bool {
+    match (a, b) {
+        (geo::Geometry::MultiPolygon(polygons), geo::Geometry::MultiPoint(points)) => crate::multipoint::contains_points(polygons, points),
+        _ => Contains::contains(a, b),
+    }
+}
+
 /// Whether two features satisfy a spatial predicate (`Intersects`, `Contains`, or `Within`),
 /// given their extents, plane geometries, and reached poles. Shared by Spatial Join and Select
 /// Layer By Location so both tools agree.
@@ -11556,8 +11632,8 @@ fn spatial_match(
     j_poles: (bool, bool),
 ) -> bool {
     match mode {
-        JoinMatch::Contains => extent_contains(t_ext, j_ext) && Contains::contains(t_geo, j_geo),
-        JoinMatch::Within => extent_contains(j_ext, t_ext) && Contains::contains(j_geo, t_geo),
+        JoinMatch::Contains => extent_contains(t_ext, j_ext) && geo_contains(t_geo, j_geo),
+        JoinMatch::Within => extent_contains(j_ext, t_ext) && geo_contains(j_geo, t_geo),
         _ => meet_at_a_pole(t_poles, j_poles) || (t_ext.intersects(j_ext) && t_geo.intersects(j_geo)),
     }
 }
@@ -18689,6 +18765,34 @@ mod tests {
         );
     }
 
+    /// Cells and cross-validated points that couldn't be kriged are said in one coded loss, counted
+    /// apart, whichever of the two there are; a run that solves them all has none (#2008).
+    #[test]
+    fn kriging_says_what_took_inverse_distance_weighting() {
+        let mut posts = Dataset::new("posts", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for i in 0..16 {
+            let (x, y) = (f64::from(i / 4), f64::from(i % 4));
+            posts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float(x * x)]);
+        }
+        let m = Map(HashMap::from([("posts".to_string(), posts)]));
+        let run = |range: f64, extent: &str, cell: f64, validate: bool| {
+            let p = serde_json::json!({
+                "input": "posts", "field": "v", "model": "Gaussian", "nugget": 0, "sill": 1, "range": range, "neighbours": 16,
+                "extent": extent, "pixelSize": cell, "crossValidation": validate, "output": "k"
+            });
+            crate::run("kriging", &m, &p).unwrap_or_else(|e| panic!("{e}")).losses.into_iter().map(|l| (l.code, l.text)).collect::<Vec<_>>()
+        };
+        let why = "could not be kriged, as their kriging equations could not be solved: each takes the inverse distance weighting of its nearest points instead, with the sill as its variance";
+        let said = |text: String| vec![(rustgis_data::loss::LossCode::ApproximatedKrigingFallback, text)];
+        let cells = format!("k and k_variance: 144 of 144 cell(s) {why}");
+        assert_eq!(run(80.0, "0,0,3,3", 0.25, false), said(cells.clone()));
+        assert_eq!(run(80.0, "0,0,3,3", 0.25, true), said(format!("{cells}; k_cv: 16 of 16 point(s) likewise")));
+        // Every cell on a point takes its value, so only the cross-validation has any.
+        assert_eq!(run(80.0, "-0.5,-0.5,3.5,3.5", 1.0, true), said(format!("k_cv: 16 of 16 point(s) {why}")));
+        assert_eq!(run(80.0, "-0.5,-0.5,3.5,3.5", 1.0, false), []);
+        assert_eq!(run(10.0, "0,0,3,3", 0.25, true), []);
+    }
+
     #[test]
     fn kriging_interpolation_writes_prediction_and_variance_rasters() {
         let m = inputs();
@@ -19661,7 +19765,11 @@ mod tests {
             for p in &junk {
                 // A panic is caught and becomes this error, which would pass unnoticed.
                 let r = crate::run(t.id, &m, p);
-                assert!(!matches!(&r, Err(e) if e.contains("failed unexpectedly")), "{} panicked on {p}", t.id);
+                assert!(
+                    !matches!(&r, Err(e) if e.contains("failed unexpectedly")),
+                    "{} panicked on {p}. Handle the malformed parameters without panicking and add a regression test",
+                    t.id
+                );
             }
         }
     }
@@ -24249,6 +24357,50 @@ mod tests {
             serde_json::json!({"input": "pts", "select": "stops", "relationship": "Intersects", "distance": -1, "mode": "remove"});
         let e = crate::run("selectByLocation", &m, &negative).err().unwrap_or_default();
         assert!(e.contains("can't be negative"), "{e}");
+    }
+
+    /// A multipoint in a polygon's hole is outside it however the hole is wound: geo's indexed
+    /// multipolygon lookup counted one in a hole wound the same way as the exterior ring as inside.
+    #[test]
+    fn a_multipoint_in_a_hole_is_not_contained_however_the_hole_is_wound() {
+        let ring = |pts: &[(f64, f64)]| -> Vec<Coord> { pts.iter().map(|&(x, y)| Coord::new(x, y)).collect() };
+        let shell = |x: f64| ring(&[(x, 0.0), (x + 6.0, 0.0), (x + 6.0, 6.0), (x, 6.0), (x, 0.0)]);
+        let mut polys = Dataset::new("polys", GeometryType::Polygon, vec![]);
+        // Row 0: the hole wound against the exterior ring. Row 1: wound the same way.
+        polys.push(
+            Some(Geometry::Polygon(vec![vec![shell(0.0), ring(&[(2.0, 2.0), (2.0, 4.0), (4.0, 4.0), (4.0, 2.0), (2.0, 2.0)])]])),
+            vec![],
+        );
+        polys.push(
+            Some(Geometry::Polygon(vec![vec![shell(10.0), ring(&[(12.0, 2.0), (14.0, 2.0), (14.0, 4.0), (12.0, 4.0), (12.0, 2.0)])]])),
+            vec![],
+        );
+        // Row 2: same-wound hole whose only multipoint lies inside the hole, so Contains excludes it.
+        polys.push(
+            Some(Geometry::Polygon(vec![vec![shell(20.0), ring(&[(22.0, 2.0), (24.0, 2.0), (24.0, 4.0), (22.0, 4.0), (22.0, 2.0)])]])),
+            vec![],
+        );
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+        // Rows 0 and 1: in the first and second polygons' holes. Rows 2 and 3: in those polygons, with a
+        // point on the hole's edge.
+        pts.push(Some(Geometry::MultiPoint(ring(&[(3.0, 3.0)]))), vec![]);
+        pts.push(Some(Geometry::MultiPoint(ring(&[(13.0, 3.0)]))), vec![]);
+        pts.push(Some(Geometry::MultiPoint(ring(&[(1.0, 1.0), (2.0, 3.0)]))), vec![]);
+        pts.push(Some(Geometry::MultiPoint(ring(&[(11.0, 1.0), (12.0, 3.0)]))), vec![]);
+        // Row 4: one point in the second polygon and one in its hole.
+        pts.push(Some(Geometry::MultiPoint(ring(&[(11.0, 1.0), (13.0, 3.0)]))), vec![]);
+        // Row 5: in the third polygon's same-wound hole only.
+        pts.push(Some(Geometry::MultiPoint(ring(&[(23.0, 3.0)]))), vec![]);
+        let m = Map(HashMap::from([("polys".to_string(), polys), ("pts".to_string(), pts)]));
+        let select = |p: serde_json::Value| -> Vec<usize> {
+            match crate::run("selectByLocation", &m, &p).unwrap_or_else(|e| panic!("{p}: {e}")).output {
+                Output::Selection { rows, .. } => rows,
+                _ => panic!("expected selection"),
+            }
+        };
+        assert_eq!(select(serde_json::json!({"input": "pts", "select": "polys", "relationship": "Within"})), vec![2, 3]);
+        assert_eq!(select(serde_json::json!({"input": "polys", "select": "pts", "relationship": "Contains"})), vec![0, 1]);
+        assert_eq!(select(serde_json::json!({"input": "pts", "select": "polys", "relationship": "Intersects"})), vec![2, 3, 4]);
     }
 
     #[test]

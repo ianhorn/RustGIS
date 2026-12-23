@@ -34,7 +34,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     under Landscape): a frame and margin, the title and subtitle,
     the map, and a footer of two boxed columns (sources, and the cartographic reference; one
     with nothing in it is left out, the other taking the width) with a note and the authorship
-    under them. When the legend sits at the right of the map (its right edge in the frame's
+    under them. Without an explicit `"sources"` list, a sheet fills Sources with the distinct
+    credits of the visible layers (tile basemap and overlay attributions last) and warns about any
+    visible layer that has no credit (or whose tile metadata isn't read yet); pass `"sources": []`
+    to leave Sources empty. When the legend sits at the right of the map (its right edge in the frame's
     right tenth), starting between 45 % and 70 % of the frame's width, the right column starts
     where the legend does, unless its texts would then need a taller box. Text sizes follow the
     sheet's short side: an A3's are 1.41 times an A4's, an A0's four times. So do the legend's
@@ -587,7 +590,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   zone's. From a command: `layout.update={"element":1,"grid":{"type":"measured","mgrs":true}}`. A
   project with MGRS labels on a graticule or naming another system (a hand-edited file) opens with
   them off, and says so.
-- **Map surrounds**: north arrow, scale bar, legend, colorbar, table frame (a layer's attribute table) and
+- **Map surrounds**: north arrow, scale bar, legend, colorbar, bivariate key, table frame (a layer's attribute table) and
   chart frame (a bar chart of a numeric field), plus a neatline or backdrop. A north arrow's
   properties pick its **Style** (classic arrow, compass rose, triangle or star) and its **Fill**
   and **Outline** colours (`"style":"compass","fill":"#B91C1C"`), and the **Font** of its N
@@ -694,6 +697,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     symbol as the map. It follows the frame's definition query and display filters; with
     **All classes**, it lists the symbol even when unused. It is off by default, including in
     older saved layouts. It changes only the legend; other renderer kinds keep their entries.
+  - **Heat maps**: a point layer drawn as a [heat map](cartography.md#layer-effects) is listed
+    under its name with a colour bar of its ramp, the high end at the top, in place of its symbol,
+    classes, sizes and diagram categories, which the map doesn't draw. The bar is labelled High and
+    Low, or with the fixed maximum and 0. The name stays with **Layer names** off. `labels` renames
+    the layer and `exclude` leaves it out; it has no classes for `classLabels` or `hiddenClasses`,
+    and takes no patch (`null` or `{}` still takes away one kept from before). `patchWidth` sizes the
+    bar's width; `patchHeight` doesn't change it.
   - **Rasters drawn by classes** (Colormap, Unique Values, Classify) are listed under their name
     with the rows the Layers pane shows for them: a swatch of each class's colour and its label,
     the class name in the file when it has one, else the value or the range. The legend lists the
@@ -717,7 +727,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"hiddenClasses"`, `"patches"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"wrapWidth"`, `"font"`, `"fallback"`, `"titleBold"`, `"layerNameBold"`,
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"hiddenClasses"`, `"headings"`, `"classDetails"`, `"patches"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"wrapWidth"`, `"font"`, `"fallback"`, `"titleBold"`, `"layerNameBold"`,
     `"labelBold"`, `"titleSizeFactor"`, `"layerNameSizeFactor"` or `"labelSizeFactor"` (each of these six
     also when it is `null`), and,
     in columns, at a text size of its own or with a fit, when its box, the order of its layers or
@@ -821,7 +831,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     **Fit** don't change. Turned off, the colour and width are kept. PDF and SVG keep it as vector.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
-    beside its swatch, since that is what labels it; classes that carry no label of their own
+    beside its swatch, since that is what labels it, and a heat map keeps its name over its colour
+    bar; classes that carry no label of their own
     (some raster classes) are then drawn as bare swatches.
     With the names off, a layer's classes start at their column's left edge, in line with those
     layers: each class row takes one indent (about 1.6 mm at the default text size) less room across, so
@@ -872,6 +883,57 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     layer leaves out what the legend leaves out for that name. If the layer's label for a class
     changes later, the legend lists that class again. A project or layout file with such a legend lists it in its
     `requires`.
+  - **Headings** (`"headings"`): a list of headings, each starting a block of the layers and classes
+    it names, as a geological sheet groups its units by age:
+    `layout.update {"element": 3, "headings": [{"text": "Cenozoic", "classes": {"Geology": ["Q", "N"]}}, {"text": "Mesozoic", "layers": ["Intrusions"]}]}`.
+    A class is named as in `"hiddenClasses"`, by the label the layer shows for it, and goes under
+    the heading that names it rather than the one naming its layer; a layer's name is drawn over its
+    classes in each block that holds some. A point layer's nested sizes (`"sizes": "nested"`) make
+    one row, which stays together under the first heading that names one of them; a size named
+    under another heading is said as not shown. Within a block the rows keep the map's order, and what no
+    heading names stays first, before the first heading. A heading is bold and a little larger than
+    a layer's name (10.5 points at the default text size), in the layer names' colour, weight and
+    size factor. Blocks are laid in the legend's columns as rows are: a block isn't split across
+    columns unless it is taller than one. At most 100 headings of 200 characters each, naming 1000
+    layers and classes in all; a blank or longer text, a heading that names nothing, a layer the
+    map hasn't, a class its layer doesn't list, or a layer or class named twice is refused, and so
+    are headings beside `"oneRow"` or `"columnBreaks"`. A name the legend's headings hold already
+    is kept even once it no longer matches (its class gone with a change of the layer's style, or
+    its layer not in the map the frame now shows), so the rest can still be edited. When the legend is added,
+    or given what changes what it lists (`"headings"`, `"exclude"`, `"hiddenClasses"`,
+    `"allClasses"`, `"hideOther"`, `"showNoData"`, `"sizes"`) or what its fit is checked for, what a
+    heading names that the legend doesn't show under it (a layer left out, a class hidden or not
+    drawn in the frame; all of it when the frame shows no map of the project) is said; a move, a
+    change of its look or a later change to the map alone says nothing, and a heading with nothing
+    under it isn't drawn. `[]` takes them off; the Format pane lists
+    them, with their names on hover, and takes one off with **Remove**; while a legend has
+    headings, **One row** and the column marks are off. They follow a renamed layer as its class
+    labels do: renamed onto the name of another layer, or one a heading names already, its places
+    under headings are dropped, which is said; a heading left naming nothing, by a rename or a
+    layer removed, is taken off, which is said too. A project or layout file with such a legend
+    lists it in its `requires`; one whose heading names nothing, or a layer or class twice, is
+    brought into range on opening.
+  - **Class titles** (`"classDetails"`, set by commands): a title the legend writes for a class, in
+    bold by default (or regular when `"labelBold"` is `false`) in place of its label, as the sheets
+    of geological and soil maps do:
+    `layout.update {"element": 3, "classDetails": {"Geology": {"Qa": {"title": "Alluvium"}}}}`. A
+    class is named as in `"classLabels"`, by the label the layer shows for it. The title takes the
+    label's place, so a class can't have one and a text in `"classLabels"` too: the second is
+    refused, in the class's label box of the Format pane as well, saying how to take off the first
+    (if a file gives a class both, the title is drawn and the skipped `"classLabels"` text is said
+    when the legend is drawn).
+    `"showCounts"` still writes the count after a title. A class with no title keeps its row as it
+    was, and a hidden one shows none. At most 200 characters a title, for 1000 classes; more is
+    refused, and so is a layer the map hasn't or a class its layer doesn't list. `null` or `{}`
+    takes off all a class has (a blank or `null` `"title"` takes off the title alone, keeping a
+    file's code and text), a layer's `null` or `{}` all of its classes', and `{}` the whole
+    legend's. Sizes drawn one inside another (`"sizes": "nested"`) keep their labels, which is said
+    when the legend is drawn. Titles follow a renamed layer as its class labels do; when a class's
+    own label changes, its title waits for it under the old one, as its class label does. A project
+    or layout file with such a legend lists it in its `requires`, and longer titles (past 200
+    characters), codes (past 20) and texts (past 1000) in one are cut on opening, and said. A code
+    or a text a file gives a class (`code`, `text`) is kept and not drawn, which is said on opening
+    it and when the legend is drawn.
   - **Patches** (`"patches"`, or the colour button beside a class in the Layers section): a patch
     of the legend's own for a layer or a class, drawn in place of its symbol's colours while the map
     keeps the symbol, a white outline on white paper say:
@@ -1030,6 +1092,38 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   picked. From a command:
   `layout.addElement={"kind":"colorbar","layer":"DEM","title":"Elevation (m)","orientation":"vertical","ticks":3,"textSize":12,"decimals":1}`.
   For a Graduated Colors layer: `layout.addElement={"kind":"colorbar","layer":"Countries","title":"Population"}`.
+- **Bivariate Key**: the key of a map coloured by two variables at once, as a square
+  grid of the layer's class colours: the classes of the first variable grow to the right, those of
+  the second upward, with an arrow along each side. The layer is a vector layer drawn by
+  **Unique Values**, by a field or by an expression, each class value naming its class of both
+  variables, the horizontal one first, joined by one mark: `1-1` to `3-3`, `Low|High` or
+  `0-10_High`; 2 to 6 classes each. Where more than one mark could join them, the key takes the one
+  that leaves the fewest cells empty, and of those that leave as few the first of `|`, `;`, `/`, `\`,
+  `:`, `_`, `-`, `–`, `,`, `+` and `&`, then a space and `.`. An expression that classes two fields is
+  `case when income < 20 then '1' when income < 50 then '2' else '3' end || '-' || case when forest < 0.3 then '1' when forest < 0.6 then '2' else '3' end`.
+  A layer that doesn't fit, one drawn with stacked strokes or fills or with image markers, or one
+  whose colours an expression sets (`layer.symbolBy`), is refused, saying why.
+  Its properties pick the **Layer** (to start with, the top visible one that fits, other than one
+  whose values split only at a space or a decimal point), the **X title** and **Y title** (none to
+  start with; a long one is broken to up to three lines along its axis), the **X classes** and
+  **Y classes** in order, low to high, the **Text size** and the **Ink**. Without an order given,
+  classes that are numbers go by value, and words in the order of the layer's class list, which goes
+  by the legend labels given to classes too: `High, Low, Medium`, unless reordered there. A notice
+  says that order. The boxes part the classes at commas: a class with a comma in its name is put in
+  order by a command, in `"xClasses"` or `"yClasses"`. Another layer whose classes an order doesn't
+  name drops that order, which a notice says. **Shares** writes in each cell its share of the
+  features in the key's classes, in black or white, whichever stands out, adding up to 100%: those
+  a legend's **Feature counts** count, wherever the frame looks. A layer whose features they don't
+  count (read from a database, over the web or a view at a time, or in Unique Values by an
+  expression over too many features and classes) has no shares, which a notice says.
+  The key follows the layer's colours. A combination that no class has, or whose class is switched
+  off, is an empty outlined cell, and a class of missing values (`<Null>`) has no cell: a notice
+  says so, as an export does. When the layer is removed, or drawn another way so that it no longer
+  fits, the key is an empty placeholder, which an export says, until it is put back or another one
+  is picked. Titles or shares without the room to be written whole are said with the page's cut-off
+  texts.
+  From a command:
+  `layout.addElement={"kind":"bivariate","layer":"Municipalities","xTitle":"Income","yTitle":"Forest cover","xClasses":["Low","Medium","High"],"shares":true}`.
 - **Shapes**: **Rectangle**, **Circle**, **Ellipse** and **Line** add a shape in the middle of
   the page, to frame, highlight or divide parts of it. The Line menu starts a horizontal, vertical
   or diagonal line; turn it to any angle with its rotation handle or properties.
@@ -1352,8 +1446,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   colour is the page's, with the backgrounds, rectangles and ellipses under the element and its own
   background over it (a map or a picture there isn't read and hides what is under it). Turned off it
   is the dark grey again. A legend's title, layer names and class labels, a colorbar's title,
-  outline, ticks and labels, a table's text and a chart's title and labels take it; a chart's bars
-  and a colorbar's colours keep theirs. A table with an ink draws no white cells of its own, only
+  outline, ticks and labels, a bivariate key's titles, arrows and outlines, a table's text and a
+  chart's title and labels take it; a chart's bars and a colorbar's or a bivariate key's colours keep
+  theirs. A table with an ink draws no white cells of its own, only
   its header and every other row in a light tint of the ink, so it reads on whatever is behind it:
   give it a **Background** for a box. From a command:
   `layout.update={"element":5,"color":"#FFFFFF"}`, and `"color":null` for the default;
@@ -1522,6 +1617,37 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Stack by** are hidden while it is one, and kept for its bars. From a command:
   `layout.addElement={"kind":"chart","layer":"solos","field":"km2","group":"grupo","form":"treemap","classes":true,"values":true,"percent":true}`,
   and `layout.update={"element":6,"form":"bars"}` for bars again.
+- **Range**: a chart drawn with `"form": "range"` (#5314) draws a row per bar, running across, or
+  with **Orientation** vertical a column per bar, standing up: a
+  line from its value to a second one, its `field2`'s, with a circle at the first end and a
+  diamond at the second, so the ends can be told apart without their colours (`endColors`, green
+  and orange by default; the line takes `barColor`, light grey by default). A key under the title
+  gives each end's mark and its field's name, or the names in `endNames` (`["March", "September"]`;
+  `""` keeps a field's name), one too wide for the chart cut short with "…", which a warning says.
+  Grouped, each field
+  takes the same statistic (a sum, mean, minimum or maximum; counting is refused, as it is the same
+  for both). The scale starts at the smallest value rounded down, not at zero, as a row's position
+  carries its value, and ends at the largest. `min` and `max`, any two numbers, set its ends by
+  hand, so two ranges given the same two share a scale; a row past either is drawn to that end,
+  which a warning counts. One given alone is used only where it leaves values on the scale (a
+  minimum below the largest, a maximum above the smallest), and a warning says when it isn't. With
+  **Values**, each row's smaller value is written left of its end and its larger right of its end
+  (in a column, under and over).
+  A row with only one of its two values is left out, and a warning counts it, as it counts features
+  with no number; grouped, a feature with no number in one field is left out of that field's
+  statistic only, and said so. A `field2` the layer no longer has draws it as bars, saying so:
+  with their stack, a title naming its one field, the bars' colour unless one is given, and the
+  Format pane's rows for bars.
+  **Format** shows a range only the rows it reads. A range has no Other row and doesn't read `other`, `mirror`,
+  `stack`, `classes` or `barOutline`, kept for its bars, which a notice names; taking the `field2`
+  of one that isn't grouped away draws it as bars again, saying so. Grouped without a second field,
+  a range draws each group's least and greatest value of its field, its ends named Minimum and
+  Maximum, whatever its statistic. `"order": "difference"` puts the row with the largest
+  difference between its two values first; bars kept in it go largest first. In **Format**, picking
+  Range in **Form** gives a chart that isn't grouped its layer's first other number as its **Second
+  field**, and rows set that field, the line's colour, each end's colour and name, and the
+  **Minimum** and **Maximum**. From a command:
+  `layout.addElement={"kind":"chart","layer":"biomas","field":"ndvi_mar","field2":"ndvi_set","label":"nome","form":"range","values":true}`.
 - **Pages still loading**: the Layout view does not wait for web tiles or cast shadows. It draws
   the page with what has arrived, with a busy mark in the view's corner while something is still
   on its way, then draws it again as the rest lands, less often the longer the page takes to

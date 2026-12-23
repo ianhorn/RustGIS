@@ -54,8 +54,10 @@ a table's selection or definition query yet.
 Click a column header to sort by it (a second click reverses the order, a third unsorts), click a row to select it (++ctrl++ or
 ++shift++ toggles it without clearing the other rows), and double-click a cell to change its value. **Selected only**
 keeps to the selected rows and **Filter rows…** keeps rows where any value contains the text typed,
-ignoring letter case. The toolbar opens Select By Attributes and zooms to, switches, clears or
-deletes the selection, adds or calculates a field, and calculates geometry attributes.
+ignoring letter case. While **Selected only** is on or **Filter rows…** has text, the toolbar says
+how many rows are shown (**3 of 24 rows shown**); if none are left, **No rows to show** appears under
+the column names. The toolbar opens Select By Attributes and zooms to, switches, clears or deletes
+the selection, adds or calculates a field, and calculates geometry attributes.
 The first column, **Feature ID**, shows each feature's identifier, not its current row position
 after sorting or filtering. It is not a dataset field: do not use it as a geoprocessing field name.
 
@@ -111,6 +113,13 @@ tooltip gives. Clear the alias and press Enter to show the field's name again. A
 renamed column is saved with the project and kept when Reload Data reads the layer again, and
 Undo takes the rename back. Scripts and the Assistant rename a column with `edit.fieldAlias`.
 
+**Delete Field** in the same menu removes the field and its values from the layer, with editing on
+or off. A notice says when labels, symbology, a diagram or attribute rules lose it. It is refused
+while the definition query, a display filter or the time slider uses the field. It is greyed on a
+layer read in place from its file (**Load All Features** first) and on a column that shares its
+name with an earlier one but for case. Undo brings it all back. The file or database table the
+layer came from keeps the field.
+
 **Statistics…** in the same menu shows the count, sum, mean, minimum, maximum and standard
 deviation of a number column in a small window, without making a table. With **Selected only** on
 it covers the selected rows, otherwise every row; the window says which. Rows the layer's
@@ -136,6 +145,8 @@ A text column's menu also has **Convert to Date** and **Convert to Date and Time
 (`edit.convertField`, `"type"`: `date` or `datetime`). A dialog lists only presets that read
 every non-empty value, with a few rows showing the result for each format. Choose a format and
 click **Convert**: `03/05/2026` means March 5 with **MM/DD/YYYY**, May 3 with **DD/MM/YYYY**.
+Formats that separate the year, month and day also read them without leading zeros, so
+**MM/DD/YYYY** reads `6/3/2021` too; formats without separators, such as **YYYYMMDD**, need both digits.
 No format is selected for you. Checking the column and converting run in the background on the
 desktop, with progress and **Cancel**. Changing the column while its dialog is open closes the
 dialog, so an old preview can't convert new text.
@@ -161,6 +172,15 @@ The dialog offers **M/D/YYYY h:MM:SS AM/PM** for text such as `6/23/2021 5:00:00
 ```json
 {"layer":"Permits","field":"issued","type":"datetime","format":"%-m/%-d/%Y %I:%M:%S %p"}
 ```
+
+To run a conversion from **Analyze › Script**, paste a complete command line such as:
+
+```text
+edit.convertField {"layer":"Permits","field":"issued","type":"date","format":"%-m/%-d/%Y"}
+```
+
+Put `"table"` in place of `"layer"` for a standalone table. The pattern `%-m/%-d/%Y`
+reads month first; use `%-d/%-m/%Y` for day first.
 
 `%y` requires `pivotYear`, the first year of a 100-year window (1 to 9900). For example,
 `"format":"%d/%m/%y","pivotYear":1926` maps `26` to 1926 and `25` to 2025. The dialog's
@@ -282,8 +302,8 @@ Line, Split Line At Vertices, Feature Envelope To Polygon, Unsplit Line, Feature
 Points, Check Geometry, Repair Geometry and Compare Repairs; the overlays Clip, Erase, Intersect, Identity, Union,
 Symmetrical Difference, Update, Split and Dissolve; Minimum Bounding Geometry (convex hull),
 Feature To Point and Summarize Within; Select Layer By Location and Spatial Join; Buffer,
-Simplify, Points Along Lines and Near; and IDW Interpolation, Kriging, Kernel Density, Zonal
-Statistics and Tabulate Area (the last five as said below). Their other vector inputs are converted
+Simplify, Points Along Lines and Near; Hot Spot Analysis (Getis-Ord Gi\*); and IDW Interpolation,
+Kriging, Kernel Density, Zonal Statistics and Tabulate Area (the last five as said below). Their other vector inputs are converted
 into that system for the run, and their new layers are kept in it, so the coordinates of what they
 copy stay exactly as they were. An overlay there takes each edge as straight in that system, not in
 Web Mercator as it does in longitude/latitude, so where an edge crosses another can differ from the
@@ -558,6 +578,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Summary Statistics | `summaryStatistics` | Analysis › Statistics |
 | Pivot Table | `pivotTable` | Analysis › Statistics |
 | Tabulate Intersection | `tabulateIntersection` | Analysis › Statistics |
+| Hot Spot Analysis (Getis-Ord Gi*) | `getisOrdGiStar` | Analysis › Statistics |
 | Export Features | `exportFeatures` | Conversion |
 | Vector to PMTiles | `vectorToPmtiles` | Analyze › Tools |
 | Raster to PMTiles | `rasterToPmtiles` | Analyze › Tools |
@@ -924,6 +945,12 @@ and predicted values, the error, the standard error and the standardized error),
 mean error, RMS, mean and RMS standardized error and average standard error. The points are the
 ones kriging takes: points at one place are one, with their values averaged. It counts as
 kriging's work, and a run too large for it is refused before the rasters are made.
+
+A cell whose kriging equations can't be solved, as can happen without a nugget when points lie
+almost at one place, or with the Gaussian model and a range much longer than the distance between
+points, takes the inverse distance weighting of its nearest points instead, and the sill as its
+variance, which there is not a measured uncertainty. So does a point of the cross-validation. One
+notice counts the cells and the points, each on their own (`approximated.kriging-fallback`).
 
 IDW Interpolation and Ordinary Kriging make their raster in the projected coordinate system given
 as `crs` (such as `EPSG:32616` for UTM zone 16N, or a State Plane code), and then take the
@@ -1605,6 +1632,34 @@ instead.
   projection can't take back to longitudes and latitudes is left out, and counted too.
 - **Limits:** a run makes at most 200,000 cells, and one whose area would need far more is refused
   before it's covered, with the count in the message.
+
+**Hot Spot Analysis (Getis-Ord Gi\*)** (`getisOrdGiStar`) finds where high or low values of a
+numeric field cluster among the points of a point layer. For each point it adds up the point's
+value and those of its nearest `neighbors` other points (8 by default), and compares that sum with
+the sum of that many values drawn at random from the whole layer (Ord and Getis, 1995, with equal
+weights). The output is a copy of the analyzed rows (all of them, or only the selected ones), in
+the same order, with four new fields: `gi_z`, the z-score (positive where high values cluster); `gi_p`, its two-sided p-value;
+`gi_bin`, from -3 (cold, 99% confidence) to 3 (hot, 99% confidence), 0 where nothing stands out;
+and `gi_neighbors`, the number of other points compared. A bin is 3, 2 or 1 for a p-value up to
+0.01, 0.05 or 0.10. With **Correct for Multiple Testing (FDR)** on (the default), the bins use
+Benjamini-Hochberg-adjusted p-values over all the points analyzed; `gi_p` is always the unadjusted
+one. A layer needs at least two more points than `neighbors`, and a field that is the same for
+every point can't be analyzed. With a selection, only the selected points are analyzed, and the output holds just those.
+
+Of equally distant neighbors the first in the layer is taken. On a longitude/latitude layer
+neighbors are ranked by an approximate flat distance, with east-west differences scaled by the
+cosine of each point's latitude, which the run's message says; the points of a layer in a local
+projected system (a UTM zone, a national grid) are ranked in its own plane. Web Mercator and the
+other world projections are worked on in longitude/latitude.
+
+On a longitude/latitude layer, points spanning more than 180 degrees of longitude are refused:
+select the points on one side of the antimeridian, or use a layer in a local projected system.
+Points degrees can't hold (a latitude past 90, say), which are coordinates in metres or feet held
+as degrees, are refused too, with a hint to give the layer the system they are in with Define
+Projection; metres that happen to fall within what degrees hold can't be told from degrees. A
+point with no value (or none that is a finite number), no geometry, a coordinate that isn't a
+finite number, or an empty or multi-part geometry is kept with empty results, and counted in a
+notice (`dropped.calculation-result`). Polygon layers aren't supported yet.
 
 ### Network tools
 
@@ -2391,7 +2446,7 @@ too, so a file that opened earlier in the session can be refused later.
 | `bufferBytes`: memory for Buffer's output and Select Layer By Location's buffered selectors | 512 MiB (128 MiB in the web app) | the bytes themselves | 8 GiB |
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
 | `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
-| `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 5 bytes for each byte of the file (about 800 MiB for every 16 GB) | 4 GiB |
+| `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 3 bytes for each byte of the file (about 1.3 GiB for every 16 GB) | 4 GiB |
 | `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF, GeoJSON not read in place, and the like; KML, KMZ, LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
 RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
@@ -2734,8 +2789,20 @@ commands described here aren't on the tab or part of the extension, and run whet
   is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
   (another value is refused), and more than 1000 points are refused, with or without `transform`. The
   **Transformation** list picks the fit (*Shift and scale only*, the default, places the layer itself;
-  any other warps it into a new layer "<layer> georeferenced" and keeps the source, so each Apply
-  starts from the points' own pixels). **Check Fit** shows the RMSE and each point's residual and
+  any other warps it). Applying on a scan laid over the view (a picture with no place of its own, from a
+  file on this computer or held in the project) fits that layer itself (`keepSource`): the layer keeps its
+  file and the fit, each Apply starts again from the file's own pixels, the project saves the file's
+  reference and the points (not the warped pixels, which are made again on open), and Undo restores the
+  unfitted scan. After an Apply the table shows each point's residual, the red lines join each map point to
+  where the fit places its image point (drawn in orange), and **Generate Result** makes the definitive layer
+  "<layer> georeferenced" from the scan's file with the points in the table, leaving the adjustable scan
+  as it is (the command is `raster.georeference` with `name` on the fitted scan). Pressing it again adds
+  another layer; the scan is never replaced.
+
+  For layers that are not scans, Apply makes a new layer "<layer> georeferenced", as before. A fitted scan is
+  not picked with the mouse (its pixels are the warp's): type its points in the table. If its file is
+  missing on open the layer opens with a notice and no pixels; Repair Data Source relinks it, keeping the fit.
+  **Check Fit** shows the RMSE and each point's residual and
   leave-one-out error for the chosen transformation, and **Compare All** the RMSE and leave-one-out
   error of every transformation, the recommended one starred, with why one can't be fitted under the
   table. A warp, Check Fit and Compare All run on a thread of their own with progress and Cancel; a
@@ -2745,6 +2812,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   it holds: each point's residual in pixels and map units, the RMSE, and each point's error when
   it is left out of the fit. With `compare` it fits them all and recommends the simplest whose
   leave-one-out error is close to the best.
+- **Load Points…** and **Save Points…** in the Georeference section read and write the control points
+  table as a QGIS `.points` file, an IIIF Georeference Annotation (`.json`) or a CSV/TXT file, in
+  the desktop app, the browser and on a phone (see Control point files in [Rasters](data-formats.md#rasters)).
+  A table with typed points asks first: **Replace**, **Add** (the file's points are brought to the
+  table's system) or **Cancel**. Numbers in a CSV/TXT file take a decimal point; a file with decimal
+  commas is refused. **Read Control Points** (`raster.gcpRead`, the file's text in, the
+  points out) and **Write Control Points** (`raster.gcpWrite`, the points in, the text out) are the
+  commands behind them, for the command line, Python and MCP.
 - **Spectral Analysis** (`raster.spectral`) charts a multiband raster's spectral profile: every
   band's value at points on the map, to compare the signatures of water, vegetation, soil or roofs
   before drawing training samples for a classification. Pick the raster, turn on **Pick Points** and

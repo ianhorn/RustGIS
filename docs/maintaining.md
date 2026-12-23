@@ -127,6 +127,10 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `layer.mask` step whose `"mask"` is an object),
 `layer-shadow` (a vector layer's drop shadow, stored as `shadow` or set by a saved `layer.shadow` step),
 `layer-glow` (a vector layer's outer glow, stored as `glow` or set by a saved `layer.glow` step),
+`layer-tone` (a raster or tile layer's own saturation, brightness and contrast, stored as `tone` or
+set by a saved `layer.tone` step),
+`layer-tone-mask` (a tone applied only inside or outside a polygon layer, stored as `tone.mask` or
+given as `mask` by a saved `layer.tone` step),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
@@ -165,6 +169,7 @@ applied),
 "manual"` or `"breaks"`, which an older reader refuses, or runs as five Natural Breaks classes with
 at most an "ignores 'breaks'" notice (#4074); a Classify layer saved with manual breaks needs
 nothing, as an older reader draws and keeps it as saved),
+`scan-fit` (a scan fitted in its own layer by `raster.georeference` with `keepSource`: the layer's `georef`, the points and parameters the pixels are made from again on open, which an older reader would draw unfitted),
 `scan-exif` (a placed JPEG's file grid, stored as `scan_exif`, or a saved import that may
 apply JPEG orientation). A box over the original JPEG records a turn or mirror. Reopening checks
 the tag and computes the sampling step anew. A placement embedded as a GeoTIFF keeps the original
@@ -440,6 +445,16 @@ it is stored, even on a chart that doesn't read it (bars, or values off). Saved
 require it too (only a chart takes the key); `false` and `null` need nothing. A saved
 `layout.import` whose `text` has such a chart requires it as well.
 
+Projects with a layout chart drawn as a range (`"form": "range"` on a chart element), or with a
+range's second field, end colours, end names, minimum or order by difference (`field2`,
+`end_colors`, `end_names`, `min`, `"order": "difference"`), require `layout-chart-range`, so an
+older reader refuses them instead of drawing its bars and saving the chart again without them
+(#5314). It is required whenever they are stored, even where the chart draws bars. Saved
+`layout.addElement` commands for a chart and `layout.update` commands that set `"form": "range"`, a
+`field2` other than `""`, `"order": "difference"`, or `endColors` or `endNames` other than `null`
+require it too, as does a `min` in a chart's `layout.addElement` (in a `layout.update` it may be a
+profile's); a saved `layout.import` whose `text` has such a chart requires it as well.
+
 Projects saved with a layout open (`open_layout`) require `project-open-layout`, so an older
 reader refuses them instead of saving them again without it (#3446). A project saved on the map
 view has no such key and requires nothing for it.
@@ -642,6 +657,17 @@ profile reads (`band`, `side`, `gap`, `thickness`, `unit`, `lineColor`, `lineWid
 `min`, or a `section` given as a name). A saved `layout.import` whose `text` has one requires it as
 well.
 
+Projects with the key of a layer drawn by two variables (an element of kind `Bivariate`) require
+`layout-bivariate`, so an older reader refuses them instead of dropping the element (#5197). A saved
+`layout.addElement` of one requires it too, and so does a `layout.update` with a key only it reads
+(`xTitle`, `yTitle`, `xClasses`, `yClasses`, `shares`) and a saved `layout.import` whose `text` has
+one.
+
+Projects with a bivariate key that writes its cells' shares (`shares`) require
+`layout-bivariate-shares` besides, so an older reader refuses them instead of drawing the key without
+the numbers (#5197). A saved `layout.addElement` or `layout.update` that gives `shares` requires it
+too, and so does a saved `layout.import` whose `text` has such a key.
+
 Projects with a legend, a scale bar or a grid whose text isn't its default size (`text_size` on
 a legend, 9 points by default, or on a scale bar, 8; `label_size` on a frame's grid, 8) require
 `layout-text-size`, so an older reader refuses them instead of drawing that text at the default
@@ -674,6 +700,14 @@ and saving the legend again without them (#3735). Saved `layout.addElement` and 
 commands whose `hiddenClasses` name a class require it too; `null`, an empty list and an empty
 object need nothing. A saved `layout.import` whose `text` has such a legend requires it as well,
 and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that gives a class a title (`class_details` on a legend element) require
+`layout-legend-class-titles`, so an older reader refuses them instead of drawing the labels alone
+and saving the legend again without them (#5196). A code or a text beside it isn't drawn, which is
+said on opening and drawing, and this name doesn't stand for them. Saved `layout.addElement` and
+`layout.update` commands whose `classDetails` give one require it too; `null`, a blank title and an
+empty object need nothing. A saved `layout.import` whose `text` has such a legend requires it as
+well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that gives a layer or class a patch of its own (`patches` on a legend
 element) require `layout-legend-patches`, so an older reader refuses them instead of drawing the

@@ -236,9 +236,9 @@ fn what_a_style_cant_hold_is_said_with_its_code() {
     let written = write_style(&l).unwrap();
     let said = codes(&written);
     let has = |code: LossCode, start: &str| said.iter().any(|(c, t)| *c == Some(code) && t.starts_with(start));
+    assert!(!has(LossCode::ApproximatedQgisExport, "its proportional symbols"), "{said:?}");
     assert!(has(LossCode::DroppedQgisExport, "its label settings QGIS has no setting for (two lines"), "{said:?}");
     assert!(has(LossCode::DroppedQgisExport, "its hexagon or square bins"), "{said:?}");
-    assert!(has(LossCode::ApproximatedQgisExport, "its proportional symbols"), "{said:?}");
     assert!(said.iter().all(|(c, _)| c.is_some()), "every note has its code: {said:?}");
 }
 
@@ -724,22 +724,18 @@ fn a_marker_lines_offset_past_the_farthest_is_said() {
 }
 
 /// A size by field is kept, unused, on a point layer of a single symbol: nothing is lost, nothing
-/// said. On a line of a single symbol it sets the widths, which the style doesn't hold: said.
+/// said. On a line of a single symbol it sets the widths, which the style holds.
 #[test]
 fn a_size_by_field_unused_is_not_said() {
     let mut l = layer(GeometryType::Point);
     l.size_by =
         Some(serde_json::from_value(serde_json::json!({"field": "v", "min": 0.0, "max": 1.0, "min_size": 4.0, "max_size": 20.0})).unwrap());
     assert!(write_style(&l).unwrap().notes.is_empty(), "{:?}", codes(&write_style(&l).unwrap()));
-    // On a line of a single symbol it sets the widths: said.
+    assert!(!write_style(&l).unwrap().text.contains("transformer"));
     let mut line = layer(GeometryType::Polyline);
     line.size_by = l.size_by.clone();
     let written = write_style(&line).unwrap();
-    assert!(
-        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.starts_with("its sizes")),
-        "{:?}",
-        codes(&written)
-    );
+    assert!(written.notes.is_empty() && written.text.contains("transformer"), "{:?}\n{}", codes(&written), written.text);
 }
 
 /// The rest switched off is still drawn by RustGIS when its symbol draws (it's left out of point
@@ -1884,7 +1880,7 @@ fn data_defined_settings_read_back_as_written() {
     let written = write_style(&l).unwrap();
     let said = codes(&written);
     assert!(said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("on a marker of several marks")), "{said:?}");
-    assert!(!written.text.contains("data_defined_properties"), "{}", written.text);
+    assert!(written.text.contains("&quot;heading&quot;") && !written.text.contains("fillColor"), "{}", written.text);
     // A line's size and angle aren't drawn: said.
     let mut l = layer(GeometryType::Polyline);
     l.symbol_by = by.clone();
@@ -2027,4 +2023,298 @@ fn data_defined_settings_read_back_as_written() {
     let (back, report) = round_trip(&l);
     assert!(report.notes.is_empty(), "{:?}", report.notes);
     assert_eq!(back.symbol_by.size.as_deref(), Some(long.as_str()));
+}
+
+/// Sizes and widths by a field's range of values are written as QGIS's size assistant, and read
+/// back as they were: a point layer's beside its classes, a line's, and Proportional Symbols.
+#[test]
+fn sizes_by_a_fields_range_read_back_as_written() {
+    use crate::symbol_by::{SizeBy, SizeScaling};
+    let by = |scaling| SizeBy { field: "po\"p".into(), min: -10.5, max: 1e6, min_size: 4.3, max_size: 27.1, scaling };
+    let a = Symbol { size: 7.7, stroke_width: 1.3, ..Symbol::default_for(GeometryType::Point, 0) };
+    let b = Symbol { size: 11.1, stroke_width: 2.6, fill: Rgba::rgb(9, 90, 200), stroke: Rgba::rgb(200, 9, 9), ..a };
+    let classes = |off: &[&str]| Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), a), ("b".into(), b)],
+        other: a,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: Vec::new(),
+        class_fills: Default::default(),
+        other_fills: Vec::new(),
+        expression: None,
+        keep_order: false,
+        off: off.iter().map(|o| (*o).to_string()).collect(),
+        other_off: false,
+    };
+    let proportional = Renderer::Proportional { field: "v".into(), base: a, min_size: 4.0, max_size: 28.0, min: 0.0, max: 1234.5 };
+    for (g, renderer, scaling) in [
+        (GeometryType::Point, classes(&[]), Some(SizeScaling::Area)),
+        (GeometryType::Point, classes(&[]), Some(SizeScaling::Radius)),
+        (GeometryType::Polyline, classes(&[]), Some(SizeScaling::Radius)),
+        (GeometryType::Polyline, Renderer::Single(b), Some(SizeScaling::Area)),
+        (GeometryType::Point, proportional, None),
+    ] {
+        let mut l = layer(g);
+        l.renderer = renderer;
+        l.size_by = scaling.map(by);
+        // Other settings by expression go beside it.
+        l.symbol_by.stroke = Some("'#123456'".into());
+        let written = write_style(&l).unwrap();
+        assert!(written.notes.is_empty(), "{g:?}: {:?}", codes(&written));
+        let (back, report) = round_trip(&l);
+        assert!(report.notes.is_empty(), "{g:?}: {:?}\n{}", report.notes, written.text);
+        assert_eq!((&back.size_by, &back.symbol_by), (&l.size_by, &l.symbol_by), "{g:?}: {}", written.text);
+        if let (Renderer::Proportional { .. }, was) | (was, Renderer::Proportional { .. }) = (&back.renderer, &l.renderer) {
+            assert_eq!(&back.renderer, was);
+        }
+        assert_eq!(write_style(&back).unwrap().text, written.text);
+    }
+    // A field's name as it is, spaces around it too.
+    let mut l = layer(GeometryType::Point);
+    l.renderer = classes(&[]);
+    l.size_by = Some(SizeBy { field: " v ".into(), ..by(SizeScaling::Area) });
+    let (back, _) = round_trip(&l);
+    assert_eq!(back.size_by, l.size_by);
+    // A class of no size hides its features of no value: read back as the expression that does.
+    let mut l = layer(GeometryType::Point);
+    l.renderer =
+        Renderer::Proportional { field: "v".into(), base: Symbol { size: 0.0, ..a }, min_size: 4.0, max_size: 28.0, min: 0.0, max: 9.0 };
+    let (back, _) = round_trip(&l);
+    assert!(matches!(back.renderer, Renderer::Single(_)));
+    assert!(
+        back.symbol_by
+            .size
+            .as_deref()
+            .is_some_and(|e| e.starts_with("(CASE WHEN (\"v\") IS NULL THEN 0 ELSE scale_exp(\"v\", 0, 9, ") && e.contains(", 0.5) END)")),
+        "{:?}",
+        back.symbol_by
+    );
+}
+
+/// What a size by a field's range of values loses, or QGIS draws otherwise, is said.
+#[test]
+fn sizes_by_a_fields_range_say_what_they_lose() {
+    use crate::symbol_by::{SizeBy, SizeScaling};
+    let by = SizeBy { field: "v".into(), min: 0.0, max: 9.0, min_size: 2.0, max_size: 9.0, scaling: SizeScaling::Radius };
+    let line = |s: Symbol, by: &SizeBy| {
+        let mut l = layer(GeometryType::Polyline);
+        l.renderer = Renderer::Single(s);
+        l.size_by = Some(by.clone());
+        l
+    };
+    let s = Symbol::default_for(GeometryType::Polyline, 0);
+    let said = |l: &crate::Layer, code: LossCode, part: &str| {
+        let written = write_style(l).unwrap();
+        assert!(codes(&written).iter().any(|(c, t)| *c == Some(code) && t.contains(part)), "{part}: {:?}", codes(&written));
+        written.text
+    };
+    // Stacked strokes.
+    let mut l = line(s, &by);
+    l.line_strokes = vec![LineStroke::default(), LineStroke { width: Some(1.0), ..LineStroke::default() }];
+    assert!(
+        !said(&l, LossCode::DroppedQgisExport, "its widths by a field's range of values on a line of several strokes")
+            .contains("transformer")
+    );
+    // Under an expression, which takes its place.
+    let mut l = line(s, &by);
+    l.symbol_by.stroke_width = Some("\"w\"".into());
+    assert!(!said(&l, LossCode::ApproximatedQgisExport, "under an expression's, left out").contains("transformer"));
+    // No width: QGIS's hairline.
+    said(&line(s, &SizeBy { min_size: 0.0, ..by.clone() }), LossCode::ApproximatedQgisExport, "hairlines");
+    // A range QGIS takes for none; one just wider it doesn't.
+    let narrow = |max: f64| line(s, &SizeBy { max, ..by.clone() });
+    said(&narrow(1e-16), LossCode::ApproximatedQgisExport, "too narrow for QGIS");
+    let wider = write_style(&narrow(1e-15)).unwrap();
+    assert!(wider.notes.is_empty(), "{:?}", codes(&wider));
+    // Markers under a point.
+    let mut p = layer(GeometryType::Point);
+    p.renderer = Renderer::Proportional {
+        field: "v".into(),
+        base: Symbol::default_for(GeometryType::Point, 0),
+        min_size: 0.5,
+        max_size: 9.0,
+        min: 0.0,
+        max: 1.0,
+    };
+    said(&p, LossCode::ApproximatedQgisExport, "markers smaller than a point by a field's range");
+}
+
+/// Points' hash marks are written as QGIS's line markers, cut square at their length, and read back.
+#[test]
+fn points_hash_marks_read_back_as_written() {
+    use crate::symbology::{LineMark, LineMarkers, Placements};
+    let hash = |angle: f32, width: f32| LineStroke {
+        color: Some(Rgba::rgb(9, 90, 200)),
+        width: Some(width),
+        offset: 1.5,
+        markers: Some(LineMarkers {
+            mark: LineMark::Hash,
+            size: 11.3,
+            angle,
+            offset_along: -2.5,
+            at: Placements::FIRST,
+            ..LineMarkers::default()
+        }),
+        ..LineStroke::default()
+    };
+    let mut l = layer(GeometryType::Point);
+    l.line_strokes = vec![hash(0.0, 1.7), hash(90.0, 0.0)];
+    l.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: false });
+    let written = write_style(&l).unwrap();
+    assert_eq!(written.text.matches("name=\"name\" type=\"QString\" value=\"line\"").count(), 2, "{}", written.text);
+    assert_eq!(written.text.matches("name=\"cap_style\" type=\"QString\" value=\"flat\"").count(), 2, "{}", written.text);
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(back.marker_rotation, l.marker_rotation);
+    for (a, b) in back.line_strokes.iter().zip(&l.line_strokes) {
+        let (m, was) = (a.markers.unwrap(), b.markers.unwrap());
+        assert_eq!((m.mark, m.angle, a.color), (LineMark::Hash, was.angle, b.color));
+        assert!(close(m.size, was.size) && close(m.offset_along, was.offset_along) && close(a.offset, b.offset), "{a:?}");
+        assert!(close(a.width.unwrap(), b.width.unwrap()), "{a:?}");
+    }
+    assert_eq!(back.line_strokes.len(), 2);
+    assert_eq!(write_style(&back).unwrap().text, written.text);
+    // One alone stays a mark: no marker has its shape.
+    l.line_strokes.truncate(1);
+    l.marker_rotation = None;
+    assert_eq!(round_trip(&l).0.line_strokes.len(), 1);
+}
+
+/// A marker of several marks scales with its size by an expression or a field's range, its offsets
+/// too, written as QGIS sizes a symbol of several layers, and reads back so.
+#[test]
+fn sizes_of_stacked_marks_read_back_as_written() {
+    use crate::symbol_by::{SizeBy, SizeScaling};
+    use crate::symbology::{LineMark, LineMarkers, Placements};
+    let mark = |mark: LineMark, size: f32, along: f32, across: f32| LineStroke {
+        color: Some(Rgba::rgb(9, 90, 200)),
+        width: Some(1.0),
+        offset: across,
+        markers: Some(LineMarkers { mark, size, offset_along: along, at: Placements::FIRST, ..LineMarkers::default() }),
+        ..LineStroke::default()
+    };
+    let stack = |size: f32| {
+        vec![
+            mark(LineMark::Marker(Marker::Circle), size, 0.0, 0.0),
+            mark(LineMark::Marker(Marker::Square), size / 2.0, 3.0, -1.5),
+            mark(LineMark::Hash, size / 3.0, 0.0, 6.0),
+        ]
+    };
+    let s = |size: f32| Symbol { size, ..Symbol::default_for(GeometryType::Point, 0) };
+    let by = |scaling| SizeBy { field: "po\"p, (x)".into(), min: -10.5, max: 1e6, min_size: 4.3, max_size: 27.1, scaling };
+    // Classes of marks of different sizes, each its symbol's own.
+    let classes = Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), s(12.0)), ("b".into(), s(18.0))],
+        other: s(12.0),
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: [("a".to_string(), stack(12.0)), ("b".to_string(), stack(18.0))].into(),
+        other_strokes: stack(12.0),
+        class_fills: Default::default(),
+        other_fills: Vec::new(),
+        expression: None,
+        keep_order: false,
+        off: Default::default(),
+        other_off: false,
+    };
+    let proportional = Renderer::Proportional { field: "v".into(), base: s(12.0), min_size: 4.0, max_size: 28.0, min: 0.0, max: 1234.5 };
+    for (renderer, size, range) in [
+        (Renderer::Single(s(12.0)), Some("\"v\" * (2 + 1)"), None),
+        (classes.clone(), Some("\"v\""), None),
+        (classes.clone(), None, Some(SizeScaling::Area)),
+        (classes, None, Some(SizeScaling::Radius)),
+        (proportional, None, None),
+    ] {
+        let mut l = layer(GeometryType::Point);
+        l.renderer = renderer;
+        l.line_strokes = stack(12.0);
+        l.size_by = range.map(by);
+        l.symbol_by.size = size.map(str::to_string);
+        l.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: false });
+        let written = write_style(&l).unwrap();
+        assert!(written.notes.is_empty(), "{:?}", codes(&written));
+        assert!(written.text.contains("0.25*("), "{}", written.text);
+        let (back, report) = round_trip(&l);
+        assert!(report.notes.is_empty(), "{:?}\n{}", report.notes, written.text);
+        assert_eq!((&back.size_by, &back.symbol_by), (&l.size_by, &l.symbol_by), "{}", written.text);
+        assert_eq!(back.marker_rotation, l.marker_rotation);
+        if matches!(l.renderer, Renderer::Proportional { .. }) {
+            assert!(
+                matches!(&back.renderer, Renderer::Proportional { field, min_size, max_size, .. }
+                if field == "v" && close(*min_size, 4.0) && close(*max_size, 28.0)),
+                "{:?}",
+                back.renderer
+            );
+        }
+        // (A style read back is written the same again.)
+        assert_eq!(write_style(&back).unwrap().text, written.text);
+    }
+    // Marks larger than their symbol's size scale against it: the size is written for the largest.
+    let mut l = layer(GeometryType::Point);
+    l.renderer = Renderer::Single(s(6.0));
+    l.line_strokes = stack(12.0);
+    l.symbol_by.size = Some("\"v\"".into());
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains(&format!("(&quot;v&quot;) * {}", 2.0 * 25.4 / 96.0)), "{}", written.text);
+    // The smallest square on top: the size read back is still the whole symbol's.
+    let mut l = layer(GeometryType::Point);
+    l.renderer = Renderer::Proportional { field: "v".into(), base: s(12.0), min_size: 4.0, max_size: 28.0, min: 0.0, max: 9.0 };
+    l.line_strokes = stack(12.0);
+    l.line_strokes.truncate(2);
+    assert!(matches!(round_trip(&l).0.renderer, Renderer::Proportional { max, .. } if max == 9.0));
+    // Marks RustGIS holds at their largest, which QGIS doesn't: said.
+    if let Renderer::Proportional { max_size, .. } = &mut l.renderer {
+        *max_size = 101.0;
+    }
+    assert!(codes(&write_style(&l).unwrap()).iter().any(|(_, t)| t.contains("than 100 points")));
+    // Along-line offsets scaled past RustGIS's 10000-point limit: said.
+    let mut far = layer(GeometryType::Point);
+    far.renderer = Renderer::Proportional { field: "v".into(), base: s(10.0), min_size: 5.0, max_size: 20.0, min: 0.0, max: 9.0 };
+    far.line_strokes = vec![mark(LineMark::Marker(Marker::Circle), 10.0, 6000.0, 0.0)];
+    assert!(
+        codes(&write_style(&far).unwrap()).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("10000 points"))
+    );
+    // Mixed fixed and rotating marks with a field rotation and size expression keep each mark's flag.
+    let mut mixed = layer(GeometryType::Point);
+    mixed.renderer = Renderer::Single(s(12.0));
+    mixed.line_strokes = stack(12.0);
+    mixed.line_strokes.truncate(2);
+    mixed.line_strokes[0].markers.as_mut().unwrap().rotate = false;
+    mixed.line_strokes[1].markers.as_mut().unwrap().rotate = true;
+    mixed.symbol_by.size = Some("\"v\"".into());
+    mixed.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: false });
+    let (back, report) = round_trip(&mixed);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(back.marker_rotation, mixed.marker_rotation);
+    let flags: Vec<bool> = back.line_strokes.iter().map(|st| st.markers.unwrap().rotate).collect();
+    assert_eq!(flags, [false, true]);
+    // Point strokes with no marker draw nothing: a size expression on them is dropped and said.
+    let mut empty = layer(GeometryType::Point);
+    empty.renderer = Renderer::Single(s(12.0));
+    empty.line_strokes = vec![LineStroke { markers: None, ..LineStroke::default() }];
+    empty.symbol_by.size = Some("\"v\"".into());
+    assert!(
+        codes(&write_style(&empty).unwrap())
+            .iter()
+            .any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("strokes with no marker"))
+    );
+    // A zero-length hash mark on top of a visible circle still round-trips the whole-symbol size.
+    let mut zero_top = layer(GeometryType::Point);
+    zero_top.renderer = Renderer::Single(s(12.0));
+    zero_top.line_strokes = vec![mark(LineMark::Marker(Marker::Circle), 12.0, 0.0, 0.0), mark(LineMark::Hash, 0.0, 0.0, 0.0)];
+    zero_top.symbol_by.size = Some("\"v\"".into());
+    let (back, report) = round_trip(&zero_top);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(back.symbol_by.size.as_deref(), Some("\"v\""));
+    // A symbol of no size gives the marks nothing to scale against: said.
+    l.renderer = Renderer::Single(s(0.0));
+    l.symbol_by.size = Some("\"v\"".into());
+    let written = write_style(&l).unwrap();
+    assert!(!written.text.contains("data_defined_properties"), "{}", written.text);
+    assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("a symbol of no size")));
 }

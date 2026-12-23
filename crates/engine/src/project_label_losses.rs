@@ -990,12 +990,14 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
 /// One notice a kind, each a `changed.repaired` loss, for the drawing effects of `layers` not
 /// drawn as saved: a drop shadow or outer glow (#3734), point clusters or displaced points (#882
 /// piece 8c) edited by hand out of range, drawn held to it and kept as saved until next changed,
-/// and a drop shadow or outer glow saved with a raster layer, which casts none.
+/// a drop shadow or outer glow saved with a raster layer, which casts none, and a tone (#5200) out
+/// of range or saved with a feature layer.
 pub(crate) fn effect_notices<'a>(
     layers: impl Iterator<Item = &'a rustgis_map::Layer>,
 ) -> Vec<(rustgis_data::loss::LossCode, crate::notice_text::NoticeText)> {
     let (mut held, mut raster, mut clusters, mut displaced) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut glow_held, mut glow_raster) = (Vec::new(), Vec::new());
+    let (mut tone_held, mut tone_features) = (Vec::new(), Vec::new());
     let (mut unread_lines, mut unread_priorities) = (Vec::new(), Vec::new());
     for l in layers {
         match l.shadow {
@@ -1006,6 +1008,11 @@ pub(crate) fn effect_notices<'a>(
         match l.glow {
             Some(_) if l.is_raster() => glow_raster.push(&l.name),
             Some(g) if g.check().is_err() => glow_held.push(&l.name),
+            _ => {}
+        }
+        match &l.tone {
+            Some(_) if !l.is_raster() => tone_features.push(&l.name),
+            Some(t) if t.check().is_err() => tone_held.push(&l.name),
             _ => {}
         }
         // Only what is drawn: not under a heat map, nor a displacement under clusters.
@@ -1058,6 +1065,18 @@ pub(crate) fn effect_notices<'a>(
             &glow_raster,
         ));
     }
+    if !tone_held.is_empty() {
+        notices.push(say(
+            "{n} layer(s) ({names}): the tone's saturation, brightness, contrast or mask feather is out of range, so it is drawn held to its range (the next change to the tone keeps that)",
+            &tone_held,
+        ));
+    }
+    if !tone_features.is_empty() {
+        notices.push(say(
+            "{n} layer(s) ({names}): a feature layer takes no tone, so the one saved with it isn't drawn (layer.tone with \"reset\": true clears it)",
+            &tone_features,
+        ));
+    }
     if !clusters.is_empty() {
         notices.push(say(
             "{n} layer(s) ({names}): the clusters' distance or symbol size is out of range, so they are drawn with it held to its range (the next change to the clusters keeps that)",
@@ -1089,6 +1108,35 @@ pub(crate) fn effect_notices<'a>(
 
 /// The layers a notice names; the rest are counted.
 const MAX_NAMED: usize = 3;
+
+/// The layers and tile layers of `maps` whose tone is masked (#5200) by a layer that isn't a polygon
+/// layer of their map, as in a file edited by hand, so the tone covers them whole: one loss. The mask
+/// is kept, and applies once there is such a layer; one not read from its source yet may be it.
+pub(crate) fn unmasked_tones<'a>(
+    maps: impl Iterator<Item = &'a rustgis_map::Map>,
+) -> Option<(rustgis_data::loss::LossCode, crate::notice_text::NoticeText)> {
+    let (mut toned, mut masks) = (Vec::new(), Vec::new());
+    for m in maps {
+        let layers = m.layers.iter().filter(|l| l.is_raster()).map(|l| (&l.name, l.tone.as_ref()));
+        for (name, tone) in layers.chain(m.tiles.iter().map(|t| (&t.name, t.tone.as_ref()))) {
+            let Some(mask) = tone.and_then(|t| t.mask.as_ref()) else { continue };
+            let unread = m.layers.iter().any(|l| l.name.eq_ignore_ascii_case(&mask.layer) && l.fields_come_later() && !l.is_raster());
+            if !unread && m.mask_polygon_layer(&mask.layer).is_none() {
+                toned.push(name);
+                masks.push(&mask.layer);
+            }
+        }
+    }
+    masks.sort_unstable();
+    masks.dedup();
+    let text = format!(
+        "{} layer(s) ({}): the tone is masked by {}, not a polygon layer of the map, so it covers the whole layer",
+        toned.len(),
+        names(&toned),
+        names(&masks)
+    );
+    (!toned.is_empty()).then(|| (rustgis_data::loss::LossCode::DroppedMask, text.into()))
+}
 
 /// The first few layer names, quoted, and how many more.
 fn names(names: &[&String]) -> String {

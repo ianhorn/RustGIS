@@ -4,7 +4,8 @@
 
 use rustgis_data::GeometryType;
 use rustgis_map::effects::{
-    Aggregation, Blend, Cluster, Displacement, DisplayFilter, DropShadow, Extrusion, HeatMap, OuterGlow, Placement, ValueMask,
+    Aggregation, Blend, Cluster, Displacement, DisplayFilter, DropShadow, Extrusion, HeatMap, OuterGlow, Placement, Tone, ToneMask,
+    ValueMask,
 };
 use serde_json::{Value, json};
 
@@ -19,6 +20,13 @@ fn need_raster(s: &Session) -> Option<&'static str> {
         Some(_) => Some(super::RASTER_LAYER_REQUIRED),
         None => Some(super::NO_ACTIVE_LAYER),
     }
+}
+
+/// The map has a layer `layer.tone` takes: a raster, a tile layer, which is never active, or a
+/// feature layer saved with a tone, which it clears.
+fn need_toned(s: &Session) -> Option<&'static str> {
+    let any = !s.map().tiles.is_empty() || s.map().layers.iter().any(|l| l.is_raster() || l.tone.is_some());
+    (!any).then_some("a tone is for raster and tile layers, and the map has none")
 }
 
 fn need_polygons(s: &Session) -> Option<&'static str> {
@@ -398,6 +406,195 @@ fn set_beneath<E: Beneath>(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({E::KEY: effect.json()}))
 }
 
+/// What `layer.tone` changes: a map layer by its id, or a tile layer by its place in the list.
+#[derive(Clone, Copy)]
+enum Toned {
+    Layer(u32),
+    Tiles(usize),
+}
+
+/// The layer `layer.tone` names: a tile layer by `index`, as `map.setTiles` takes it, or `layer`,
+/// a map layer's id or the name of either; by default the active layer, or the tile layer picked
+/// in the Layers pane. A name several of them have is refused, not guessed.
+fn toned(input: &impl super::InputSource, p: &Value) -> Result<Toned, String> {
+    let context = input.input_context();
+    let map = context.map();
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if given("index") {
+        if given("layer") {
+            return Err("give layer or index, not both".into());
+        }
+        let i = super::uint(p, "index").and_then(|i| usize::try_from(i).ok()).filter(|i| *i < map.tiles.len());
+        return i.map(Toned::Tiles).ok_or_else(|| "no tile layer at that index".into());
+    }
+    if let Some(name) = p.get("layer").and_then(Value::as_str) {
+        let named = |n: &str| n.eq_ignore_ascii_case(name.trim());
+        let tiles = map.tiles.iter().enumerate().filter(|(_, t)| named(&t.name)).map(|(i, _)| Toned::Tiles(i));
+        let mut found = tiles.chain(map.layers.iter().filter(|l| l.is_raster() && named(&l.name)).map(|l| Toned::Layer(l.id)));
+        if let Some(one) = found.next() {
+            // (A feature layer of that name takes no tone, so the other is meant.)
+            if found.next().is_some() {
+                return Err(format!(
+                    "more than one raster or tile layer is named '{name}': give the raster layer's id, or the tile layer's index (0 = top)"
+                ));
+            }
+            return Ok(one);
+        }
+    } else if !given("layer")
+        && context.active_layer.is_none()
+        && let Some(i) = map.tiles.iter().position(|t| t.selected)
+    {
+        return Ok(Toned::Tiles(i));
+    }
+    context.layer_id(p).map(Toned::Layer)
+}
+
+/// The polygon layer a tone's `mask` (an object) names, by its name or its id.
+fn tone_mask_layer<'a>(map: &'a rustgis_map::Map, mask: &Value) -> Result<&'a rustgis_map::Layer, String> {
+    match mask.get("layer") {
+        Some(Value::String(name)) if !name.trim().is_empty() => mask_layer(map, name, false, None),
+        Some(id @ Value::Number(_)) => {
+            let found = super::uint(mask, "layer").and_then(|id| map.layer(u32::try_from(id).ok()?));
+            let l = found.filter(|l| l.geometry_type() == GeometryType::Polygon).ok_or_else(|| format!("no polygon layer {id}"))?;
+            // Kept by name, as a layer's own mask is, which finds the first one named so.
+            if mask_layer(map, &l.name, false, None)?.id != l.id {
+                return Err(format!("another polygon layer is named '{}': rename one, as a mask keeps its layer by name", l.name));
+            }
+            Ok(l)
+        }
+        _ => Err("a tone's mask names its polygon layer: {\"layer\": name or id, \"inside\"?, \"feather\"?}".into()),
+    }
+}
+/// The layer of `map` whose shapes or values say where the raster `l` is drawn (Masking), if any: an
+/// export that draws the raster alone would show what the map hides.
+pub(super) fn raster_masked_by<'a>(map: &rustgis_map::Map, l: &'a rustgis_map::Layer) -> Option<&'a str> {
+    let shapes = l.mask.as_deref().filter(|name| map.mask_polygon_layer(name).is_some());
+    let values = || l.raster_mask.as_ref().map(|m| m.raster.as_str()).filter(|name| map.layer_by_name(name).is_some());
+    shapes.or_else(values)
+}
+
+/// Refuses for web tiles a raster the map masks ([`raster_masked_by`]), as one whose tone is.
+pub(super) fn whole_for_tiles(map: &rustgis_map::Map, l: &rustgis_map::Layer) -> Result<(), String> {
+    raster_masked_by(map, l).map_or(Ok(()), |by| {
+        Err(format!(
+            "'{}' is masked by '{by}', which web tiles can't take: take the mask off (layer.mask with \"mask\": null) before exporting tiles",
+            l.name
+        ))
+    })
+}
+
+/// Takes off a tone's mask when the map in view has no polygon layer of the name it gives, and says
+/// so of `what`, which brought the tone.
+pub(super) fn unmask_tone(s: &mut Session, what: &str, tone: &mut Option<Tone>) {
+    let mask = tone.as_mut().and_then(|t| t.mask.take_if(|m| s.map().mask_polygon_layer(&m.layer).is_none()));
+    let Some(mask) = mask else { return };
+    let text = "{what}: this map has no polygon layer '{mask}', which its tone is masked by, so the tone covers the whole layer";
+    let text = crate::notice_text::NoticeText::format(text, [("what", what.to_string().into()), ("mask", mask.layer.into())]);
+    s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, text);
+}
+
+/// `layer.tone`'s `mask`: `None` when it is left out, `Some(None)` for null (the whole layer).
+fn tone_mask(map: &rustgis_map::Map, p: &Value) -> Result<Option<Option<ToneMask>>, String> {
+    let Some(given) = p.get("mask") else { return Ok(None) };
+    if given.is_null() {
+        return Ok(Some(None));
+    }
+    let keys = given.as_object().ok_or("mask is {\"layer\": a polygon layer, \"inside\"?, \"feather\"?}, or null for the whole layer")?;
+    if let Some(key) = keys.keys().find(|k| !["layer", "inside", "feather"].contains(&k.as_str())) {
+        return Err(format!("a tone's mask has no '{key}': it takes layer, inside and feather"));
+    }
+    let set = |k: &str| given.get(k).filter(|v| !v.is_null());
+    let inside = set("inside").map_or(Some(true), super::bool_value).ok_or("inside is true or false")?;
+    let feather = set("feather").map_or(Some(0.0), |_| f(given, "feather")).ok_or("feather is a number of millimetres")?;
+    Ok(Some(Some(ToneMask { layer: tone_mask_layer(map, given)?.name.clone(), inside, feather })))
+}
+
+/// Binds the layer or tile layer `layer.tone` changes, and its mask's polygon layer.
+pub(crate) fn tone_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let mut inputs = match toned(input, p) {
+        Ok(Toned::Tiles(i)) => super::tiles::tile_inputs(input.map(), [i]),
+        // By its id: a feature layer of its name, which takes no tone, may come first.
+        Ok(Toned::Layer(id)) if p.get("layer").is_some_and(Value::is_string) => super::Inputs::single_layer(input, &json!({"layer": id}))?,
+        _ => super::Inputs::single_layer(input, p)?,
+    };
+    let map = input.map();
+    match p.get("mask").and_then(|m| Some((m, m.get("layer")?))) {
+        Some((_, Value::String(name))) => tile_mask_inputs(map, &json!({"mask": name}), &mut inputs)?,
+        Some((mask, Value::Number(_))) => inputs.extend(super::Inputs::layers([(map, tone_mask_layer(map, mask)?)])),
+        _ => {}
+    }
+    Ok(inputs)
+}
+
+/// `layer.tone` (#5200): greys, lightens or changes the contrast of one raster or tile layer. A
+/// key left out or null keeps the current value (a null `mask` takes the mask off); one out of
+/// range or of the wrong type is refused, changing nothing. All at 0, or `"reset": true`, takes the
+/// tone off, its mask with it (a feature layer takes only that, which clears one saved with it).
+fn set_tone(s: &mut Session, p: &Value) -> CmdResult {
+    const KEYS: [&str; 3] = ["saturation", "brightness", "contrast"];
+    let target = toned(s, p)?;
+    let reset = match p.get("reset") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("reset is true or false".into()),
+    };
+    let given: Vec<&str> = KEYS.into_iter().chain(["mask"]).filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).collect();
+    if reset && !given.is_empty() {
+        return Err(format!("{} can't be given with \"reset\": true", given.join(", ")));
+    }
+    if !reset && given.is_empty() && p.get("mask").is_none() {
+        return Err("give saturation, brightness or contrast (-100 to 100), mask, or \"reset\": true".into());
+    }
+    let (name, now) = match target {
+        Toned::Layer(id) => {
+            let l = s.map().layer(id).ok_or("no such layer")?;
+            if !l.is_raster() && !reset {
+                return Err(rustgis_data::error::ErrorCode::WrongLayerType.message(format!(
+                    "layer '{}' is a feature layer: a tone is for raster layers and tile layers (imagery, basemaps, WMS)",
+                    l.name
+                )));
+            }
+            (l.name.clone(), l.tone.as_ref())
+        }
+        Toned::Tiles(i) => s.map().tiles.get(i).map(|t| (t.name.clone(), t.tone.as_ref())).ok_or("no tile layer at that index")?,
+    };
+    // One opened out of range (edited by hand) starts from what it draws with.
+    let mut tone = if reset { Tone::default() } else { now.map(|t| t.drawn()).unwrap_or_default() };
+    for (key, value) in KEYS.into_iter().zip([&mut tone.saturation, &mut tone.brightness, &mut tone.contrast]) {
+        if given.contains(&key) {
+            *value = f(p, key).ok_or_else(|| format!("{key} is a number from -100 to 100"))?;
+        }
+    }
+    if let Some(mask) = tone_mask(s.map(), p)? {
+        tone.mask = mask;
+    }
+    tone.check()?;
+    if tone.mask.is_some() && !tone.shows() {
+        if given.contains(&"mask") {
+            return Err("a mask says where a tone applies: give saturation, brightness or contrast with it, one of them not 0".into());
+        }
+        let text = format!("{name}: the tone is taken off, and its mask with it");
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, text.into());
+    }
+    let tone = Some(tone).filter(Tone::shows);
+    let answer = json!({"layer": name, "tone": tone.as_ref().map(tone_json)});
+    let m = s.map_mut();
+    match target {
+        Toned::Layer(id) => m.layer_mut(id).ok_or("no such layer")?.tone = tone,
+        Toned::Tiles(i) => m.tiles.get_mut(i).ok_or("no tile layer at that index")?.tone = tone,
+    }
+    Ok(answer)
+}
+
+/// A tone as `layer.tone` takes it.
+pub(super) fn tone_json(t: &Tone) -> Value {
+    let mut tone = json!({"saturation": t.saturation, "brightness": t.brightness, "contrast": t.contrast});
+    if let (Some(m), Some(o)) = (&t.mask, tone.as_object_mut()) {
+        o.insert("mask".into(), json!({"layer": m.layer, "inside": m.inside, "feather": m.feather}));
+    }
+    tone
+}
+
 pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.blend", "Layer Blend", "Style › Effects", |s, p| {
@@ -409,6 +606,14 @@ pub fn commands() -> Vec<C> {
         .effects(crate::policy::Effects::NONE)
         .when(need_layer)
         .params(r#"{"layer"?, "mode": "normal"|"multiply"|"screen"|"overlay"|"darken"|"lighten"|"difference"}"#),
+        C::new("layer.tone", "Layer Tone", "Style › Effects", set_tone)
+            .inputs(tone_inputs)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .when(need_toned)
+            .params(
+                r#"{"layer"?: a raster layer's name or id, or a tile layer's name (the active layer, or the tile layer picked in the Layers pane, by default), "index"?: a tile layer by its number (0 = top), as map.setTiles takes it, in place of layer, "saturation"?: -100 (greys) to 100, "brightness"?: -100 (black) to 100 (white), "contrast"?: -100 (flat grey) to 100, "mask"?: {"layer": a polygon layer's name or id, "inside"?: bool (default true; false: outside its shapes), "feather"?: 0 to 50 millimetres on the page its edge fades over, outward (default 0)} or null (the whole layer again), "reset"?: bool} (changes the colours of that layer alone, wherever it is drawn, leaving what is transparent as it is; map.effects does the same to the whole view. A key left out or null keeps the layer's value, 0 at first, except mask, which null takes off; all at 0, or "reset": true, which takes no other key, removes the tone and its mask. A mask applies the tone only inside, or only outside, the shapes of a polygon layer, hidden or not. The colours of its legend stay as they are)"#,
+            ),
         C::new("layer.shadow", "Drop Shadow", "Style › Effects", set_beneath::<DropShadow>)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)

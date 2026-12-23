@@ -27,6 +27,7 @@ mod join;
 mod knn;
 pub mod kriging;
 mod merge;
+mod multipoint;
 pub mod network;
 pub mod neural;
 mod parallel;
@@ -52,9 +53,10 @@ pub use density::{
 pub use parallel::scratch_budget;
 pub use parameters::StatisticList;
 pub use tools::{
-    DEGREES_HOLD, PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, area_reads, beyond_degrees, fields_read, find_field_case_insensitive,
-    holds_coordinates, in_its_units, layer_raster_crs, max_buffer_bytes, mercator_cut, min_pad, padded_around, param_applies, past_pole,
-    points_from, points_held_in_degrees, points_in, projected_crs, raster_crs, raster_crs_in, simplify_geometry, whole_u64, zonal_bands,
+    DEGREES_HOLD, FieldsRead, PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, area_reads, beyond_degrees, fields_read,
+    find_field_case_insensitive, holds_coordinates, in_its_units, layer_raster_crs, max_buffer_bytes, mercator_cut, min_pad, padded_around,
+    param_applies, past_pole, points_from, points_held_in_degrees, points_in, projected_crs, raster_crs, raster_crs_in, simplify_geometry,
+    whole_u64, zonal_bands,
 };
 
 use rustgis_data::Dataset;
@@ -383,6 +385,8 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "kernelDensity",
     "zonalStats",
     "tabulateArea",
+    // Neighbors of points ranked in the system's own plane.
+    "getisOrdGiStar",
     // A point's x and y in the system's own unit, areas and lengths still on the ground; networks
     // searched on the ground, kept under the layer as it is held (#2032 C2e-5).
     "calculateGeometry",

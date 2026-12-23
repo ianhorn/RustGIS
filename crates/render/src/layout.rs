@@ -20,6 +20,7 @@ use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, 
 use crate::{View, paint, point_marks, text};
 
 mod anchor;
+mod bivariate;
 mod chart;
 mod colorbar;
 mod coverage;
@@ -40,6 +41,7 @@ mod textbox;
 
 pub use anchor::{Anchored, anchored_at, anchored_hidden, anchored_hidden_notice};
 pub use anchor::{anchor_at_page, anchored_page, with_anchors};
+use bivariate::*;
 pub use chart::*;
 pub use colorbar::*;
 pub use coverage::*;
@@ -116,31 +118,18 @@ pub(crate) const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.
 
 /// Whether skipping a failed frame would omit required complete-source content.
 pub(crate) fn frame_requires_complete(map: &Map, view: &View) -> bool {
-    let mut scales = vec![map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M];
-    if view.camera.pitch != 0.0 && !map.projection.is_globe() {
-        scales.extend(view.camera.tilt_bands(view.width, view.height).iter().map(|b| map.ground_res_at(&b.camera) / rustgis_geom::PIXEL_M));
-    }
+    let scales = crate::drawn_scales(map, view);
     let complete = |source: &rustgis_map::source::SourceLayer| {
         source.chunk_source().is_some() || (!source.is_open() && crate::is_local_shapefile(source))
     };
-    map.layers.iter().filter(|l| scales.iter().any(|scale| map.draws_at(l, *scale))).any(|layer| {
-        layer.source.as_ref().is_some_and(complete)
-            || layer
-                .mask
-                .as_deref()
-                .and_then(|name| {
-                    map.layers.iter().find(|m| m.name.eq_ignore_ascii_case(name) && m.geometry_type() == GeometryType::Polygon)
-                })
-                .and_then(|mask| mask.source.as_ref())
-                .is_some_and(complete)
-    }) || map.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0).filter_map(|t| t.mask.as_deref()).any(|name| {
-        // A drawn tile layer's mask layer (#2530), as a layer's.
-        map.layers
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(name) && m.geometry_type() == GeometryType::Polygon)
-            .and_then(|mask| mask.source.as_ref())
-            .is_some_and(complete)
-    })
+    // Their mask layers too, and those of the drawn tile layers (#2530).
+    let masks =
+        |name: &str| map.mask_polygon_layer(name).and_then(|i| map.layers.get(i)).and_then(|m| m.source.as_ref()).is_some_and(complete);
+    map.layers
+        .iter()
+        .filter(|l| scales.iter().any(|scale| map.draws_at(l, *scale)))
+        .any(|layer| layer.source.as_ref().is_some_and(complete) || layer.mask_names().any(masks))
+        || map.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0).any(|t| t.mask_names().any(masks))
 }
 
 /// Only maps placed in visible frames participate in this page's archive revision.
@@ -726,12 +715,13 @@ fn on_frame(mask: Option<&Mask>, (w, h): (u32, u32), (x, y): (f32, f32)) -> bool
 const EXTENT_NUMBER_SIZE: f32 = 10.0;
 
 /// What the page's legends read of their frames' maps before any element is drawn: each frame's
-/// shown classes (with or without their no-data rows), and the features each counting legend
-/// counted.
+/// shown classes (with or without their no-data rows), the features each counting legend counted,
+/// and those of each class of the layer each bivariate key with shares shows (#5197).
 #[derive(Default)]
 struct LegendReads {
     shown: Vec<(u32, bool, Vec<(u32, Vec<LegendEntry>)>)>,
     counted: Vec<(u32, Vec<StreamedCount>)>,
+    classes: Vec<(u32, Vec<u64>)>,
 }
 
 #[cfg(test)]
@@ -828,6 +818,19 @@ fn draw_page(
                 };
                 own.counted.push((e.id, counts));
             }
+        }
+        if let ElementKind::Bivariate(key) = &e.kind
+            && key.shares
+            && let Some(&(_, mi, cam, _, _)) = frame(key.frame)
+            && let Some(map) = maps.get_mut(mi)
+        {
+            let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
+            let mut failed_source = None;
+            let Some(counts) = counted_classes(map, key, scale, &mut failed_source, env) else {
+                *source_error = failed_source_error(map, failed_source);
+                return None;
+            };
+            own.classes.extend(counts.map(|counts| (e.id, counts)));
         }
     }
     let reads = within.unwrap_or(&own);
@@ -1140,6 +1143,8 @@ fn draw_page(
                 show_layer_names,
                 class_labels,
                 hidden_classes,
+                headings,
+                class_details,
                 patches,
                 show_counts,
                 subtitle,
@@ -1206,7 +1211,9 @@ fn draw_page(
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
-                    let (missing, fitted) = legend_missing(&mut pm, r, map, ((title, subtitle), *columns, *fit), drawn, opts, ink, ppp);
+                    let rows = (&headings.list[..], Some(class_details));
+                    let (missing, fitted) =
+                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, rows), drawn, opts, ink, ppp);
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
                     // A fit still leaving rows out, for an export to say ([`unfitted_legends`]).
@@ -1355,11 +1362,7 @@ fn draw_page(
                 match data {
                     Some(data) => {
                         drawn_chart(e.id, &data);
-                        // What the page shows under it: its paper, and its background over that.
-                        let paper = layout.paper.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF));
-                        let paper =
-                            e.background.as_ref().map_or(paper, |b| paper.lerp(b.fill.with_alpha(255), f64::from(b.fill.a()) / 255.0));
-                        let look = ChartLook { paper, ..e.kind.chart_look().unwrap_or_default() };
+                        let look = ChartLook { paper: paper_under(layout, e), ..e.kind.chart_drawn_look(&data).unwrap_or_default() };
                         chart(&mut pm, r, &data, &look, color.unwrap_or(INK), ppp, layout.decimal_comma)
                     }
                     None => placeholder(&mut pm, r, "Chart", ppp),
@@ -1373,6 +1376,14 @@ fn draw_page(
                     Err(_) => placeholder(&mut pm, r, "Profile", ppp),
                 }
             }
+            ElementKind::Bivariate(key) => match frame(key.frame).and_then(|fr| maps.get(fr.1)).and_then(|m| bivariate_shown(m, key)) {
+                Some(grid) => {
+                    let counts = reads.classes.iter().find(|(id, _)| *id == e.id);
+                    let shares = counts.map(|(_, counts)| grid.shares(counts)).unwrap_or_default();
+                    bivariate(&mut pm, r, (key, &grid), (&shares, layout.decimal_comma), paper_under(layout, e), ppp as f32);
+                }
+                None => placeholder(&mut pm, r, "Bivariate Key", ppp),
+            },
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
                 draw_rectangle(&mut pm, r, (*fill, *outline, *width, *radius, dash.as_ref()), ppp, Transform::identity());
             }
@@ -1410,21 +1421,27 @@ fn draw_page(
                 // Each head: a filled triangle, its tip on the line's end.
                 let half = (head_len * 0.45).max(stroke_w);
                 for (tip, (dx, dy)) in [(at_start, a, (-ux, -uy)), (at_end, b, (ux, uy))].into_iter().filter(|h| h.0).map(|h| (h.1, h.2)) {
-                    let base = (tip.0 - dx * head_len, tip.1 - dy * head_len);
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(tip.0, tip.1);
-                    pb.line_to(base.0 - dy * half, base.1 + dx * half);
-                    pb.line_to(base.0 + dy * half, base.1 - dx * half);
-                    pb.close();
-                    if let Some(p) = pb.finish() {
-                        pm.fill_path(&p, &paint(*color, 1.0), FillRule::Winding, Transform::identity(), None);
-                    }
+                    arrow_head(&mut pm, tip, (dx, dy), (head_len, half), *color);
                 }
             }
         }
     }
     pm.layer(None);
     Some(pm)
+}
+
+/// An arrow's head: a filled triangle, its tip at `tip` and pointing along `(dx, dy)` (a unit
+/// vector), `length` long and `half` wide on either side.
+fn arrow_head(pm: &mut Canvas, tip: (f32, f32), (dx, dy): (f32, f32), (length, half): (f32, f32), color: Rgba) {
+    let base = (tip.0 - dx * length, tip.1 - dy * length);
+    let mut pb = PathBuilder::new();
+    pb.move_to(tip.0, tip.1);
+    pb.line_to(base.0 - dy * half, base.1 + dx * half);
+    pb.line_to(base.0 + dy * half, base.1 - dx * half);
+    pb.close();
+    if let Some(p) = pb.finish() {
+        pm.fill_path(&p, &paint(color, 1.0), FillRule::Winding, Transform::identity(), None);
+    }
 }
 
 /// `stroke` dashed along `path` by an element's pattern (points, at `ppp` pixels a point), as a
@@ -1665,11 +1682,17 @@ pub(crate) fn element_shadow(
     let Some((caster, (ax, ay, aw, ah), outline_reach, degrees)) = caster(page, e, sk) else { return Cast::Nothing };
     // The box it is drawn in and the page's part, in `sk` pixels from the page's corner. A map
     // frame's origin is rounded on the page's pixel grid (`k`), as `draw_page` places it, before
-    // converting to `sk`, so recorded output above 300 dpi stays aligned with the frame.
+    // converting to `sk`, so recorded output above 300 dpi stays aligned with the frame. Every
+    // caster but a picture clamps its size to a whole page pixel (`k`) before converting to `sk`,
+    // as `draw_page` does; a picture keeps its unclamped box, as `draw_picture` draws it.
     let to_sk = sk / k;
-    let (ex, ey, ew, eh) = match &caster {
-        Caster::Frame { .. } => ((ax * k).round() * to_sk, (ay * k).round() * to_sk, (aw * sk).max(1.0), (ah * sk).max(1.0)),
-        _ => (ax * sk, ay * sk, (aw * sk).max(1.0), (ah * sk).max(1.0)),
+    let (ex, ey) = match &caster {
+        Caster::Frame { .. } => ((ax * k).round() * to_sk, (ay * k).round() * to_sk),
+        _ => (ax * sk, ay * sk),
+    };
+    let (ew, eh) = match &caster {
+        Caster::Picture { .. } => (aw * sk, ah * sk),
+        _ => ((aw * k).max(1.0) * to_sk, (ah * k).max(1.0) * to_sk),
     };
     let (px0, py0) = ((f64::from(bounds.x()) * to_sk).round(), (f64::from(bounds.y()) * to_sk).round());
     let (px1, py1) = (px0 + (f64::from(bounds.width()) * to_sk).round(), py0 + (f64::from(bounds.height()) * to_sk).round());
@@ -1817,6 +1840,12 @@ fn decimal(s: String, comma: bool) -> String {
             c => c,
         })
         .collect()
+}
+
+/// What the page shows under element `e`: its paper, and the element's background over that.
+fn paper_under(layout: &Layout, e: &rustgis_map::layout::Element) -> Rgba {
+    let paper = layout.paper.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF));
+    e.background.as_ref().map_or(paper, |b| paper.lerp(b.fill.with_alpha(255), f64::from(b.fill.a()) / 255.0))
 }
 
 /// A grey box with `label` in it, where a frame's map can't be drawn.
@@ -2030,6 +2059,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
@@ -2221,7 +2252,7 @@ pub(crate) fn pin_mismatches(what: &str, got: &[(String, u64)], pinned: &[u64]) 
 
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "layout/anchor_tests.rs"]
