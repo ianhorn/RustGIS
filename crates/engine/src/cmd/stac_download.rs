@@ -340,6 +340,93 @@ mod desktop {
         }
     }
 
+    /// What one item's download came to.
+    type Fetched = Result<(PathBuf, Option<claims::Claim>, bool, ListEntry), (Option<String>, String)>;
+
+    /// The most files fetched at once. They wait on the network, not the processor, so the count is
+    /// its own ([`rustgis_data::threads`]): enough to fill a fast link with several small files, few
+    /// enough for a catalog that limits one client's connections. The user's thread setting lowers it.
+    const CONNECTIONS: usize = 4;
+
+    /// The longest a server's own "try again in" (a 429 or 503 with a wait) is waited for, once.
+    const MOST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    #[cfg(test)]
+    thread_local! {
+        /// For tests: the connections to use in place of [`CONNECTIONS`], set on the test's thread.
+        static TEST_CONNECTIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The connections to fetch `items` items on: [`CONNECTIONS`], the user's thread setting at most,
+    /// and one for one item.
+    fn connections(items: usize) -> usize {
+        #[cfg(test)]
+        if let Some(n) = TEST_CONNECTIONS.with(std::cell::Cell::get) {
+            return n.min(items).max(1);
+        }
+        CONNECTIONS.min(rustgis_data::threads::max()).min(items).max(1)
+    }
+
+    /// Fetches every item on `connections` threads, each result in the place of its item; an item
+    /// not reached because Cancel came first is `None`. Each thread looks at Cancel before taking the
+    /// next item and counts an item when it is done. A thread the system refuses costs speed, not the run.
+    fn fetch_all(
+        items: &[Value],
+        asset: Option<&str>,
+        folder: &Path,
+        anonymous: bool,
+        login: Option<&Carried>,
+        connections: usize,
+    ) -> Vec<Option<Fetched>> {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<Fetched>>> = Mutex::new(items.iter().map(|_| None).collect());
+        let (probe, guard) = (rustgis_data::progress::current(), rustgis_data::open_guard::current());
+        let work = || {
+            let _probe = rustgis_data::progress::install(probe.clone());
+            rustgis_data::open_guard::with_guard(guard.clone(), || {
+                while rustgis_data::progress::check().is_ok() {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(given) = items.get(i) else { break };
+                    let got = one_waiting(given, asset, folder, anonymous, login);
+                    if let Some(slot) = slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
+                        *slot = Some(got);
+                    }
+                    if rustgis_data::progress::step(1).is_err() {
+                        break;
+                    }
+                }
+            });
+        };
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..connections).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
+            work();
+            for h in others {
+                if let Err(p) = h.join() {
+                    std::panic::resume_unwind(p);
+                }
+            }
+        });
+        slots.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// [`one`], and once more after the wait a server asked for (a 429 or 503 saying how long), when it
+    /// is short: several connections at once are likelier to meet one. The wait looks at Cancel.
+    fn one_waiting(given: &Value, asset: Option<&str>, folder: &Path, anonymous: bool, login: Option<&Carried>) -> Fetched {
+        let got = one(given, asset, folder, anonymous, login);
+        let Err((_, why)) = &got else { return got };
+        let Some(wait) = crate::render::rustgis_tiles::cache::retry_after(why).filter(|w| *w <= MOST_WAIT) else { return got };
+        let until = web_time::Instant::now() + wait;
+        while web_time::Instant::now() < until {
+            if rustgis_data::progress::check().is_err() {
+                return got;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        one(given, asset, folder, anonymous, login)
+    }
+
     fn download(
         items: &[Value],
         asset: Option<&str>,
@@ -361,9 +448,14 @@ mod desktop {
         let (mut codes, mut bare) = (Vec::new(), Vec::new());
         let (mut reused, mut shortened, mut collection_omitted) = (0usize, 0usize, 0usize);
         let mut kept: Vec<claims::Claim> = Vec::new();
-        for (n, given) in items.iter().enumerate() {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            match one(given, asset, folder, anonymous, login) {
+        // The items go over several connections at once, a file each; what each gave is taken in the
+        // order of the items, as one connection would have taken it, so the answer and the list are the
+        // same whatever the count. Every result is taken before Cancel is looked at, so the files the
+        // other connections made are in `made` to be taken away.
+        let got = fetch_all(items, asset, folder, anonymous, login, connections(items.len()));
+        for (n, got) in got.into_iter().enumerate() {
+            let Some(got) = got else { continue };
+            match got {
                 Ok((path, had, cut, entry)) => {
                     let saved = path.display().to_string();
                     // Two ticked items may name one address: one file, counted once.
@@ -390,8 +482,8 @@ mod desktop {
                     failed.push(format!("{name}: {why}"));
                 }
             }
-            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         if files.is_empty() {
             // One cause for every item (the server can't be reached) leads, once (#4972).
             let shared = codes.first().copied().flatten().filter(|code| codes.iter().all(|c| *c == Some(*code)));
@@ -1003,6 +1095,8 @@ mod desktop {
             let items: Vec<Value> = ids.iter().map(|id| json!({"url": format!("{base}/{id}.json")})).collect();
             let s = Session::new(crate::Project::default());
             let work = download_work(&s, &json!({"items": items, "folder": folder})).unwrap();
+            // One connection, as the single-threaded server and the order these tests rely on need.
+            TEST_CONNECTIONS.with(|c| c.set(Some(1)));
             let installed = rustgis_data::progress::install(Some(stop));
             let done = work();
             drop(installed);
@@ -1021,6 +1115,149 @@ mod desktop {
             assert_eq!(done.err().as_deref(), Some("cancelled"));
             // The rest of the file was never read: the reader went away with most of it unsent.
             assert!(sent < 32 << 20, "{sent} bytes were sent");
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// What the threaded server saw: the most `.tif` files in flight at once, and how many `hold`
+        /// files had sent their first bytes.
+        #[derive(Default)]
+        struct Seen {
+            inflight: std::sync::atomic::AtomicUsize,
+            most: std::sync::atomic::AtomicUsize,
+            held: std::sync::atomic::AtomicUsize,
+            release: AtomicBool,
+        }
+
+        /// A server that answers each connection on a thread of its own: `<id>.json` items whose `data`
+        /// asset is `<id>.tif`, 1 KiB after a short wait, so downloads overlap; a `hold…` file sends a
+        /// part, counts itself, and waits for `release`. Stops when dropped.
+        fn serve_many(ids: &[&str], seen: Arc<Seen>) -> Server {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (ids, seen) = (ids.clone(), seen.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
+                            if !ids.contains(&id) {
+                                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            } else if path.ends_with(".json") {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                                "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else {
+                                let now = seen.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                                seen.most.fetch_max(now, Ordering::SeqCst);
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                if id.starts_with("hold") {
+                                    let _ = s.write_all(&[7u8; 512]);
+                                    let _ = s.flush();
+                                    seen.held.fetch_add(1, Ordering::SeqCst);
+                                    let until = std::time::Instant::now() + PATIENCE; // test-wait: the test releases it
+                                    while !seen.release.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                                        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polls for the test's release; the deadline only ends a failed test
+                                    }
+                                    let _ = s.write_all(&[7u8; 512]);
+                                } else {
+                                    std::thread::sleep(std::time::Duration::from_millis(200)); // test-wait: holds each file long enough for downloads to overlap
+                                    let _ = s.write_all(&[7u8; 1024]);
+                                }
+                                seen.inflight.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        });
+                    }
+                })
+                .unwrap();
+            Server { base: format!("http://{addr}"), addr, done }
+        }
+
+        /// Downloads `ids` from `server` into `folder` on `connections` connections.
+        fn download_on(server: &Server, ids: &[&str], folder: &Path, connections: usize) -> Result<Wrote, String> {
+            let items: Vec<Value> = ids.iter().map(|id| json!({"url": format!("{}/{id}.json", server.base)})).collect();
+            let s = Session::new(crate::Project::default());
+            TEST_CONNECTIONS.with(|c| c.set(Some(connections)));
+            download_work(&s, &json!({"items": items, "folder": folder, "list": "m.json"})).unwrap()()
+        }
+
+        /// Several files arrive at once, and the answer, the files and the list are those of one
+        /// connection, in the order of the items.
+        #[test]
+        fn files_download_on_several_connections_with_the_answer_of_one() {
+            let ids = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+            let (one, four) = (Arc::new(Seen::default()), Arc::new(Seen::default()));
+            let base = std::env::temp_dir().join(format!("rustgis-stac-par-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let (a, b) = (base.join("one"), base.join("four"));
+            let (server_one, server_four) = (serve_many(&ids, one.clone()), serve_many(&ids, four.clone()));
+            let first = download_on(&server_one, &ids, &a, 1).unwrap();
+            let second = download_on(&server_four, &ids, &b, 4).unwrap();
+            assert_eq!(one.most.load(Ordering::SeqCst), 1, "one connection fetches one file at a time");
+            let most = four.most.load(Ordering::SeqCst);
+            assert!((2..=4).contains(&most), "{most} files were in flight at once");
+            // A file's name ends in a digest of its address (the two servers differ), so the items are
+            // told by the id in front, and the files by their place.
+            let files = |w: &Wrote| -> Vec<PathBuf> {
+                w.answer["files"].as_array().unwrap().iter().map(|f| PathBuf::from(f.as_str().unwrap())).collect()
+            };
+            let id_of = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().split('_').next().unwrap_or_default().to_string();
+            let (fa, fb) = (files(&first), files(&second));
+            assert_eq!(fa.iter().map(id_of).collect::<Vec<_>>(), ids, "the order of the items");
+            assert_eq!(fb.iter().map(id_of).collect::<Vec<_>>(), ids, "the order of the items");
+            assert_eq!(first.answer["downloaded"], second.answer["downloaded"]);
+            for (x, y) in fa.iter().zip(&fb) {
+                assert_eq!(std::fs::read(x).unwrap(), std::fs::read(y).unwrap(), "{}", x.display());
+            }
+            let order = |dir: &Path| -> Vec<String> {
+                let list: Value = serde_json::from_slice(&std::fs::read(dir.join("m.json")).unwrap()).unwrap();
+                list["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap().to_string()).collect()
+            };
+            assert_eq!(order(&a), order(&b));
+            assert!(left(&b).iter().all(|n| !n.ends_with(".part")), "{:?}", left(&b));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// Cancel with several files arriving takes every one of them away, and a file left by none.
+        #[test]
+        fn cancel_with_several_files_arriving_leaves_nothing() {
+            let ids = ["hold0", "hold1", "hold2", "hold3"];
+            let seen = Arc::new(Seen::default());
+            let server = serve_many(&ids, seen.clone());
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-par-cancel-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let stop = Arc::new(Stop::default());
+            let (flag, watch) = (stop.clone(), seen.clone());
+            let helper = std::thread::Builder::new()
+                .spawn(move || {
+                    // test-wait: two files have begun, so they are in flight together; the timeout only ends a failed test
+                    let until = std::time::Instant::now() + PATIENCE;
+                    while watch.held.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polls until two files have begun; the deadline only ends a failed test
+                    }
+                    flag.0.store(true, Ordering::Relaxed);
+                    watch.release.store(true, Ordering::SeqCst);
+                })
+                .unwrap();
+            let installed = rustgis_data::progress::install(Some(stop));
+            let done = download_on(&server, &ids, &folder, 4);
+            drop(installed);
+            let _ = helper.join();
+            assert!(seen.held.load(Ordering::SeqCst) >= 2, "two files were in flight together");
+            assert_eq!(done.err().as_deref(), Some("cancelled"));
             assert!(left(&folder).is_empty(), "{:?}", left(&folder));
             let _ = std::fs::remove_dir_all(&folder);
         }
