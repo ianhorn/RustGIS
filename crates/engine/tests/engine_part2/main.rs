@@ -364,7 +364,11 @@ fn exporting_features_adds_or_replaces_a_table_in_an_existing_geopackage() {
     let out =
         s.run("share.exportLayer", &json!({"layer": "Countries", "path": path, "mode": "replaceTable", "tableName": "Cities"})).unwrap();
     assert_eq!(out["replaced"].as_bool(), Some(true));
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("replaced its table Cities, dropping")));
+    // The old table had nothing the new one is made without, so replacing it is no loss.
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect();
+    assert!(said.iter().any(|(loss, t)| loss.is_none() && t.ends_with("replaced its table Cities")), "{said:?}");
+    let detail = Some(rustgis_data::loss::LossCode::DroppedTableDetail);
+    assert!(said.iter().all(|(loss, _)| *loss != detail), "{said:?}");
     let countries = s.map().layer_by_name("Countries").map(|l| l.dataset.features.len()).unwrap();
     let count = |t: &str| rustgis_data::source::open_path(&path, Some(t)).unwrap().info().count;
     assert_eq!(count("Cities"), Some(countries as u64));
@@ -14959,7 +14963,7 @@ fn a_parquet_table_whose_server_stops_answering_ranges_is_downloaded() {
                 char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize])
             })
             .collect();
-        ds.features.push_row(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
+        ds.features.push_row(Feature::new(i, None, vec![Cell::Int(i as i64), Cell::Text(b)]));
     }
     let body = std::sync::Arc::new(rustgis_data::source::parquet::write(&ds).unwrap());
     assert!(body.len() > 256 << 10, "{}", body.len());
