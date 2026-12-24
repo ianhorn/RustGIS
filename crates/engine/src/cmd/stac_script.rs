@@ -1,0 +1,592 @@
+//! `stac.exportScript`: a STAC search as a script that makes the same request without RustGIS, in
+//! Python (pystac-client), a Jupyter notebook, bash (curl), Windows cmd (curl), R (httr2) or Rust
+//! (ureq).
+//!
+//! The script holds what the pane sends: the address of the API and the body `stac::search_body`
+//! builds from the same parameters `stac.search` reads (area, dates, cloud limit, sort,
+//! collections), so it can't drift from the search. It never holds a login: an address with one, or
+//! a saved connection, is refused instead. A static catalog has no search to ask, so it is refused
+//! too.
+
+use serde_json::{Value, json};
+
+use super::history::{code_path_in, py, shell, written_file_in, written_in};
+use super::{ps, stac};
+use crate::render::rustgis_tiles::stac as tiles;
+use crate::{CmdResult, CommandSpec as C, Session};
+
+pub fn commands() -> Vec<C> {
+    vec![
+        // A `path` writes the text to a file too: the file-write effect then comes with the path
+        // (`policy::effects::declared`), so the access level and protected files apply to it.
+        C::new("stac.exportScript", "Export STAC Search As Script", "Home › Add › Web Data › STAC Search", export)
+            .inputs(|_, p| written_file_in(p, Kind::from_params(p).map_or(ALL_EXTENSIONS, |k| k.extensions())))
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .null_path_in_memory()
+            .view()
+            .params(
+                r#"{"as"?: "python" (default, pystac-client)|"notebook" (.ipynb)|"bash" (curl)|"cmd" (Windows, curl)|"r" (httr2)|"rust" (ureq), "path"?: ".py, .ipynb, .sh, .cmd or .bat, .r, .rs file to write the script to as well, as its kind says (replaced when it is there)", "url"?: the API's address (as stac.search takes it), "collections"?: ids, "bbox"?: [west, south, east, north]|"view", "intersects"?: "selection"|a GeoJSON geometry, "layer"?, "buffer"?, "unit"?, "datetime"?, "limit"?, "maxCloud"?, "sortby"?, "connection"?: refused, a script holds no login} → {fileName, text, kind, url: the address the script searches, path?: the file written}. The search is the one stac.search makes, so the script asks what the app asks. It holds no login: a connection or an address with a password or a token is refused, and so is a static catalog, which has no search to ask."#,
+            ),
+    ]
+}
+
+/// What the script is written in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Python,
+    Notebook,
+    Bash,
+    Cmd,
+    R,
+    Rust,
+}
+
+/// Every extension a script is written to, for a `path` whose kind isn't readable.
+const ALL_EXTENSIONS: &[&str] = &["py", "ipynb", "sh", "cmd", "bat", "r", "rs"];
+
+impl Kind {
+    fn parse(name: &str) -> Result<Kind, String> {
+        Ok(match name.trim().to_ascii_lowercase().as_str() {
+            "python" | "py" => Kind::Python,
+            "notebook" | "ipynb" | "jupyter" => Kind::Notebook,
+            "bash" | "sh" | "curl" => Kind::Bash,
+            "cmd" | "bat" | "windows" => Kind::Cmd,
+            "r" => Kind::R,
+            "rust" | "rs" => Kind::Rust,
+            other => return Err(format!("unknown kind '{other}': python, notebook, bash, cmd, r or rust")),
+        })
+    }
+
+    fn from_params(p: &Value) -> Result<Kind, String> {
+        Kind::parse(ps(p, "as").unwrap_or("python"))
+    }
+
+    /// The extensions a file of this kind may have.
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Kind::Python => &["py"],
+            Kind::Notebook => &["ipynb"],
+            Kind::Bash => &["sh"],
+            Kind::Cmd => &["cmd", "bat"],
+            Kind::R => &["r"],
+            Kind::Rust => &["rs"],
+        }
+    }
+
+    /// The name offered when the text is a download.
+    fn file_name(self) -> String {
+        let ext = match self {
+            Kind::R => "R",
+            other => other.extensions().first().copied().unwrap_or("txt"),
+        };
+        format!("stac_search.{ext}")
+    }
+}
+
+/// The most a script may hold: a search area past this is refused, not cut.
+const MOST_BYTES: usize = 4 << 20;
+
+/// The longest line a `.cmd` file may have (cmd reads 8191 characters of one), with room to spare.
+const CMD_LINE: usize = 6000;
+
+/// The request a search makes: where, and with what body.
+struct Request {
+    /// The API's address, the root its search is found from.
+    api: String,
+    /// The address the search is posted to.
+    post: String,
+    /// What is posted: `stac::search_body`.
+    body: Value,
+}
+
+fn export(s: &mut Session, p: &Value) -> CmdResult {
+    let kind = Kind::from_params(p)?;
+    code_path_in(p, kind.extensions())?;
+    if p.get("connection").is_some_and(|c| !c.is_null()) {
+        return Err("a script holds no login, so it can't use a saved connection: leave connection out, for an API that needs none".into());
+    }
+    // Checked as given: `tiles::api` drops a query and a user without saying.
+    if ps(p, "url").is_some_and(|u| crate::sources::redact_output(u) != u) {
+        return Err("the address holds a login (a password or a token): a script can't keep one, so give the address without it".into());
+    }
+    let api = tiles::api(ps(p, "url"))?;
+    if tiles::catalog::is_static(&api) {
+        return Err("this catalog has no search to ask (RustGIS reads its files itself): a script can't search it".into());
+    }
+    for ignored in ["phase", "properties", "footprints", "anonymous"] {
+        if p.get(ignored).is_some_and(|v| !v.is_null()) {
+            s.warn(format!("{ignored} is not used: a script holds the search, not what the app does with its results"));
+        }
+    }
+    let (search, _) = stac::search_with_area(s, p)?;
+    let body = tiles::search_body(&search)?;
+    let request = Request { post: tiles::search_post_url(&api), api, body };
+    let text = match kind {
+        Kind::Python => python(&request)?,
+        Kind::Notebook => notebook(&request)?,
+        Kind::Bash => bash(&request),
+        Kind::Cmd => cmd(&request)?,
+        Kind::R => r(&request),
+        Kind::Rust => rust(&request),
+    };
+    if text.len() > MOST_BYTES {
+        return Err(format!("the script is too large ({} MB at most): narrow the search area", MOST_BYTES >> 20));
+    }
+    let name = kind.file_name();
+    // The file holds the text, unless it is a download, which the caller can't read back.
+    let answer = if p.get("path").is_some_and(|path| !path.is_null()) && !s.downloads_files() {
+        json!({"fileName": name, "kind": format!("{kind:?}").to_lowercase(), "url": request.post})
+    } else {
+        json!({"fileName": name, "kind": format!("{kind:?}").to_lowercase(), "url": request.post, "text": text})
+    };
+    written_in(s, "stac.exportScript", p, &text, answer, kind.extensions())
+}
+
+/// `t` on one line, for a comment in any of the languages.
+fn comment_text(t: &str) -> String {
+    super::history::line(t)
+}
+
+/// The keys of a search body the scripts know how to carry.
+const KNOWN: &[&str] = &["limit", "collections", "bbox", "intersects", "datetime", "query", "sortby"];
+
+/// The first key of `body` the scripts don't carry: a search field added to the request without
+/// the scripts learning it would otherwise leave them asking something else.
+fn unknown_field(body: &Value) -> Option<&str> {
+    body.as_object()?.keys().map(String::as_str).find(|k| !KNOWN.contains(k))
+}
+
+/// The Python of the search, as `pystac-client` asks it.
+fn python_code(r: &Request) -> Result<String, String> {
+    if let Some(k) = unknown_field(&r.body) {
+        return Err(format!("the search has a field ({k}) the script doesn't carry"));
+    }
+    let mut args = String::new();
+    for key in ["collections", "bbox", "intersects", "datetime", "query", "sortby"] {
+        if let Some(v) = r.body.get(key) {
+            args.push_str(&format!("    {key}={},\n", py(v, 1)));
+        }
+    }
+    let limit = r.body.get("limit").and_then(Value::as_u64).unwrap_or(10);
+    Ok(format!(
+        "from pystac_client import Client\n\ncatalog = Client.open({})\nsearch = catalog.search(\n{args}    max_items={limit},\n    limit={limit},\n)\nitems = list(search.items())\nprint(f\"{{len(items)}} items\")\nfor item in items:\n    print(item.id, item.datetime, item.properties.get(\"eo:cloud_cover\"))\n",
+        super::history::quoted(&r.api)
+    ))
+}
+
+fn python(r: &Request) -> Result<String, String> {
+    Ok(format!("# A STAC search, from RustGIS ({}).\n# Needs: pip install pystac-client\n\n{}", comment_text(&r.api), python_code(r)?))
+}
+
+/// The search as a Jupyter notebook (nbformat 4.5): what it is, the install, the search.
+fn notebook(r: &Request) -> Result<String, String> {
+    let cell = |kind: &str, id: &str, source: &str| {
+        let lines: Vec<&str> = source.split_inclusive('\n').collect();
+        let mut c = json!({"cell_type": kind, "id": id, "metadata": {}, "source": lines});
+        if kind == "code" {
+            c["execution_count"] = Value::Null;
+            c["outputs"] = json!([]);
+        }
+        c
+    };
+    let intro = format!(
+        "# A STAC search\n\nMade by RustGIS from the search in its STAC pane. It asks `{}`.\n",
+        comment_text(&r.api).replace('`', "'")
+    );
+    let doc = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python"},
+        },
+        "cells": [
+            cell("markdown", "rustgis-intro", &intro),
+            cell("code", "rustgis-install", "%pip install pystac-client\n"),
+            cell("code", "rustgis-search", python_code(r)?.trim_end()),
+        ],
+    });
+    serde_json::to_string_pretty(&doc).map(|t| t + "\n").map_err(|e| e.to_string())
+}
+
+/// A heredoc delimiter no line of `body` is.
+fn delimiter(body: &str) -> String {
+    let mut d = "RUSTGIS_SEARCH".to_string();
+    while body.lines().any(|l| l == d) {
+        d.push('_');
+    }
+    d
+}
+
+fn bash(r: &Request) -> String {
+    let body = serde_json::to_string_pretty(&r.body).unwrap_or_default();
+    let d = delimiter(&body);
+    format!(
+        "#!/usr/bin/env bash\n# A STAC search, from RustGIS ({}).\n# Needs curl. This is the first page of the answer; its \"next\" link, if any, is the next.\nset -euo pipefail\n\ncurl --silent --show-error --fail-with-body \\\n  --request POST {} \\\n  --header 'Content-Type: application/json' \\\n  --header 'Accept: application/geo+json' \\\n  --data-binary @- <<'{d}'\n{body}\n{d}\n",
+        comment_text(&r.api),
+        shell(&r.post)
+    )
+}
+
+/// `v` as compact JSON in which every character a batch file could read as more than text, and
+/// every one that isn't printable ASCII, is a `\u` escape: the lines an `echo` writes then read
+/// back as the same JSON.
+fn cmd_json(v: &Value, out: &mut String) {
+    fn text(t: &str, out: &mut String) {
+        out.push('"');
+        for c in t.chars() {
+            if c.is_ascii_alphanumeric() || " ._:/,+-".contains(c) {
+                out.push(c);
+            } else {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
+            }
+        }
+        out.push('"');
+    }
+    match v {
+        Value::String(t) => text(t, out),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                cmd_json(x, out);
+            }
+            out.push(']');
+        }
+        Value::Object(o) => {
+            out.push('{');
+            for (i, (k, x)) in o.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                text(k, out);
+                out.push(':');
+                cmd_json(x, out);
+            }
+            out.push('}');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// `t` cut after a comma outside a string wherever a line would pass `most`: JSON allows a line
+/// break between its tokens, which a string's text never holds (it is escaped).
+fn lines_of(t: &str, most: usize) -> Vec<String> {
+    let (mut lines, mut line, mut in_string, mut escaped) = (Vec::new(), String::new(), false, false);
+    for c in t.chars() {
+        line.push(c);
+        if in_string {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == ',' && line.len() >= most / 2 {
+            lines.push(std::mem::take(&mut line));
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// `url` in double quotes for a batch file, or why it can't be.
+fn cmd_url(url: &str) -> Result<String, String> {
+    if !url.chars().all(|c| c.is_ascii_graphic()) || url.contains('"') || url.contains('^') {
+        return Err("the address has a character a Windows cmd script can't carry safely (a quote, a caret or a non-ASCII one)".into());
+    }
+    Ok(format!("\"{}\"", url.replace('%', "%%")))
+}
+
+fn cmd(r: &Request) -> Result<String, String> {
+    let mut json = String::new();
+    cmd_json(&r.body, &mut json);
+    let lines = lines_of(&json, CMD_LINE);
+    if lines.iter().any(|l| l.len() > CMD_LINE + CMD_LINE / 2) {
+        return Err("a value in the search is too long for a Windows cmd script (a line holds 8191 characters)".into());
+    }
+    let mut out = format!(
+        "@echo off\r\nrem A STAC search, from RustGIS ({}).\r\nrem Needs curl (in Windows 10 and later). This is the first page of the answer.\r\nsetlocal\r\nset \"BODY=%TEMP%\\rustgis-stac-search.json\"\r\n",
+        comment_text(&r.api).replace('%', "%%")
+    );
+    for (i, l) in lines.iter().enumerate() {
+        // The redirection first, so a line's last digit is not read as a handle.
+        let redirect = if i == 0 { ">" } else { ">>" };
+        out.push_str(&format!("{redirect}\"%BODY%\" echo {l}\r\n"));
+    }
+    out.push_str(&format!(
+        "curl --silent --show-error --fail-with-body --request POST {} --header \"Content-Type: application/json\" --header \"Accept: application/geo+json\" --data-binary \"@%BODY%\"\r\nset \"CODE=%ERRORLEVEL%\"\r\ndel \"%BODY%\"\r\nexit /b %CODE%\r\n",
+        cmd_url(&r.post)?
+    ));
+    Ok(out)
+}
+
+/// `t` as a raw string literal of a language that spells them `<open>` + dashes/hashes + `<close>`:
+/// `prefix(n)` and `suffix(n)` with the fewest `n` the text doesn't contain the closing of.
+fn raw(t: &str, prefix: impl Fn(usize) -> String, suffix: impl Fn(usize) -> String) -> String {
+    let n = (0..).find(|n| !t.contains(&suffix(*n))).unwrap_or(0);
+    format!("{}{t}{}", prefix(n), suffix(n))
+}
+
+fn r(r: &Request) -> String {
+    let body = serde_json::to_string_pretty(&r.body).unwrap_or_default();
+    // R's raw strings: r"---( ... )---", with as many dashes as the text needs.
+    let lit = |t: &str| raw(t, |n| format!("r\"{}(", "-".repeat(n)), |n| format!("){}\"", "-".repeat(n)));
+    format!(
+        "# A STAC search, from RustGIS ({}).\n# Needs R 4.1 or later and httr2: install.packages(\"httr2\")\nlibrary(httr2)\n\nbody <- {}\n\nresponse <- request({}) |>\n  req_headers(Accept = \"application/geo+json\") |>\n  req_body_raw(body, type = \"application/json\") |>\n  req_perform()\nfound <- resp_body_json(response)\ncat(length(found$features), \"items\\n\")\nfor (item in found$features) {{\n  cat(item$id, item$properties$datetime, \"\\n\")\n}}\n",
+        comment_text(&r.api),
+        lit(&body),
+        lit(&r.post)
+    )
+}
+
+fn rust(r: &Request) -> String {
+    let body = serde_json::to_string_pretty(&r.body).unwrap_or_default();
+    // Rust's raw strings: r#"..."#, with as many hashes as the text needs.
+    let lit = |t: &str| raw(t, |n| format!("r{}\"", "#".repeat(n)), |n| format!("\"{}", "#".repeat(n)));
+    format!(
+        "// A STAC search, from RustGIS ({}).\n//\n// In a new project: cargo add ureq serde_json, then put this in src/main.rs.\n// This is the first page of the answer; its \"next\" link, if any, is the next.\n\nfn main() -> Result<(), Box<dyn std::error::Error>> {{\n    let body = {};\n    let mut response = ureq::post({})\n        .header(\"Content-Type\", \"application/json\")\n        .header(\"Accept\", \"application/geo+json\")\n        .send(body)?;\n    let found: serde_json::Value = serde_json::from_str(&response.body_mut().read_to_string()?)?;\n    let items = found[\"features\"].as_array().cloned().unwrap_or_default();\n    println!(\"{{}} items\", items.len());\n    for item in &items {{\n        println!(\"{{}} {{}}\", item[\"id\"], item[\"properties\"][\"datetime\"]);\n    }}\n    Ok(())\n}}\n",
+        comment_text(&r.api),
+        lit(&body),
+        lit(&r.post)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A value that is a quote, a percent, a shell and a batch file's specials, and a newline, in a
+    /// collection name and a date: what every script has to carry as text.
+    const HOSTILE: &str = "a\"b%PATH%&calc|x^y<z>!'`$(id)\\q\n\u{e9}\u{1f30d}";
+
+    fn search_in(collections: &[&str]) -> tiles::Search {
+        tiles::Search {
+            collections: collections.iter().map(|c| c.to_string()).collect(),
+            bbox: Some([10.0, 45.0, 11.5, 46.25]),
+            datetime: Some("2024-01-01/2024-02-01".into()),
+            limit: 25,
+            max_cloud: Some(20.0),
+            sortby: Some("-properties.datetime".into()),
+            intersects: None,
+        }
+    }
+
+    fn request(collections: &[&str]) -> Request {
+        let body = tiles::search_body(&search_in(collections)).unwrap();
+        let api = "https://example.test/stac/v1".to_string();
+        Request { post: tiles::search_post_url(&api), api, body }
+    }
+
+    /// The text between `open` and `close`, the first of each.
+    fn between<'a>(text: &'a str, open: &str, close: &str) -> &'a str {
+        let from = text.find(open).map(|i| i + open.len()).unwrap();
+        let len = text[from..].find(close).unwrap();
+        &text[from..from + len]
+    }
+
+    #[test]
+    fn bash_holds_the_body_as_it_was() {
+        let r = request(&[HOSTILE, "sentinel-2-l2a"]);
+        let text = bash(&r);
+        let body: Value = serde_json::from_str(between(&text, "<<'RUSTGIS_SEARCH'\n", "\nRUSTGIS_SEARCH\n")).unwrap();
+        assert_eq!(body, r.body);
+        assert!(text.contains("--request POST 'https://example.test/stac/v1/search'"), "{text}");
+    }
+
+    #[test]
+    fn a_body_that_holds_the_delimiter_gets_another() {
+        let mut r = request(&["x"]);
+        r.body["note"] = json!("RUSTGIS_SEARCH");
+        let text = bash(&r);
+        let d = delimiter("a\nRUSTGIS_SEARCH\nb");
+        assert_eq!(d, "RUSTGIS_SEARCH_");
+    }
+
+    #[test]
+    fn a_batch_file_holds_the_body_as_it_was_and_nothing_a_batch_file_reads() {
+        let r = request(&[HOSTILE, "sentinel-2-l2a"]);
+        let text = cmd(&r).unwrap();
+        assert!(text.contains("\r\n") && !text.replace("\r\n", "").contains('\n'), "every line ends in CR LF");
+        let mut json = String::new();
+        let mut echoed = 0;
+        for line in text.split("\r\n") {
+            if let Some(rest) = line.strip_prefix(">\"%BODY%\" echo ").or_else(|| line.strip_prefix(">>\"%BODY%\" echo ")) {
+                echoed += 1;
+                // What follows `echo` holds none of what a batch file reads as more than text.
+                assert!(rest.chars().all(|c| c.is_ascii_alphanumeric() || " ._:/,+-{}[]\"\\".contains(c)), "{rest}");
+                json.push_str(rest);
+            }
+        }
+        assert!(echoed >= 1);
+        assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), r.body);
+        assert!(text.contains("\"https://example.test/stac/v1/search\""), "{text}");
+    }
+
+    #[test]
+    fn a_long_body_is_split_between_tokens_and_a_batch_file_line_stays_short() {
+        let many: Vec<String> = (0..2000).map(|i| format!("collection-number-{i}")).collect();
+        let mut r = request(&["x"]);
+        r.body["collections"] = json!(many);
+        let text = cmd(&r).unwrap();
+        let lines: Vec<&str> = text.split("\r\n").filter(|l| l.contains("echo ")).collect();
+        assert!(lines.len() > 5, "{} lines", lines.len());
+        assert!(lines.iter().all(|l| l.len() < 8000), "a line passes what cmd reads");
+        let json: String = lines.iter().filter_map(|l| l.split_once(" echo ").map(|(_, r)| r)).collect();
+        assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), r.body);
+    }
+
+    #[test]
+    fn an_address_a_batch_file_cant_carry_is_refused() {
+        let mut r = request(&["x"]);
+        r.post = "https://example.test/a^b/search".into();
+        assert!(cmd(&r).unwrap_err().contains("can't carry"));
+        r.post = "https://example.test/a\"b".into();
+        assert!(cmd(&r).is_err());
+        r.post = "https://example.test/50%/search".into();
+        assert!(cmd(&r).unwrap().contains("\"https://example.test/50%%/search\""));
+    }
+
+    #[test]
+    fn r_and_rust_hold_the_body_as_it_was_whatever_it_has_in_it() {
+        let mut r = request(&[HOSTILE, "x"]);
+        // Text that closes both languages' raw strings at their shortest.
+        r.body["note"] = json!("end )--\" and \"# and \"## and )---\"");
+        let text = super::r(&r);
+        let from = text.find("body <- r\"").unwrap() + "body <- r\"".len();
+        let dashes = text[from..].chars().take_while(|c| *c == '-').count();
+        let open = from + dashes + 1;
+        let close = format!("){}\"", "-".repeat(dashes));
+        let body: Value = serde_json::from_str(&text[open..open + text[open..].find(&close).unwrap()]).unwrap();
+        assert_eq!(body, r.body);
+
+        let text = rust(&r);
+        let from = text.find("let body = r").unwrap() + "let body = r".len();
+        let hashes = text[from..].chars().take_while(|c| *c == '#').count();
+        let open = from + hashes + 1;
+        let close = format!("\"{};", "#".repeat(hashes));
+        let body: Value = serde_json::from_str(&text[open..open + text[open..].find(&close).unwrap()]).unwrap();
+        assert_eq!(body, r.body);
+    }
+
+    #[test]
+    fn python_carries_each_part_of_the_search() {
+        let r = request(&[HOSTILE]);
+        let text = python(&r).unwrap();
+        assert!(text.contains(&format!("collections=[{}]", super::super::history::quoted(HOSTILE))), "{text}");
+        assert!(text.contains("bbox=[10.0, 45.0, 11.5, 46.25]"), "{text}");
+        assert!(text.contains("datetime=\"2024-01-01T00:00:00Z/2024-02-01T23:59:59Z\""), "{text}");
+        assert!(text.contains("\"eo:cloud_cover\"") && text.contains("\"lte\": 20.0"), "{text}");
+        assert!(text.contains("\"field\": \"properties.datetime\"") && text.contains("\"direction\": \"desc\""), "{text}");
+        assert!(text.contains("max_items=25,") && text.contains("Client.open(\"https://example.test/stac/v1\")"), "{text}");
+        // The body's quote and newline are escapes in the literal, so no line of it is broken.
+        assert!(!text.contains("a\"b"), "{text}");
+    }
+
+    #[test]
+    fn a_field_the_scripts_dont_carry_is_refused() {
+        let mut r = request(&["x"]);
+        r.body["filter"] = json!({"op": "="});
+        assert!(python(&r).unwrap_err().contains("filter"));
+        assert!(notebook(&r).is_err());
+    }
+
+    #[test]
+    fn the_notebook_is_a_valid_nbformat_4_5_notebook() {
+        let r = request(&[HOSTILE]);
+        let nb: Value = serde_json::from_str(&notebook(&r).unwrap()).unwrap();
+        assert_eq!((nb["nbformat"].as_u64(), nb["nbformat_minor"].as_u64()), (Some(4), Some(5)));
+        let cells = nb["cells"].as_array().unwrap();
+        let ids: std::collections::HashSet<&str> = cells.iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(ids.len(), cells.len(), "unique cell ids");
+        let source = |i: usize| cells[i]["source"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<String>();
+        assert!(source(1).starts_with("%pip install pystac-client"));
+        assert_eq!(source(2).trim_end(), python_code(&r).unwrap().trim_end());
+        assert!(cells[2]["outputs"].as_array().unwrap().is_empty());
+    }
+
+    fn run(p: Value) -> (Result<Value, String>, Vec<String>) {
+        let mut s = Session::new(crate::Project::default());
+        let mark = s.notice_mark();
+        let r = s.run("stac.exportScript", &p);
+        let said = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        (r, said)
+    }
+
+    #[test]
+    fn the_command_writes_every_kind_from_the_same_search() {
+        for (kind, needle) in [
+            ("python", "pystac_client"),
+            ("notebook", "nbformat"),
+            ("bash", "curl"),
+            ("cmd", "@echo off"),
+            ("r", "library(httr2)"),
+            ("rust", "ureq::post"),
+        ] {
+            let (r, said) = run(json!({"as": kind, "bbox": [10, 45, 11, 46], "limit": 5, "maxCloud": 10, "collections": "sentinel-2-l2a"}));
+            let a = r.unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert!(a["text"].as_str().unwrap().contains(needle), "{kind}");
+            assert_eq!(a["url"], "https://earth-search.aws.element84.com/v1/search", "{kind}");
+            assert!(said.is_empty(), "{kind}: {said:?}");
+        }
+        assert!(run(json!({"as": "fortran"})).0.unwrap_err().contains("unknown kind"));
+    }
+
+    #[test]
+    fn a_login_or_a_catalog_without_a_search_is_refused_not_left_out() {
+        let why = |p: Value| run(p).0.unwrap_err();
+        assert!(why(json!({"connection": "work"})).contains("no login"));
+        assert!(why(json!({"url": "https://user:secret@example.test/stac"})).contains("login"));
+        assert!(why(json!({"url": "https://example.test/stac?token=abc123secret"})).contains("login"));
+        assert!(why(json!({"url": "https://example.test/catalog.json"})).contains("no search"));
+    }
+
+    #[test]
+    fn a_parameter_a_script_cant_use_is_said() {
+        let (r, said) = run(json!({"bbox": [10, 45, 11, 46], "footprints": true, "phase": "x"}));
+        r.unwrap();
+        assert!(said.iter().any(|t| t.starts_with("footprints is not used")), "{said:?}");
+        assert!(said.iter().any(|t| t.starts_with("phase is not used")), "{said:?}");
+    }
+
+    #[test]
+    fn a_file_has_the_extension_its_kind_says() {
+        let dir = std::env::temp_dir().join(format!("rustgis-stac-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrong = dir.join("search.py");
+        let (r, _) = run(json!({"as": "bash", "path": wrong, "bbox": [10, 45, 11, 46]}));
+        assert!(r.unwrap_err().contains(".sh file"), "a bash script is not written to a .py file");
+        assert!(!wrong.exists());
+        let right = dir.join("search.R");
+        let (r, _) = run(json!({"as": "r", "path": right, "bbox": [10, 45, 11, 46]}));
+        let a = r.unwrap();
+        assert!(a.get("text").is_none() && a["path"].is_string(), "{a}");
+        assert!(std::fs::read_to_string(&right).unwrap().contains("httr2"));
+        let (r, _) = run(json!({"as": "cmd", "path": dir.join("project.rustgis"), "bbox": [10, 45, 11, 46]}));
+        assert!(r.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The scripts hold the body the app sends: the one a search with a drawn area posts.
+    #[test]
+    fn an_area_goes_in_as_intersects_and_replaces_the_bbox() {
+        let shape = json!({"type": "Polygon", "coordinates": [[[10, 45], [11, 45], [11, 46], [10, 45]]]});
+        let (r, said) = run(json!({"as": "bash", "intersects": shape, "bbox": [0, 0, 1, 1]}));
+        let text = r.unwrap()["text"].as_str().unwrap().to_string();
+        let body: Value = serde_json::from_str(between(&text, "<<'RUSTGIS_SEARCH'\n", "\nRUSTGIS_SEARCH\n")).unwrap();
+        assert_eq!(body["intersects"]["type"], "Polygon");
+        assert!(body.get("bbox").is_none());
+        assert!(said.iter().any(|t| t.contains("bbox")), "{said:?}");
+    }
+}
