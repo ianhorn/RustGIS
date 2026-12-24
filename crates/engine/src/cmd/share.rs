@@ -9,7 +9,7 @@ use std::path::Path;
 
 use rustgis_data::capped::Limit;
 use rustgis_data::io::{DeclarationChanges, GpkgMode, GpkgTable, GpkgWritten, PathWritten};
-use rustgis_data::loss::Note;
+use rustgis_data::loss::{LossCode, Note, Notes};
 use rustgis_data::raster::Crs;
 use rustgis_data::source::parquet::ParquetLayout;
 use rustgis_render::View;
@@ -23,8 +23,11 @@ use crate::{CommandSpec as C, Session, notice_text::NoticeText};
 fn map_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let map = s.map();
     let mut inputs = super::tiles::render_inputs(map);
-    if map.tiles.is_empty() && map.view.terrain.is_none() && !map.layers.iter().any(|l| l.is_streamed() || l.is_raster()) {
-        inputs.file_places = ps(p, "path").map(|path| vec![path.into()]);
+    // A style or an archive added with its own view is read for it before the map is drawn, shown or
+    // not ([`super::tiles::follow_style_view`]). While that one is hidden, the list of what the map
+    // draws would miss it, so nothing is listed and the export asks.
+    if super::tiles::awaited_view(s).is_none_or(|t| t.draws() && t.opacity > 0.0) {
+        inputs.list_export([map], p);
     }
     Ok(inputs)
 }
@@ -359,10 +362,26 @@ pub fn map_png_fitted(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
 }
 
 /// Renders the active map at the current view (or a requested size) to PNG bytes. Layers drawn
-/// without their cast shadows are said ([`saying_shadows`]).
+/// without their cast shadows are said ([`saying_shadows`]). A picture at a size of its own (a
+/// snapshot, a thumbnail) draws with the label lock the map has and takes none: it would hold the
+/// map's labels at places the user never saw (#5115).
 pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
-    saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()))
+    // (A size that isn't a number asks for none, as in `export_view`.)
+    let sized = [width, height].iter().flatten().any(|v| v.is_finite());
+    let draw = |s: &mut Session| saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()));
+    if sized { keeping_label_lock(s, draw) } else { draw(s) }
+}
+
+/// Runs `draw`, which draws the live map at a size of its own, and leaves the map's label lock as it
+/// was, taken or not, whether it drew or failed (#5115).
+pub(super) fn keeping_label_lock<T>(s: &mut Session, draw: impl FnOnce(&mut Session) -> T) -> T {
+    let (lock, anchors) = (s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone());
+    let drawn = draw(s);
+    let map = s.map_mut();
+    map.label_lock = lock;
+    map.label_lock_line_anchors = anchors;
+    drawn
 }
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
@@ -1247,15 +1266,15 @@ pub(crate) fn write_layer(
     let path = shown.to_string();
     let default = ds.name.clone();
     let mut refused_notes =
-        table.iter().flat_map(|t| table_write_notes(&path, &gpkg, &default, t)).map(|note| note.english()).collect::<Vec<_>>();
+        table.iter().flat_map(|t| table_write_notes(&path, &gpkg, &default, t)).map(|note| note.english()).collect::<Notes>();
     let declaration_note = declaration_change_note(&path, None, &declaration_changes);
     refused_notes.extend(declaration_note.iter().map(NoticeText::english));
     if let Some(note) = null_numbers_note(&path, null_numbers) {
-        refused_notes.push(note.english());
+        refused_notes.push(Note::loss(LossCode::DroppedValue, note.english()));
     }
     let query_note = query_export_note(&path, &l.name, &query_report);
     if let Some(note) = &query_note {
-        refused_notes.push(note.english());
+        refused_notes.push(note.note());
     }
     let then: Option<super::exports::Then> = if table.is_some() || null_numbers > 0 || query_note.is_some() || declaration_note.is_some() {
         Some(Box::new(move |s: &mut Session, out: &mut Value| {
@@ -1295,8 +1314,8 @@ pub(crate) struct QueryExportNote {
 }
 
 impl QueryExportNote {
-    pub(crate) fn english(&self) -> String {
-        self.text.english()
+    pub(crate) fn note(&self) -> rustgis_data::loss::Note {
+        rustgis_data::loss::Note { loss: self.loss, text: self.text.english(), tally: None }
     }
 }
 
