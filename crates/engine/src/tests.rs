@@ -10079,12 +10079,13 @@ const PINNED_LEGEND_NOTICES: [u64; 6] = [
     0xbeac_65b5_9e45_eda0, // 5: no-data rows, what the frame draws, and said again once shorter
     0x7010_ddb2_f99e_6f4a, // 6: three columns, too narrow only
 ];
-/// The answer and the layout of each of its publications, in turn.
+/// The answer and the layout of each of its publications, in turn (updated after Proportional
+/// Symbols' middle legend row switched from 0.707 to `scaled_size`'s exact `sqrt(0.5)`).
 #[cfg(not(target_arch = "wasm32"))]
 const PINNED_PUBLICATIONS: [u64; 3] = [
-    0x975c_564c_cd22_6e09, // the default: two columns
-    0xd042_13d6_dfca_489f, // a panel: one column
-    0xb6ba_991c_c801_6290, // a thesis's half page: three columns
+    0xb138_5d7a_cc7d_fb09, // the default: two columns
+    0xe7b6_a5ec_0e9b_2709, // a panel: one column
+    0xb62f_d36d_0c42_eef2, // a thesis's half page: three columns
 ];
 
 /// What main says about a legend's fit in its box, word for word, as added and when made 12 mm
