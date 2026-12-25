@@ -334,8 +334,8 @@ fn lock() -> std::sync::MutexGuard<'static, Cache> {
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CLEARS: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-/// The [`mbtiles::epoch`](crate::mbtiles::epoch) of the latest [`sign_out`]: an answer to a read
-/// asked for before it is not kept ([`land`]).
+/// The [`mbtiles::epoch`](crate::mbtiles::epoch) of the latest [`sign_out`] (a sign-in calls it
+/// too): an answer to a read asked for before it is not kept ([`land`]).
 static SIGNED_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum per-resource archive epochs kept before reclaiming the oldest half into `floor`.
@@ -1640,9 +1640,10 @@ pub fn clear() {
     notify();
 }
 
-/// Forgets everything, as [`clear`], at the sign-out of a login the downloads use without a
-/// binding of their own (Earthdata, ArcGIS, Copernicus). A read under way with it that answers
-/// after this is not kept either, as [`login_gone`] does for a service login.
+/// Forgets everything, as [`clear`], when a login the downloads use without a binding of their
+/// own (Earthdata, ArcGIS, Copernicus, Earth Engine) ends, or a sign-in may replace it. A read
+/// under way that answers after this is not kept either, as [`login_gone`] does for a service
+/// login.
 pub fn sign_out() {
     // Before the clear: an answer that lands between the two is dropped, one before goes with it.
     SIGNED_OUT.fetch_max(crate::mbtiles::next_epoch(), Ordering::SeqCst);
@@ -6250,7 +6251,9 @@ mod tests {
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let e = download_blocking(&format!("http://{closed}/parcels-4972.fgb")).unwrap_err();
-        let words = e.strip_prefix("[error.network-unreachable] ").unwrap_or_default();
+        let failure = rustgis_data::error::Fail::from_legacy(e.as_str());
+        assert_eq!(failure.code(), Some(ErrorCode::NetworkUnreachable), "{e}");
+        let words = failure.body();
         assert!(!words.is_empty() && ErrorCode::from_message(words).is_none(), "{e}");
         assert_eq!(kinds(), [NetworkKind::Connection]);
 
@@ -6290,7 +6293,9 @@ mod tests {
         use rustgis_data::error::ErrorCode;
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let e = post_json_named_blocking_with_origin(&format!("http://{closed}/search"), "{}").unwrap_err();
-        let words = e.strip_prefix("[error.network-unreachable] ").unwrap_or_default();
+        let failure = rustgis_data::error::Fail::from_legacy(e.as_str());
+        assert_eq!(failure.code(), Some(ErrorCode::NetworkUnreachable), "{e}");
+        let words = failure.body();
         assert!(!words.is_empty() && ErrorCode::from_message(words).is_none(), "{e}");
         let e = post_named_blocking(&format!("http://{closed}/apply"), Body::Json("{}"), std::time::Duration::from_secs(5)).unwrap_err();
         assert!(e.starts_with("[error.network-unreachable] "), "{e}");

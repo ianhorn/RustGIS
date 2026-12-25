@@ -188,8 +188,8 @@ loss_codes! {
     DroppedZm => (
         "dropped.zm",
         Dropped,
-        "Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.",
-        "Keep the source file where heights or measures matter: RustGIS keeps x and y only."
+        "Z (height) or M (measure) values were not kept.",
+        "Keep the source file where heights or measures matter: RustGIS keeps x and y only when it reads one. To export features that have heights with them, write GeoJSON."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -568,6 +568,18 @@ loss_codes! {
         Approximated,
         "A map frame shaped by a layer's polygons was cut to a thinned outline of them. The notice says what that lost: rings narrower than the outline's spacing; corners merged to stay under 65535 sides; detail finer than the whole layer's outline, where a polygon that can't be placed on the frame's map, or crosses its edge, keeps the frame from having its own; or holes no wider than 0.3 mm on the page, which an inward buffer closed instead of widening.",
         "Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons; for detail lost to the whole layer's outline, leave out with a filter the polygons the frame's map can't place or that cross its edge; for a closed hole, draw the frame at a larger scale.",
+    ),
+    ChangedSeriesFrame => (
+        "changed.series-frame",
+        Changed,
+        "A map series page left its frame showing what it showed before, because its feature has no geometry, or none the frame's map can place (all of it past an orthographic or polar map's horizon, or places that can't be converted).",
+        "Give the page's feature a geometry, or show the frame's map in a projection that shows where the feature is.",
+    ),
+    ApproximatedSeriesFit => (
+        "approximated.series-fit",
+        Approximated,
+        "A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: on a map in another coordinate system, the feature has more than 20,000 places, which a page step doesn't convert one by one, or places the map can't convert.",
+        "Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.",
     ),
     ChangedGridTypeStep => (
         "changed.grid-type-step",

@@ -786,7 +786,23 @@ layer keeps its place and settings; with several such layers, pick one in the La
 `name`. RustGIS never renews one by itself, since each map is a request against your quota. A layer
 saved by a RustGIS before this doesn't keep its asset: add it again.
 
-To show what a computation gives (a cloud-masked median, an NDVI, a date range of a collection), write
+`ee.composite` (Add Earth Engine Composite) makes one image of a collection's images in a range of
+dates, without any code. A Sentinel-2 NDVI for a summer, from images with few clouds and with the
+cloudy cells of each left out:
+`{"collection": "COPERNICUS/S2_SR_HARMONIZED", "start": "2026-06-01", "end": "2026-09-01", "area": "view", "maxCloud": 40, "maskClouds": true, "index": ["B8", "B4"], "min": 0, "max": 0.8, "palette": ["ffffff", "006400"]}`.
+`end` is the day after the last one taken, as in Earth Engine. `method` is `median` (the default),
+`mean`, `min`, `max` or `mosaic`, and `area` keeps only the images that reach into a box; `bbox` and
+`cellSize` read a raster as for `ee.add` below. `maxCloud` works for Sentinel-2 and Landsat 4 to 9
+Collection 2, and `maskClouds` for Sentinel-2 surface reflectance (cells the scene classification
+calls saturated, cloud shadow, medium or high probability cloud, or cirrus) and the same Landsat
+collections (fill, dilated cloud, cirrus, cloud and cloud shadow in `QA_PIXEL`); another collection is
+refused rather than left cloudy. `index` is computed from the one image made, not from each image
+first, and Earth Engine leaves out cells where either band is negative. It is refused for the
+collections whose stored values have an offset (Landsat Level 1 sensor values and Level 2, and
+Sentinel-2 other than the harmonized collections), as the result would be wrong; the message names the
+one to use.
+
+To show what another computation gives (your own cloud mask, a difference of two dates, a model), write
 it with Earth Engine's Python library and give `ee.add` its JSON as `expression`, in place of `asset`:
 
 ```python
@@ -974,7 +990,12 @@ the same system when adding the file back.
 RustGIS keeps x and y only. When a source has Z or M values (heights or measures), adding it says
 they were dropped, and exporting or converting the layer (or exporting a standalone table that
 holds geometry), or sharing it as a web map, web layer or OGC API Features, says what's written
-lacks them.
+lacks them. A project whose features do have heights or measures keeps them, and GeoJSON written
+from it (an export, copied text, a web layer, OGC API Features, a tool or plugin given its
+features) has each vertex's height as the third number of its position; a vertex without one has
+two (GDAL, and programs that read through it, take such a vertex in a line or polygon with other
+heights as at 0, which an export says). GeoJSON has no place for measures, and the other formats are written in x and y: the export
+says how many features had values it left out.
 Shapefile, GeoPackage, GeoParquet, FlatGeobuf, PostGIS, SQL Server, File Geodatabase, GeoJSON, KML
 (altitudes other than 0), GML and CSV WKT columns are checked; sources read through GDAL or DuckDB
 aren't yet. GPX elevations and LiDAR heights are kept as fields, and a File
