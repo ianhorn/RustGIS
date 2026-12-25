@@ -161,14 +161,16 @@ The script holds the search the pane describes: its body is the one the app post
 `/search`. A script always asks with a POST, which a STAC API takes; the pane itself asks with a GET
 for a search with no drawn area, so a server that only answers a GET won't answer the script. The bash, cmd, R and Rust scripts ask for the first page
 of the answer, and say that its `next` link is the next. A script holds no login: with a saved
-connection picked, or an address with a password or a token in it, nothing is written and the pane
+connection picked, a login saved for the address (unless `anonymous` is set), or an address with a
+password or a token in it, nothing is written and the pane
 says so. A static catalog has no search to ask (RustGIS walks its files itself), so it has no script.
 What is not part of the search (the footprints layer, the item properties, the phase of a preset)
 is left out, and a notice says so.
 
 From the command line or Python it is `stac.exportScript`, with `as` (`python`, `notebook`, `bash`,
 `cmd`, `r` or `rust`), the search as `stac.search` takes it, and `path` to write the file (its
-extension must be the kind's); without `path` the answer holds the script as `text`:
+extension must be the kind's: `.py`, `.ipynb`, `.sh`, `.cmd` or `.bat`, `.R`, `.rs`); without `path` the answer
+holds the script as `text`:
 
 ```
 rustgis-cli run --cmd 'stac.exportScript={"as":"bash","bbox":[10,45,11,46],"collections":"sentinel-2-l2a","maxCloud":20,"path":"search.sh"}'
