@@ -157,8 +157,9 @@ view) as a script that makes the same request without RustGIS. Pick the kind:
 | R (`.R`) | R 4.1 or later, httr2 | one POST |
 | Rust (`.rs`) | `cargo add ureq serde_json` | one POST |
 
-The script holds the request the pane sends, not a copy of what its settings say: its body is the
-one the app posts to the API's `/search`. The bash, cmd, R and Rust scripts ask for the first page
+The script holds the search the pane describes: its body is the one the app posts to the API's
+`/search`. A script always asks with a POST, which a STAC API takes; the pane itself asks with a GET
+for a search with no drawn area, so a server that only answers a GET won't answer the script. The bash, cmd, R and Rust scripts ask for the first page
 of the answer, and say that its `next` link is the next. A script holds no login: with a saved
 connection picked, or an address with a password or a token in it, nothing is written and the pane
 says so. A static catalog has no search to ask (RustGIS walks its files itself), so it has no script.

@@ -2285,6 +2285,7 @@ fn script_label(kind: &str) -> String {
     }
     .to_string()
 }
+
 /// Writes the search `p` describes as a script of `kind` (the area, if any, is in `p` already):
 /// downloaded in the browser, else saved where the user picks.
 fn export_script(app: &mut RustGisApp, mut p: serde_json::Value, kind: &'static str) {
@@ -2295,7 +2296,11 @@ fn export_script(app: &mut RustGisApp, mut p: serde_json::Value, kind: &'static 
         Ok(v) => {
             let ext = SCRIPT_KINDS.iter().find(|(k, _)| *k == kind).map_or("txt", |(_, e)| e);
             let name = v["fileName"].as_str().unwrap_or("stac_search.txt").to_string();
-            let bytes = v["text"].as_str().unwrap_or("").as_bytes().to_vec();
+            let Some(text) = v["text"].as_str() else {
+                app.ui.stac.error = Some(tl!("The script came back without its text: nothing was saved").to_string());
+                return;
+            };
+            let bytes = text.as_bytes().to_vec();
             if app.services.download.is_some() {
                 app.download_bytes(&name, bytes);
             } else {
@@ -3413,6 +3418,9 @@ fn links_unusable(n: usize) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
+    use crate::RustGisApp;
+
     /// The Export script menu writes the search the pane describes (its collection, dates, cloud
     /// limit and the map's view as the area) as a script, which the browser downloads.
     #[test]
@@ -3459,9 +3467,6 @@ pub(crate) mod tests {
         assert!(app.ui.stac.error.as_deref().is_some_and(|e| e.contains("no search to export")), "{:?}", app.ui.stac.error);
         assert!(downloads.lock().unwrap().is_empty());
     }
-    use super::*;
-    use crate::RustGisApp;
-
     /// Checks that `draw`, a pane's drawing of its footprints named `name`, takes off its last
     /// ones and nothing else: not a layer that has their id in another map or project, nor one
     /// added after an undo of them (#5696).

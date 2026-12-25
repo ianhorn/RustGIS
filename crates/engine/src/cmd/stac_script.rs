@@ -37,7 +37,7 @@ pub fn commands() -> Vec<C> {
             .null_path_in_memory()
             .view()
             .params(
-                r#"{"as"?: "python" (default, pystac-client)|"notebook" (.ipynb)|"bash" (curl)|"cmd" (Windows, curl)|"r" (httr2)|"rust" (ureq), "path"?: ".py, .ipynb, .sh, .cmd or .bat, .r, .rs file to write the script to as well, as its kind says (replaced when it is there)", "url"?: the API's address (as stac.search takes it), "collections"?: ids, "bbox"?: [west, south, east, north]|"view", "intersects"?: "selection"|a GeoJSON geometry, "layer"?, "buffer"?, "unit"?, "datetime"?, "limit"?, "maxCloud"?, "sortby"?, "connection"?: refused, a script holds no login} → {fileName, text, kind, url: the address the script searches, path?: the file written}. The search is the one stac.search makes, so the script asks what the app asks. It holds no login: a connection or an address with a password or a token is refused, and so is a static catalog, which has no search to ask."#,
+                r#"{"as"?: "python" (default, pystac-client)|"notebook" (.ipynb)|"bash" (curl)|"cmd" (Windows, curl)|"r" (httr2)|"rust" (ureq), "path"?: ".py, .ipynb, .sh, .cmd or .bat, .r, .rs file to write the script to as well, as its kind says (replaced when it is there)", "url"?: the API's address (as stac.search takes it), "collections"?: ids, "bbox"?: [west, south, east, north]|"view", "intersects"?: "selection"|a GeoJSON geometry, "layer"?, "buffer"?, "unit"?, "datetime"?, "limit"?, "maxCloud"?, "sortby"?, "connection"?: refused, a script holds no login} → {fileName, text, kind, url: the address the script searches, path?: the file written}. The script holds the search stac.search describes and always asks with a POST of its body (the pane GETs a search with no area). It holds no login: a connection or an address with a password or a token is refused, and so is a static catalog, which has no search to ask."#,
             ),
     ]
 }
@@ -101,9 +101,6 @@ const MOST_BYTES: usize = 4 << 20;
 /// The longest line a `.cmd` file may have (cmd reads 8191 characters of one), with room to spare.
 const CMD_LINE: usize = 6000;
 
-/// The most collections a search asks (`tiles::search_body` keeps this many).
-const MOST_COLLECTIONS: usize = 50;
-
 /// The request a search makes: where, and with what body.
 struct Request {
     /// The API's address, the root its search is found from.
@@ -138,6 +135,13 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
     if tiles::catalog::is_static(&api) {
         return Err("this catalog has no search to ask (RustGIS reads its files itself): a script can't search it".into());
     }
+    // The search the pane makes may carry a login saved for this address, though no connection is
+    // named: a script can't, so it is refused rather than written without it.
+    if crate::service_logins::request(s, None, &api).is_ok_and(|sent| sent != api) {
+        return Err(
+            "a saved login would be sent with this search, and a script holds no login: leave it out for an API that needs none".into()
+        );
+    }
     for ignored in ["phase", "properties", "footprints", "anonymous"] {
         if p.get(ignored).is_some_and(|v| !v.is_null()) {
             s.warn(format!("{ignored} is not used: a script holds the search, not what the app does with its results"));
@@ -145,7 +149,7 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
     }
     let (search, _) = stac::search_with_area(s, p)?;
     // What the request itself cuts, said here: a script is the one place the user never sees it.
-    let kept = search.collections.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).take(MOST_COLLECTIONS).count();
+    let kept = search.collections.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).take(tiles::MOST_COLLECTIONS).count();
     let named = search.collections.iter().filter(|c| !c.trim().is_empty()).count();
     s.notify_counted(
         Some(rustgis_data::loss::LossCode::DroppedOverLimit),
@@ -181,6 +185,10 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
 fn render(kind: Kind, r: &Request) -> Result<String, String> {
     if let Some(k) = unknown_field(&r.body) {
         return Err(format!("the search has a field ({k}) the script doesn't carry"));
+    }
+    // Before any scan of the text: a body past the size a script may have is refused unread.
+    if r.body.to_string().len() > MOST_BYTES {
+        return Err(format!("the search is too large for a script ({} MB at most): narrow it", MOST_BYTES >> 20));
     }
     match kind {
         Kind::Python => python(r),
@@ -261,7 +269,7 @@ fn notebook(r: &Request) -> Result<String, String> {
             cell("code", "rustgis-search", python_code(r)?.trim_end()),
         ],
     });
-    serde_json::to_string_pretty(&doc).map(|t| t + "\n").map_err(|e| e.to_string())
+    pretty(&doc).map(|t| t + "\n")
 }
 
 /// A heredoc delimiter no line of `body` is.
@@ -405,9 +413,14 @@ fn cmd(r: &Request) -> Result<String, String> {
 
 /// `t` as a raw string literal of a language that spells them `<open>` + dashes/hashes + `<close>`:
 /// `prefix(n)` and `suffix(n)` with the fewest `n` the text doesn't contain the closing of.
-fn raw(t: &str, prefix: impl Fn(usize) -> String, suffix: impl Fn(usize) -> String) -> String {
-    let n = (0..).find(|n| !t.contains(&suffix(*n))).unwrap_or(0);
-    format!("{}{t}{}", prefix(n), suffix(n))
+/// The longest run of dashes or hashes a raw string is given: a text that closes every shorter one is refused.
+const MOST_RAW: usize = 255;
+
+fn raw(t: &str, prefix: impl Fn(usize) -> String, suffix: impl Fn(usize) -> String) -> Result<String, String> {
+    let n = (0..=MOST_RAW)
+        .find(|n| !t.contains(&suffix(*n)))
+        .ok_or_else(|| "the search holds a value a script can't carry as a raw string".to_string())?;
+    Ok(format!("{}{t}{}", prefix(n), suffix(n)))
 }
 
 fn r_script(r: &Request) -> Result<String, String> {
@@ -417,8 +430,8 @@ fn r_script(r: &Request) -> Result<String, String> {
     Ok(format!(
         "# A STAC search, from RustGIS ({}).\n# Needs R 4.1 or later and httr2: install.packages(\"httr2\")\nlibrary(httr2)\n\nbody <- {}\n\nresponse <- request({}) |>\n  req_headers(Accept = \"application/geo+json\") |>\n  req_body_raw(body, type = \"application/json\") |>\n  req_perform()\nfound <- resp_body_json(response)\ncat(length(found$features), \"items\\n\")\nfor (item in found$features) {{\n  cat(item$id, item$properties$datetime, \"\\n\")\n}}\n",
         comment_text(&r.api),
-        lit(&body),
-        lit(&r.post)
+        lit(&body)?,
+        lit(&r.post)?
     ))
 }
 
@@ -434,8 +447,8 @@ fn rust(r: &Request) -> Result<String, String> {
     Ok(format!(
         "// A STAC search, from RustGIS ({}).\n//\n// In a new project: cargo add ureq serde_json, then put this in src/main.rs.\n// This is the first page of the answer; its \"next\" link, if any, is the next.\n\nfn main() -> Result<(), Box<dyn std::error::Error>> {{\n    let body = {};\n    let mut response = ureq::post({})\n        .header(\"Content-Type\", \"application/json\")\n        .header(\"Accept\", \"application/geo+json\")\n        .send(body)?;\n    let found: serde_json::Value = serde_json::from_str(&response.body_mut().read_to_string()?)?;\n    let items = found[\"features\"].as_array().cloned().unwrap_or_default();\n    println!(\"{{}} items\", items.len());\n    for item in &items {{\n        println!(\"{{}} {{}}\", item[\"id\"], item[\"properties\"][\"datetime\"]);\n    }}\n    Ok(())\n}}\n",
         comment_text(&r.api),
-        lit(&body),
-        lit(&r.post)
+        lit(&body)?,
+        lit(&r.post)?
     ))
 }
 
@@ -786,5 +799,36 @@ mod tests {
         assert!(rust(&r).unwrap().contains(&"#".repeat(255)));
         r.body["collections"] = json!([format!("a\"{}", "#".repeat(255))]);
         assert!(rust(&r).unwrap_err().contains("255 hashes"));
+    }
+
+    /// A login saved for the address, though no connection is named, is refused, not left out.
+    #[test]
+    fn a_saved_login_the_pane_would_send_is_refused() {
+        let mut s = Session::new(crate::Project::default());
+        let origin = "https://login-export.example.invalid";
+        let id = s
+            .run("connection.new", &json!({"kind": "wms", "name": "A", "address": origin, "auth": "header", "keyName": "X-Key"}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        s.run("connection.login", &json!({"id": id, "apiKey": "RGSYNTH_export_key"})).unwrap();
+        let err = s.run("stac.exportScript", &json!({"url": origin, "collections": ["x"]})).unwrap_err();
+        assert!(err.contains("saved login"), "{err}");
+        assert!(!err.contains("RGSYNTH_export_key"));
+    }
+
+    /// The search for a raw-string length is bounded, and a body over the size limit is refused unread.
+    #[test]
+    fn the_raw_string_search_is_bounded_and_an_oversized_body_is_refused_first() {
+        let closes_all: String = (0..=MOST_RAW).map(|n| format!("){}\"", "-".repeat(n))).collect();
+        let lit = |t: &str| raw(t, |n| format!("r\"{}(", "-".repeat(n)), |n| format!("){}\"", "-".repeat(n)));
+        assert!(lit(&closes_all).unwrap_err().contains("raw string"));
+        assert!(lit("plain").unwrap().starts_with("r\"("));
+        let mut r = request(&["x"]);
+        r.body["collections"] = json!(["a".repeat(MOST_BYTES + 1)]);
+        for kind in [Kind::Python, Kind::R, Kind::Rust] {
+            assert!(render(kind, &r).unwrap_err().contains("too large"), "{kind:?}");
+        }
     }
 }
