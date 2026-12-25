@@ -36,7 +36,7 @@ A polygon ring was left out. Rings that could not be read, or that have no area,
 
 A layer's source said its polygons lie on the left of their rings, and the file written doesn't keep that. A ring that goes around a pole without being cut at 180 degrees is read back as its smaller side, which may not be the side meant.
 
-**Where you see it:** exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole.
+**Where you see it:** exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole; Merge where only some of its inputs say so; Copy, whose GeoJSON text doesn't say it; and Paste of features copied in this session into a layer that doesn't say what their source does (pasting GeoJSON text from elsewhere says nothing, as the text declares no side). Each counts only the rings that would be read as another side.
 
 **What to do:** Cut such rings at 180 degrees and close them along the pole on the side meant before exporting, or save the project, which keeps it.
 
@@ -108,7 +108,7 @@ A GeoTIFF drawn as a tile layer leaves out its band names, class names, waveleng
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
 
-**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats.
+**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean.
 
 **What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
 
@@ -154,11 +154,11 @@ A calculation gave no result for some rows, or for some points along a line over
 
 ### `dropped.zm` { #dropped.zm }
 
-Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.
+Z (height) or M (measure) values were not kept.
 
-**Where you see it:** reading KML, CSV, WKT or DXF, the irregular lines of LandXML, or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; a GeoJSON geometry with Z or M values given to Create Feature, Set Geometry, Cut Polygon or Reshape (`edit.addFeature`, `edit.setGeometry`, `edit.cutPolygon`, `edit.reshape`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, Merge, Split, Explode, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
+**Where you see it:** reading KML, CSV, WKT or DXF, the irregular lines of LandXML, or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (GeoJSON holds heights, not measures); a GeoJSON geometry with Z or M values given to Create Feature, Set Geometry, Cut Polygon or Reshape (`edit.addFeature`, `edit.setGeometry`, `edit.cutPolygon`, `edit.reshape`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, Merge, Split, Explode, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
 
-**What to do:** Keep the source file where heights or measures matter: RustGIS keeps x and y only.
+**What to do:** Keep the source file where heights or measures matter: RustGIS keeps x and y only when it reads one. To export features that have heights with them, write GeoJSON.
 
 ### `dropped.unreadable-z` { #dropped.unreadable-z }
 
@@ -182,7 +182,7 @@ A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: 
 
 A coordinate system gives a vertical system for heights that RustGIS does not keep, so heights are read as they are, without it.
 
-**Where you see it:** reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, without a compound system around the two, or a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), which is read as its horizontal part (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced. An edit published in the file's own system keeps its `.prj` as it is.
+**Where you see it:** reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, without a compound system around the two, or a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), which is read as its horizontal part (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
 
 **What to do:** Nothing changes in x and y. Where heights matter, note the vertical system the file names, and compare heights only with data in the same one.
 
@@ -870,6 +870,22 @@ A map frame shaped by a layer's polygons was cut to a thinned outline of them. T
 
 **What to do:** Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons; for detail lost to the whole layer's outline, leave out with a filter the polygons the frame's map can't place or that cross its edge; for a closed hole, draw the frame at a larger scale.
 
+### `changed.series-frame` { #changed.series-frame }
+
+A map series page left its frame showing what it showed before, because its feature has no geometry, or none the frame's map can place (all of it past an orthographic or polar map's horizon, or places that can't be converted).
+
+**Where you see it:** stepping a map series to a page (`layout.series`, `layout.seriesPage`, `layout.seriesRefresh`), and exporting every page of a series, which says once how many pages kept their frame, and which, and opening a QGIS project with an atlas whose first feature has no geometry, or none the map can place.
+
+**What to do:** Give the page's feature a geometry, or show the frame's map in a projection that shows where the feature is.
+
+### `approximated.series-fit` { #approximated.series-fit }
+
+A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: on a map in another coordinate system, the feature has more than 20,000 places, which a page step doesn't convert one by one, or places the map can't convert.
+
+**Where you see it:** stepping a map series to a page (`layout.series`, `layout.seriesPage`, `layout.seriesRefresh`), exporting every page of a series (said once, with a count and the pages), and opening a QGIS project with an atlas whose first feature is one of these.
+
+**What to do:** Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.
+
 ### `changed.grid-type-step` { #changed.grid-type-step }
 
 A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.
@@ -948,7 +964,7 @@ A more accurate datum transformation, usually a grid shift, wasn't available or 
 
 A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none.
 
-**Where you see it:** inserting a vertex on an edge of a feature that has Z or M values (`edit.vertex`): the new vertex gets the value as far along the edge as it lies, or none when an end of the edge has none or the vertex follows a line's last.
+**Where you see it:** inserting a vertex on an edge of a feature that has Z or M values (`edit.vertex`): the new vertex gets the value as far along the edge as it lies, or none when an end of the edge has none or the vertex follows a line's last. Points Along Lines gives it for the points it places between two vertices, with those left without a value beside one that has none counted too.
 
 **What to do:** Give the vertex its measured height or measure where it matters: a value worked out is the one a straight edge between its neighbours has there.
 
@@ -1300,7 +1316,7 @@ A DXF entity was placed using a fallback extrusion direction because the supplie
 
 A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query; other operations ignore it for that operation.
 
-**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Validate Topology, Route, Neighborhood, Simulate Points, the AlphaEarth similarity's reference layer, refreshing a service layer (`service.refresh`) and discarding edits on a PostGIS layer (`pg.discardEdits`), when a layer's saved query names a field it no longer has or does not parse.
+**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Polygons to Raster, Process (a raster clipped to a polygon layer), Validate Topology, Route, Neighborhood, Simulate Points, the AlphaEarth similarity's reference layer, refreshing a service layer (`service.refresh`) and discarding edits on a PostGIS layer (`pg.discardEdits`), when a layer's saved query names a field it no longer has or does not parse.
 
 **What to do:** Fix or clear the layer's definition query (Data › Definition Query). After a service refresh, re-add the query when the field returns.
 

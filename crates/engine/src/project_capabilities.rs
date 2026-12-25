@@ -974,6 +974,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("tile-resampling", command_resamples_tiles),
     ("tile-mask", command_masks_tiles),
     ("earth-engine-source", command_computes_in_earth_engine),
+    ("earth-engine-composite", command_composites_in_earth_engine),
     ("raster-scaled", command_scales_tiles),
     ("scan-exif", command_imports_jpeg),
     ("scan-fit", command_keeps_scan_fit),
@@ -1583,7 +1584,14 @@ fn command_masks_tiles(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A saved `ee.add` with an expression, or `ee.renew` (#5550): an older reader has neither.
+/// A reader can understand a saved expression without knowing how to build a composite.
+fn command_composites_in_earth_engine(id: &str, params: &Value) -> bool {
+    id == "ee.composite"
+        || (id == "script.run"
+            && params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_composites_in_earth_engine)))
+}
+
+/// A saved `ee.add` with an expression or `ee.renew` (#5550).
 fn command_computes_in_earth_engine(id: &str, params: &Value) -> bool {
     match id {
         "ee.add" => params.get("expression").is_some_and(|e| !e.is_null()),
@@ -3863,7 +3871,10 @@ fn zarr_window(layer: &Layer) -> bool {
 /// read to scale whose file gives no scale reads the same either way, and needs nothing; one not
 /// read yet is counted, as its file may give one.
 fn raster_scaled(layer: &Layer) -> bool {
-    layer.raster.as_ref().is_some_and(|r| r.scaled && r.data.as_ref().is_none_or(|d| d.in_physical_units))
+    layer
+        .raster
+        .as_ref()
+        .is_some_and(|r| r.scaled && r.preview_ok("checking the displayed bands' units").is_none_or(|d| d.in_physical_units))
 }
 
 /// Whether a raster keeps the Earth Engine image and box its cells were read from (#5550).
@@ -4606,7 +4617,7 @@ fn uses_engineering(map: &Map) -> bool {
 /// Whether `layer` is a raster in a local engineering system, read or given as text.
 fn layer_raster_is_engineering(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| {
-        r.data.as_ref().is_some_and(|d| d.crs == rustgis_data::raster::Crs::Engineering)
+        r.preview_ok("checking coordinate system metadata").is_some_and(|d| d.crs == rustgis_data::raster::Crs::Engineering)
             || r.crs.as_deref().is_some_and(rustgis_data::raster::Crs::names_engineering)
     })
 }
@@ -5689,6 +5700,12 @@ mod tests {
         assert!(!command_resamples_tiles("map.setTiles", &json!({"index": 0, "resampling": "bilinear"})));
     }
 
+    #[test]
+    fn a_saved_composite_step_needs_the_command() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/earth_engine_composite.rgis")).unwrap();
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["earth-engine-composite"]));
+    }
+
     /// What Earth Engine layers show (#5550), a stored image's and a computed one's, reads back as
     /// it was and saving names `earth-engine-source`; layers without it name nothing.
     #[test]
@@ -6445,6 +6462,7 @@ mod tests {
             (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
             (&["earth-engine-source"], "ee.add", json!({"expression": {"result": "0", "values": {"0": {}}}})),
             (&["earth-engine-source"], "ee.renew", json!({})),
+            (&["earth-engine-composite"], "ee.composite", json!({"collection": "MODIS/061/MOD11A1"})),
             (&[], "map.setTiles", json!({"index": 0, "mask": null})),
             (&[], "map.setTiles", json!({"index": 0, "mask": " "})),
             (&["tile-mask"], "map.addTiles", json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "mask": "Countries"})),

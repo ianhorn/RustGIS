@@ -136,7 +136,7 @@ fn a_box_is_read_as_a_raster_the_project_keeps() {
         "{:?}",
         shown.style.stretch
     );
-    let r = shown.data.as_ref().unwrap();
+    let r = shown.preview_ok("test fixture").unwrap();
     assert_eq!((r.width, r.height, r.bands[0].name.as_str()), (3, 2, "elevation"));
     assert_eq!(r.bands[0].data, [0.0, 10.0, 20.0, 1.0, 11.0, 21.0]);
     let note = "Relief: 3 × 2 cells of 0.1° read from Earth Engine (requests: 1), counted against the project's quota. The project keeps these cells and what they were read from, never the sign-in: reopened, it doesn't ask Earth Engine again. Earth Engine's answer gives no no-data value, so cells it masks may come as 0: unmask the image to another value in Earth Engine to tell them apart.";
@@ -154,7 +154,7 @@ fn a_box_is_read_as_a_raster_the_project_keeps() {
     let reopened = restored.maps[0].layers.last_mut().unwrap().raster.as_mut().unwrap();
     reopened.reload().unwrap();
     assert_eq!(json!(reopened.earth_engine), asked);
-    assert_eq!(reopened.data.as_ref().unwrap().bands[0].data, [0.0, 10.0, 20.0, 1.0, 11.0, 21.0]);
+    assert_eq!(reopened.preview_ok("test fixture").unwrap().bands[0].data, [0.0, 10.0, 20.0, 1.0, 11.0, 21.0]);
 }
 
 /// The box is read off the window's thread even when no session was kept then; Cancel there leaves
@@ -195,4 +195,25 @@ fn a_box_is_never_read_on_the_window_thread_and_cancel_adds_nothing() {
     assert!(cancelled.is_err(), "{cancelled:?}");
     assert!(!reached, "Earth Engine was asked");
     assert!(s.map().layers.iter().all(|l| l.raster.is_none()));
+}
+
+/// A scoped box with an explicit range needs no second command approval to set its stretch.
+#[test]
+fn an_approved_box_applies_its_stretch() {
+    use crate::policy::{Call, Outcome};
+    let _turn = one_at_a_time();
+    let (base, _asked) = earth_engine_file(answer());
+    ee_maps::set_test_api(Some(&base));
+    signed_in(None);
+    let mut s = Session::new(crate::Project::default());
+    let call = Call::command("ee.add", boxed()).with_request("box");
+    let Outcome::NeedsApproval(pending) = s.review(&assistant_scope(), &call) else {
+        panic!("expected approval for a scoped box");
+    };
+    let added = s.run_permitted(assistant_scope(), pending.allow(), &call);
+    let _ = ee_auth::sign_out();
+    ee_maps::set_test_api(None);
+    added.unwrap();
+    let shown = s.map().layers.last().unwrap().raster.as_ref().unwrap();
+    assert!(matches!(shown.style.stretch, rustgis_map::raster::Stretch::Custom { min, max, .. } if min == 0.0 && max == 4000.0));
 }
