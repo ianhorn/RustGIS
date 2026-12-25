@@ -3467,6 +3467,7 @@ pub(crate) mod tests {
         assert!(app.ui.stac.error.as_deref().is_some_and(|e| e.contains("no search to export")), "{:?}", app.ui.stac.error);
         assert!(downloads.lock().unwrap().is_empty());
     }
+
     /// Checks that `draw`, a pane's drawing of its footprints named `name`, takes off its last
     /// ones and nothing else: not a layer that has their id in another map or project, nor one
     /// added after an undo of them (#5696).

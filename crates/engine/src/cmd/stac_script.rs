@@ -122,6 +122,17 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
             return Err(format!("{key} is text: give it as a string, or leave it out"));
         }
     }
+    // The same for the numbers and the collection ids: `search_params` reads a wrong type as absent.
+    for key in ["maxCloud", "limit"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) && crate::cmd::f(p, key).is_none() {
+            return Err(format!("{key} is a number: give a number, or leave it out"));
+        }
+    }
+    match p.get("collections") {
+        None | Some(Value::Null | Value::String(_)) => {}
+        Some(Value::Array(a)) if a.iter().all(Value::is_string) => {}
+        Some(_) => return Err("collections is an id or a list of ids (text): give them as text, or leave them out".into()),
+    }
     let kind = Kind::from_params(p)?;
     code_path_in(p, kind.extensions())?;
     if p.get("connection").is_some_and(|c| !c.is_null()) {
@@ -137,9 +148,9 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
     }
     // The search the pane makes may carry a login saved for this address, though no connection is
     // named: a script can't, so it is refused rather than written without it.
-    if crate::service_logins::request(s, None, &api).is_ok_and(|sent| sent != api) {
+    if crate::service_logins::may_carry_login(s, &api) {
         return Err(
-            "a saved login would be sent with this search, and a script holds no login: leave it out for an API that needs none".into()
+            "a login is saved for this address, and a script holds no login: the search is refused rather than written without it".into()
         );
     }
     for ignored in ["phase", "properties", "footprints", "anonymous"] {
@@ -156,6 +167,13 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
         "{n} collection(s) past the first 50 are left out of the script (a search asks at most 50)",
         u32::try_from(named.saturating_sub(kept)).unwrap_or(u32::MAX),
     );
+    // What the request itself changes without cutting data: a bound moved to the nearest one it takes.
+    if let Some(limit) = crate::cmd::f(p, "limit").filter(|l| *l < 1.0) {
+        s.warn(format!("limit {limit} is below 1: the script asks for 1"));
+    }
+    if let Some(cloud) = crate::cmd::f(p, "maxCloud").filter(|c| !(0.0..=100.0).contains(c)) {
+        s.warn(format!("maxCloud {cloud} is outside 0 to 100: the script asks for the nearest of them"));
+    }
     let asked_limit = crate::cmd::f(p, "limit").unwrap_or(0.0);
     if asked_limit > tiles::MAX_ITEMS as f64 {
         s.notify_counted(
@@ -814,7 +832,7 @@ mod tests {
             .to_string();
         s.run("connection.login", &json!({"id": id, "apiKey": "RGSYNTH_export_key"})).unwrap();
         let err = s.run("stac.exportScript", &json!({"url": origin, "collections": ["x"]})).unwrap_err();
-        assert!(err.contains("saved login"), "{err}");
+        assert!(err.contains("a login is saved"), "{err}");
         assert!(!err.contains("RGSYNTH_export_key"));
     }
 
@@ -830,5 +848,51 @@ mod tests {
         for kind in [Kind::Python, Kind::R, Kind::Rust] {
             assert!(render(kind, &r).unwrap_err().contains("too large"), "{kind:?}");
         }
+    }
+
+    /// A key of the wrong type is refused, not read as absent, and a bound moved to the nearest is said.
+    #[test]
+    fn numbers_and_collection_ids_of_the_wrong_type_are_refused_and_clamps_are_said() {
+        for p in [
+            json!({"collections": 5}),
+            json!({"collections": {"a": 1}}),
+            json!({"collections": ["a", 5]}),
+            json!({"maxCloud": "abc"}),
+            json!({"maxCloud": true}),
+            json!({"limit": "abc"}),
+            json!({"limit": [3]}),
+        ] {
+            let err = run(p.clone()).0.unwrap_err();
+            assert!(err.contains("is a number") || err.contains("collections is"), "{p}: {err}");
+        }
+        let (ok, said) = run(json!({"as": "bash", "collections": "a,b", "limit": "20", "maxCloud": 30}));
+        assert!(ok.is_ok() && said.is_empty(), "{said:?}");
+        let (ok, said) = run(json!({"as": "bash", "limit": 0, "maxCloud": 150}));
+        assert!(ok.is_ok());
+        assert!(said.iter().any(|m| m.contains("limit 0 is below 1")), "{said:?}");
+        assert!(said.iter().any(|m| m.contains("maxCloud 150")), "{said:?}");
+    }
+
+    /// The login check reads the saved connections only: it opens no login and asks for no choice.
+    #[test]
+    fn the_login_check_changes_nothing() {
+        let mut s = Session::new(crate::Project::default());
+        let origin = "https://readonly-export.example.invalid";
+        for name in ["A", "B"] {
+            let id = s
+                .run("connection.new", &json!({"kind": "wms", "name": name, "address": origin, "auth": "header", "keyName": "X-Key"}))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            s.run("connection.login", &json!({"id": id, "apiKey": format!("RGSYNTH_ro_{name}")})).unwrap();
+        }
+        let mark = s.notice_mark();
+        assert!(crate::service_logins::may_carry_login(&s, origin));
+        assert!(!crate::service_logins::may_carry_login(&s, "https://another.example.invalid"));
+        assert!(s.notices_since(mark).is_empty());
+        // Several saved connections and none chosen: refused, with no chooser queued by the export.
+        let err = s.run("stac.exportScript", &json!({"url": origin, "collections": ["x"]})).unwrap_err();
+        assert!(err.contains("a login is saved"), "{err}");
     }
 }
