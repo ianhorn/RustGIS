@@ -183,6 +183,8 @@ mod browser_exports;
 
 #[path = "tests/crs_block.rs"]
 mod crs_block;
+#[path = "tests/feature_heights.rs"]
+mod feature_heights;
 #[path = "tests/held_layers.rs"]
 mod held_layers;
 #[path = "tests/polygon_on_left.rs"]
@@ -7340,6 +7342,7 @@ fn hostile_skips(id: &str) -> bool {
                     // Asks Earth Engine with the session `cmd::ee`'s tests keep for their mock (its
                     // junk is covered by add_refuses_bad_parameters_and_a_missing_sign_in).
                     | "ee.add"
+                    | "ee.renew"
     )
 }
 
@@ -9874,9 +9877,14 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
     s.run("layer.addDataText", &added).unwrap();
     let shrunk = "the legend lists more than fits its box even with its text shrunk to 4 points: its last rows or the ends of long labels are left out";
     let [pdf, png] = said(&mut s);
-    assert_eq!(pdf, [format!("2 legends (\"Key A\" ({id}) in \"Atlas A\", \"Key B\" ({id}) in \"Atlas B\"): {shrunk}")]);
+    assert_eq!(
+        pdf,
+        [format!(
+            "2 legends (\"Key A\" ({id}) in \"Atlas A\" [1 row of \"Countries\"], \"Key B\" ({id}) in \"Atlas B\" [1 row of \"Countries\"]): {shrunk}"
+        )]
+    );
     // A PNG is the report's first page: the first layout.
-    assert_eq!(png, [format!("Legend \"Key A\" ({id}) in \"Atlas A\": {shrunk}")]);
+    assert_eq!(png, [format!("Legend \"Key A\" ({id}) in \"Atlas A\" [1 row of \"Countries\"]: {shrunk}")]);
 }
 
 /// A legend whose fit made it fit when it was set, and no longer does once a layer is added to its
@@ -9980,7 +9988,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
     s.run("layer.addDataText", &added).unwrap();
     let shrunk = "the legend lists more than fits its box even with its text shrunk to 4 points: its last rows or the ends of long labels are left out";
     for (ext, said) in exports(&mut s) {
-        assert_eq!(said, [format!("Legend \"{shortened}\" ({a}): {shrunk}")], "{ext}");
+        assert_eq!(said, [format!("Legend \"{shortened}\" ({a}) [1 row of \"Countries\"]: {shrunk}")], "{ext}");
     }
     // A second that fails alike, its name empty; a third that fails otherwise; a fourth that fits.
     let b = add(&mut s, "adjustSize", (w, h), "");
@@ -9992,7 +10000,10 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
     for (ext, said) in exports(&mut s) {
         assert_eq!(
             said,
-            [format!("2 legends (\"{shortened}\" ({a}), \"\" ({b})): {shrunk}"), format!("Legend \"Key C\" ({c}): {one}")],
+            [
+                format!("2 legends (\"{shortened}\" ({a}) [1 row of \"Countries\"], \"\" ({b}) [1 row of \"Countries\"]): {shrunk}"),
+                format!("Legend \"Key C\" ({c}) [7 rows: 1 of \"Disputed areas\", 6 of \"Countries\"]: {one}")
+            ],
             "{ext}"
         );
     }
@@ -10002,7 +10013,13 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
     }
     let manual = "the legend lists more than fits its box: its last rows or the ends of long labels are left out";
     for (ext, said) in exports(&mut s) {
-        assert_eq!(said, [format!("3 legends (\"{shortened}\" ({a}), \"\" ({b}), \"Key C\" ({c})): {manual}")], "{ext}");
+        assert_eq!(
+            said,
+            [format!(
+                "3 legends (\"{shortened}\" ({a}) [7 rows: 1 of \"Disputed areas\", 6 of \"Countries\"], \"\" ({b}) [7 rows: 1 of \"Disputed areas\", 6 of \"Countries\"], \"Key C\" ({c}) [7 rows: 1 of \"Disputed areas\", 6 of \"Countries\"]): {manual}"
+            )],
+            "{ext}"
+        );
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -13651,6 +13668,85 @@ fn a_route_built_ahead_says_a_missing_datum_grid() {
     assert_eq!(said(&s, mark), 0, "{:?}", s.notices_since(mark));
 }
 
+/// Points simulated in polygons held in NAD27, whose conversion to longitude/latitude needs a
+/// missing datum grid, say so when they are made ahead on a thread of their own, as when they are
+/// made here.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_simulation_made_ahead_says_a_missing_datum_grid() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::loss::LossCode::ApproximatedTransformation;
+    use rustgis_data::{Dataset, Geometry, GeometryType};
+    use rustgis_geom::Coord;
+    let nad27 = rustgis_data::raster::Crs::from_epsg(4267).unwrap();
+    let mut s = Session::new(Project::default());
+    for name in ["here", "ahead"] {
+        let ring = [(-90.0, 35.0), (-89.0, 35.0), (-89.0, 36.0), (-90.0, 36.0), (-90.0, 35.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+        let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        ds.hold_as(nad27, Some(nad27)).unwrap();
+        crate::cmd::layer::add_dataset(&mut s, ds);
+    }
+    let said = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.loss() == Some(ApproximatedTransformation)).count();
+    let mark = s.notice_mark();
+    s.run("analysis.simulate", &json!({"layer": "here", "count": 2})).unwrap();
+    assert_eq!(said(&s, mark), 1, "{:?}", s.notices_since(mark));
+    let mark = s.notice_mark();
+    let read = crate::cmd::reads::read_ahead(&mut s, "analysis.simulate", &json!({"layer": "ahead", "count": 2})).unwrap();
+    let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(said(&s, mark), 1, "{:?}", s.notices_since(mark));
+}
+
+/// A script's Simulation is made on the script's copy and its points taken as the script lands: the
+/// Find Similar after it, which is refused on the window's thread unless its own answer is taken
+/// too, finds the layer added, though another layer has taken its id.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_script_takes_its_simulation_and_what_reads_its_points() {
+    use rustgis_analysis::control::Control;
+    let mut s = world();
+    let layers = s.map().layers.len();
+    let lines = [
+        format!("analysis.simulate {}", json!({"layer": "Countries", "count": 1, "name": "Dots"})),
+        format!("data.similar {}", json!({"layer": "Dots", "row": 0, "count": 2})),
+    ];
+    let read = crate::cmd::reads::read_ahead(&mut s, "script.run", &json!({"script": lines.join("\n")})).unwrap();
+    let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
+    assert_eq!(s.map().layers.len(), layers, "nothing is added before it lands");
+    crate::cmd::layer::add_dataset(&mut s, rustgis_data::Dataset::new("other", rustgis_data::GeometryType::Point, vec![]));
+    s.statistics_need_read_ahead(true);
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(s.map().layers.len(), layers + 2);
+    assert!(s.map().layer_by_name("Dots").unwrap().selection.len() > 1, "Find Similar selected on the points added");
+}
+
+/// A script that updates a layer held in Web Mercator and then simulates points in it takes the
+/// points made ahead: the copy's layer and this one each convert the tool's rows, to the same values.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_script_simulates_in_a_layer_a_tool_before_it_updated() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::raster::Crs::WebMercator;
+    use rustgis_data::{Dataset, Geometry, GeometryType};
+    use rustgis_geom::Coord;
+    let mut s = Session::new(Project::default());
+    let ring = [(10.0, 45.0), (11.0, 45.0), (11.0, 46.0), (10.0, 46.0), (10.0, 45.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+    let mut ds = Dataset::new("Parcels", GeometryType::Polygon, vec![]);
+    ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+    ds.hold_as(WebMercator, Some(WebMercator)).unwrap();
+    crate::cmd::layer::add_dataset(&mut s, ds);
+    let lines = [
+        format!("gp.run {}", json!({"tool": "calculateGeometry", "params": {"input": "Parcels"}})),
+        format!("analysis.simulate {}", json!({"layer": "Parcels", "field": "area_km2", "rate": 0.001, "name": "Dots"})),
+    ];
+    let read = crate::cmd::reads::read_ahead(&mut s, "script.run", &json!({"script": lines.join("\n")})).unwrap();
+    let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    let points = s.map().layer_by_name("Dots").unwrap().dataset.features.len();
+    assert_eq!(points, 9, "a thousandth of the parcel's 8,700 km² or so");
+}
+
 /// #4714: Check Fit and Compare All are made ahead on a thread, as the Georeference pane's Apply is: what
 /// lands is what the command answers here, a Cancel stops it, and a wrong request is refused as it starts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -14935,7 +15031,11 @@ fn offline_sync_rejects_incompatible_fields_and_preserves_safe_refreshes() {
     for mode in ["source_deleted", "geometry_only", "offline_added", "offline_removed", "source_type_changed", "empty_offline_schema"] {
         let mut s = offline_field_session(&["Assets"], mode == "empty_offline_schema");
         if mode == "geometry_only" {
-            s.map_mut().layers[0].dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(1.1, 1.0))));
+            s.map_mut().layers[0].dataset.features.set_geometry(
+                0,
+                Some(Geometry::Point(Coord::new(1.1, 1.0))),
+                &mut rustgis_data::ZmDrops::default(),
+            );
         } else if mode != "empty_offline_schema" {
             s.run("edit.setValue", &json!({"layer": "Assets", "row": 0, "field": "population", "value": 20})).unwrap();
         }
@@ -15240,9 +15340,17 @@ fn workspace_links_thumbnails_animation_profiles_offline_and_cache() {
     let (features, i) = named(&mut s, "Paris (offline)", "Field camp");
     let camp_id = features.remove_row(i).unwrap().as_row().id();
     let (features, i) = named(&mut s, "World", "Field camp");
-    features.set_geometry(i, Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(2.5, 49.0))));
+    features.set_geometry(
+        i,
+        Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(2.5, 49.0))),
+        &mut rustgis_data::ZmDrops::default(),
+    );
     let (features, i) = named(&mut s, "World", "Field hut");
-    features.set_geometry(i, Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(2.2, 49.3))));
+    features.set_geometry(
+        i,
+        Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(2.2, 49.3))),
+        &mut rustgis_data::ZmDrops::default(),
+    );
     let mark = s.notice_mark();
     let sync = s.run("offline.sync", &json!({"name": "Paris"})).unwrap();
     assert_eq!((sync["updated"].as_u64(), sync["deleted"].as_u64(), sync["conflicts"].as_u64()), (Some(1), Some(1), Some(2)), "{sync}");
@@ -38075,7 +38183,11 @@ fn geopackage_edits_save_back() {
         let l = s.map_mut().layer_mut(id).unwrap();
         // The layer holds the table's own Web Mercator coordinates.
         assert_eq!(l.dataset.coord_crs(), Crs::from_epsg(3857).unwrap());
-        l.dataset.features.set_geometry(r2, Some(Geometry::Line(vec![moved.iter().copied().map(rustgis_geom::lonlat_to_merc).collect()])));
+        l.dataset.features.set_geometry(
+            r2,
+            Some(Geometry::Line(vec![moved.iter().copied().map(rustgis_geom::lonlat_to_merc).collect()])),
+            &mut rustgis_data::ZmDrops::default(),
+        );
         l.touch_geometry();
     }
     let r3 = row_of(&s, 3);
@@ -38233,7 +38345,7 @@ fn geopackage_edits_save_back() {
         let r1 = row_of(&s, 1);
         {
             let l = s.map_mut().layer_mut(id).unwrap();
-            l.dataset.features.set_geometry(r1, Some(Geometry::Line(vec![moved.clone()])));
+            l.dataset.features.set_geometry(r1, Some(Geometry::Line(vec![moved.clone()])), &mut rustgis_data::ZmDrops::default());
             l.touch_geometry();
         }
         let blob: Vec<u8> = db.query_row("SELECT geom FROM roads WHERE fid = 1", [], |r| r.get(0)).unwrap();
@@ -38278,7 +38390,7 @@ fn geopackage_edits_save_back() {
     }
     let r1 = row_of(&s, 1);
     let l = s.map_mut().layer_mut(id).unwrap();
-    l.dataset.features.set_geometry(r1, Some(Geometry::Line(vec![moved.clone()])));
+    l.dataset.features.set_geometry(r1, Some(Geometry::Line(vec![moved.clone()])), &mut rustgis_data::ZmDrops::default());
     l.touch_geometry();
     let e = s.run("gpkg.saveEdits", &p).unwrap_err();
     assert!(e.contains("row 1 has an edited shape"), "{e}");
@@ -38805,7 +38917,11 @@ fn geopackage_trigger_rebuild_rejects_a_valid_envelope_with_unreadable_wkb() {
     assert_eq!((loaded["features"].as_u64(), loaded["skipped"].as_u64()), (Some(2), Some(1)));
     let id = loaded["layer"].as_u64().unwrap() as u32;
     // Ordinary saves leave the skipped row and its existing index entry untouched.
-    s.map_mut().layer_mut(id).unwrap().dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(10.0, 20.0))));
+    s.map_mut().layer_mut(id).unwrap().dataset.features.set_geometry(
+        0,
+        Some(Geometry::Point(Coord::new(10.0, 20.0))),
+        &mut rustgis_data::ZmDrops::default(),
+    );
     s.run("gpkg.saveEdits", &json!({"layer":"R"})).unwrap();
     assert_eq!(index().last(), Some(&(3, 3.0, 3.0, 20.0, 20.0)));
     db.execute_batch(
@@ -39300,7 +39416,7 @@ fn geopackage_discard_refreshes_renamed_key_and_geometry() {
     let moved = Geometry::Point(Coord::new(15.0, 25.0));
     {
         let layer = s.map_mut().layer_mut(id).unwrap();
-        layer.dataset.features.set_geometry(row, Some(moved.clone()));
+        layer.dataset.features.set_geometry(row, Some(moved.clone()), &mut rustgis_data::ZmDrops::default());
         layer.touch_geometry();
     }
     assert_eq!(s.run("gpkg.saveEdits", &p).unwrap()["updated"], 1);
@@ -47742,6 +47858,36 @@ fn an_upload_with_a_path_keeps_its_own_rows() {
     let e = s.run("source.syncState", &json!({"layer": id})).unwrap_err().to_string();
     assert!(e.contains("keeps no record of the file it was read from, so it can't be published back"), "{e}");
     assert!(!e.contains("chosen columns"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A layer with no record of its file, whose source a project from elsewhere names as a network
+/// share, has that path never looked at: Source File State and Publish to Source say it has no
+/// record, not how large the file is. (On this computer two leading slashes name a local folder,
+/// so the file's size would be found, and said, were the path looked at.)
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_source_on_a_network_share_isnt_looked_at_to_explain_a_refusal() {
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-share-source-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("roads.geojson");
+    std::fs::write(&file, format!(r#"{{"type":"FeatureCollection","features":[],"pad":"{}"}}"#, " ".repeat(4096))).unwrap();
+    let local = file.display().to_string();
+    let share = format!("/{local}");
+    let mut s = world();
+    for (path, past) in [(&local, true), (&share, false)] {
+        s.map_mut().layers[0].dataset.source = Some(path.clone());
+        s.map_mut().layers[0].synced = None;
+        let id = s.map().layers[0].id;
+        for command in ["source.syncState", "source.publish"] {
+            let e = rustgis_data::io::with_max_bytes(1024, || s.run(command, &json!({"layer": id}))).unwrap_err().to_string();
+            assert_eq!(e.contains("past the 0 MiB Publish to Source reads"), past, "{command} {path}: {e}");
+            if !past {
+                assert!(e.contains("has no record of its file as it was read"), "{command} {path}: {e}");
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
