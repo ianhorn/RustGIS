@@ -865,6 +865,7 @@ impl Layer {
         let moved: usize = std::iter::once(&self.labels.default).chain(&self.labels.classes).map(|class| class.moved.len()).sum();
         self.labels.default.moved.clear();
         self.labels.classes.iter_mut().for_each(|class| class.moved.clear());
+        source.saved_count_checked = true;
         let reopened = source.reopen(&self.dataset.fields);
         if moved > 0 {
             source.saw_read_notes(&[format!("{moved} saved label move(s) reset: replacement data may reuse feature ids").into()]);
@@ -874,6 +875,7 @@ impl Layer {
             self.install(Vec::new());
             return Err(error);
         }
+        let fresh_count = source.info().and_then(|i| i.count);
         if let Some(info) = source.info() {
             let removed = Self::removed_fields_note(&self.dataset.fields, &info.fields);
             let fields = Self::replacement_fields(&self.dataset.fields, &info.fields);
@@ -890,6 +892,9 @@ impl Layer {
                 let turned = self.labels.priorities_now_text_note(&was, &self.dataset);
                 self.labels.unread_notes(&self.dataset).chain(turned).for_each(|note| source.saw_read_notes(&[note]));
             }
+        }
+        if let Some(count) = fresh_count {
+            source.saved_count = Some(count);
         }
         self.touch_replacement();
         self.install(Vec::new());
@@ -1019,7 +1024,7 @@ impl Layer {
 
     /// The credit the layer's file gives: a raster's Copyright tag.
     pub fn file_credit(&self) -> Option<&str> {
-        let data = self.raster.as_ref().and_then(|r| r.data.as_ref())?;
+        let data = self.raster.as_ref().and_then(|r| r.preview_ok("reading the file's copyright metadata"))?;
         data.copyright.as_deref().map(str::trim).filter(|c| !c.is_empty())
     }
 
@@ -1074,12 +1079,15 @@ impl Layer {
     /// or export reads. A refusal also closes the direct chunk paths until the schema is reconciled.
     pub fn open_saved_source(&mut self, defer_point_clouds: bool) -> Result<Option<rustgis_data::loss::Note>, String> {
         let Some(source) = &mut self.source else { return Ok(None) };
-        source.open_saved(&self.dataset.fields, defer_point_clouds)?;
+        source.open_saved_for_layer(&self.dataset.fields, defer_point_clouds)?;
         let Some(info) = self.source.as_ref().and_then(source::SourceLayer::info).filter(|info| info.format == "GeoJSON") else {
             return Ok(None);
         };
         match self.fields_from_source(&info.fields, info.format) {
             Ok(fields) => {
+                if let Some(source) = &mut self.source {
+                    source.record_saved_count_drop();
+                }
                 // Project repair checks any saved rows against the schema they were saved with.
                 // A normal linked project has no rows to check and can adopt the fields now.
                 if !self.dataset.features.is_empty() {
@@ -8129,7 +8137,7 @@ mod tests {
         let Geometry::Line(parts) = &thinned else { panic!("a line") };
         assert_eq!((parts[0][0], *parts[0].last().unwrap()), (run[0], *run.last().unwrap()));
         // An edit: the cache is made again, still its rows.
-        l.dataset.features.set_geometry(0, Some(Geometry::Line(vec![run[..2].to_vec()])));
+        l.dataset.features.set_geometry(0, Some(Geometry::Line(vec![run[..2].to_vec()])), &mut rustgis_data::ZmDrops::default());
         l.touch_geometry();
         assert!(!l.is_cached("utm"));
         assert!(l.projected_cache().is_empty(), "the rows aren't paired with extents made before the edit");
@@ -8243,7 +8251,7 @@ mod tests {
         assert_eq!(copy.projected().len(), 1);
         assert!(copy.display_cache().is_none());
         assert_eq!(lod::vertices(copy.projected_cache().get(0).unwrap()), lod::THIN_ABOVE + 1000);
-        l.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(11.5, 48.7))));
+        l.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(11.5, 48.7))), &mut rustgis_data::ZmDrops::default());
         assert!(l.display_cache().is_none());
         assert!(!l.prepare_display(&flat, 24_000.0, false));
         l.dataset.features = original.clone();
@@ -8272,7 +8280,7 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&live.projected, &worker.projected));
         assert_eq!(live.dataset.features.value(0, 0), &rustgis_data::Value::Int(2));
 
-        live.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(12.0, 48.7))));
+        live.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(12.0, 48.7))), &mut rustgis_data::ZmDrops::default());
         assert!(!live.is_cached("mercator"));
         assert!(!live.adopt_cache(&worker));
     }
@@ -8310,7 +8318,11 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&target.projected, &other.projected));
         assert_eq!(other.projected_cache().get(0), target.projected_cache().get(0));
         // A changed geometry is drawn as it is now, from a copy of its own.
-        joined.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(3_514_768.5, 5_406_965.4))));
+        joined.dataset.features.set_geometry(
+            0,
+            Some(Geometry::Point(Coord::new(3_514_768.5, 5_406_965.4))),
+            &mut rustgis_data::ZmDrops::default(),
+        );
         joined.projected();
         assert!(!std::sync::Arc::ptr_eq(&target.projected, &joined.projected));
         assert_ne!(joined.projected_cache().get(0), target.projected_cache().get(0));
@@ -9560,9 +9572,13 @@ mod tests {
             // Shapes moved, added and removed: their boxes are those of the new ones.
             let l = m.layer_mut(id).unwrap();
             let far = Coord::new(-40.0, -10.0);
-            l.dataset.features.set_geometry(0, Some(Geometry::Point(far)));
-            l.dataset.features.set_geometry(4, None);
-            l.dataset.features.set_geometry(8, Some(Geometry::Line(vec![vec![far, Coord::new(-39.0, -10.0)]])));
+            l.dataset.features.set_geometry(0, Some(Geometry::Point(far)), &mut rustgis_data::ZmDrops::default());
+            l.dataset.features.set_geometry(4, None, &mut rustgis_data::ZmDrops::default());
+            l.dataset.features.set_geometry(
+                8,
+                Some(Geometry::Line(vec![vec![far, Coord::new(-39.0, -10.0)]])),
+                &mut rustgis_data::ZmDrops::default(),
+            );
             l.touch_geometry();
             let at = m.flat().forward(far).unwrap();
             assert_eq!(m.hits_at(at, 1.0, 1e6, |_| true, false, 10), vec![(id, 8), (id, 0)], "{code}");
@@ -9592,9 +9608,13 @@ mod tests {
             // An edit makes the boxes anew, and the index with them.
             let l = m.layer_mut(id).unwrap();
             let far = Coord::new(-40.0, -10.0);
-            l.dataset.features.set_geometry(0, Some(Geometry::Point(far)));
-            l.dataset.features.set_geometry(4, None);
-            l.dataset.features.set_geometry(8, Some(Geometry::Line(vec![vec![far, Coord::new(-39.0, -10.0)]])));
+            l.dataset.features.set_geometry(0, Some(Geometry::Point(far)), &mut rustgis_data::ZmDrops::default());
+            l.dataset.features.set_geometry(4, None, &mut rustgis_data::ZmDrops::default());
+            l.dataset.features.set_geometry(
+                8,
+                Some(Geometry::Line(vec![vec![far, Coord::new(-39.0, -10.0)]])),
+                &mut rustgis_data::ZmDrops::default(),
+            );
             l.touch_geometry();
             let at = m.flat().forward(far).unwrap();
             assert_eq!(m.hits_at(at, 1.0, 1e6, |_| true, false, 10), vec![(id, 8), (id, 0)], "{code}");
@@ -9634,7 +9654,7 @@ mod tests {
         // Boxes made again while one is packed: that one goes, and one is packed for the new ones.
         let edit = |m: &mut Map, k: f64| {
             let l = m.layer_mut(id).unwrap();
-            l.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(-50.0 + k, -20.0))));
+            l.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(-50.0 + k, -20.0))), &mut rustgis_data::ZmDrops::default());
             l.touch_geometry();
             l.projected_in(&flat, &key);
         };

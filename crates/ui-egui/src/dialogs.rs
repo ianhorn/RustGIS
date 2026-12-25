@@ -44,8 +44,12 @@ impl MapOwner {
 
     /// Whether `s` still has that project open with that map in view (a moved map is the same one).
     pub(crate) fn holds(&self, s: &Session) -> bool {
-        let map = s.map();
-        self.in_project(s) && self.map.0 == map.instance_id() && self.map.1 == map.name
+        self.in_view(s) && self.map.1 == s.map().name
+    }
+
+    /// Whether `s` still has that project open with that map in view, renamed or not.
+    pub(crate) fn in_view(&self, s: &Session) -> bool {
+        self.in_project(s) && self.map.0 == s.map().instance_id()
     }
 }
 
@@ -6370,7 +6374,7 @@ mod tests {
         follows(&mut h, &[3, 4], "another field");
         let reshape = |h: &mut egui_kittest::Harness<'static, RustGisApp>, row: usize, x: f64, side: f64| {
             let l = h.state_mut().session.map_mut().layer_mut(id).unwrap();
-            l.dataset.features.set_geometry(row, Some(utm_square(x, side))).unwrap();
+            l.dataset.features.set_geometry(row, Some(utm_square(x, side)), &mut rustgis_data::ZmDrops::default()).unwrap();
         };
         reshape(&mut h, 3, 404_000.0, 50.0);
         follows(&mut h, &[3, 4], "a geometry edit");
@@ -6418,7 +6422,15 @@ mod tests {
         h.run_steps(3);
         assert_eq!(h.state().dialogs.calculation.reads, 2, "another expression");
         let far = Some(utm_square(1e9, 100.0));
-        h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.features.set_geometry(0, far).unwrap();
+        h.state_mut()
+            .session
+            .map_mut()
+            .layer_mut(id)
+            .unwrap()
+            .dataset
+            .features
+            .set_geometry(0, far, &mut rustgis_data::ZmDrops::default())
+            .unwrap();
         h.run_steps(3);
         assert_eq!(h.state().dialogs.calculation.reads, 3, "a geometry edit");
         assert!(h.query_by_label_contains("area can't be measured").is_some());
@@ -6883,7 +6895,10 @@ mod tests {
             }
             let said: Vec<String> = h.state().session.notices.iter().map(|n| n.text.clone()).collect();
             let layer = h.state().session.map().layer_by_name("Plan");
-            let georeferenced = layer.and_then(|l| l.raster.as_ref()).and_then(|r| r.data.as_ref()).map(|d| d.georeferenced);
+            let georeferenced = layer
+                .and_then(|l| l.raster.as_ref())
+                .and_then(|r| r.preview_ok("checking georeferencing for the dialog"))
+                .map(|d| d.georeferenced);
             if scan {
                 assert_eq!(georeferenced, Some(false), "{added}: {said:?}");
             } else if added == jpeg {

@@ -348,12 +348,18 @@ fn say_legend_held(s: &mut Session, li: usize, id: u32, whole: bool) {
     }
 }
 
+/// The legend names one unfitted-legends notice joins, in bytes: each name carries its rows-left-out
+/// detail, so ten long-named legends would pass the 8 KiB a notice shows before it is cut (and the
+/// 16 KiB past which it is omitted whole). The rest are counted, as a legend's own groups are.
+const NOTICE_NAMES_BYTES: usize = 4 * 1024;
+
 /// Says what the legends an export drew lose in their boxes
 /// ([`rustgis_render::layout::unfitted_legends`]), in the words setting them gave
 /// ([`legend_fit_warnings`]), as a loss where rows are left out: a legend can stop fitting after it
 /// is set, as when a layer is added to its map. One notice a reason, with how many legends it is
 /// true of and which, by name (shortened, as [`crate::project::short_name`] does) and id, the first
-/// ten, as a scale bar's notices count theirs.
+/// ten that fit [`NOTICE_NAMES_BYTES`], as a scale bar's notices count theirs; a legend that left
+/// rows out also says how many, and of which layer or heading ([`dropped_rows_said`], #5508).
 pub(in crate::cmd::layout) fn say_unfitted_legends(s: &mut Session, unfitted: &[rustgis_render::layout::UnfittedLegend]) {
     let listed: Vec<_> = unfitted.iter().map(|l| (None, l.clone())).collect();
     say_unfitted_legends_in(s, &listed);
@@ -381,18 +387,39 @@ pub(in crate::cmd) fn say_unfitted_legends_in(
         let left_out = legend_fit_warnings(l.fit, l.columns, (false, l.too_tall));
         for reason in legend_fit_warnings(l.fit, l.columns, (l.too_wide, l.too_tall)) {
             let cut = left_out.contains(&reason);
+            // The rows it left out, counted by layer, as its name says them (#5508).
+            let named = if cut {
+                let rows = dropped_rows_said(&l.left_out);
+                if rows.is_empty() { named.clone() } else { format!("{named} [{rows}]") }
+            } else {
+                named.clone()
+            };
             match said.iter_mut().find(|(r, ..)| *r == reason) {
                 Some((.., legends)) if legends.iter().any(|(at, _)| *at == legend) => {}
-                Some((.., legends)) => legends.push((legend, named.clone())),
-                None => said.push((reason, cut, vec![(legend, named.clone())])),
+                Some((.., legends)) => legends.push((legend, named)),
+                None => said.push((reason, cut, vec![(legend, named)])),
             }
         }
     }
     for (reason, cut, legends) in said {
         let n = legends.len();
-        let mut names = legends.into_iter().take(10).map(|(_, named)| named).collect::<Vec<_>>().join(", ");
-        if n > 10 {
-            names.push_str(&format!(" and {} more", n - 10));
+        // The names listed stay within what a notice can show: it is cut at 8 KiB and omitted
+        // whole past 16 KiB, so the join stops at a byte budget and counts the rest, as the
+        // rows' groups do.
+        let mut names = String::new();
+        let mut shown = 0;
+        for (_, named) in legends.iter().take(10) {
+            if shown > 0 && names.len() + named.len() + 2 > NOTICE_NAMES_BYTES {
+                break;
+            }
+            if shown > 0 {
+                names.push_str(", ");
+            }
+            names.push_str(named);
+            shown += 1;
+        }
+        if n > shown {
+            names.push_str(&format!(" and {} more", n - shown));
         }
         let notice = if n == 1 { format!("Legend {names}: {reason}") } else { format!("{n} legends ({names}): {reason}") };
         if cut {
@@ -401,6 +428,39 @@ pub(in crate::cmd) fn say_unfitted_legends_in(
             s.warn(notice);
         }
     }
+}
+
+/// What the rows a legend left out say of themselves (#5508): how many, and of which layer or
+/// heading, in the order first met — `85 rows of "zones"`, `1 row of heading "Water"`, or
+/// `85 rows: 60 of "zones", 25 rows`.
+fn dropped_rows_said(left_out: &[(rustgis_render::layout::LeftOutOf, usize)]) -> String {
+    use rustgis_render::layout::LeftOutOf;
+    let total: usize = left_out.iter().map(|(_, n)| *n).sum();
+    if total == 0 {
+        return String::new();
+    }
+    let rows = |n: usize| if n == 1 { "1 row".to_string() } else { format!("{n} rows") };
+    // Nothing for a layer without a name.
+    let of = |of: &LeftOutOf| match of {
+        LeftOutOf::Layer(name) if name.is_empty() => String::new(),
+        LeftOutOf::Layer(name) => format!(" of \"{}\"", crate::project::short_name(name)),
+        LeftOutOf::Heading(text) => format!(" of heading \"{}\"", crate::project::short_name(text)),
+    };
+    if let [(owner, n)] = left_out {
+        return format!("{}{}", rows(*n), of(owner));
+    }
+    let mut parts: Vec<String> = left_out
+        .iter()
+        .take(10)
+        .map(|(owner, n)| {
+            let of = of(owner);
+            if of.is_empty() { rows(*n) } else { format!("{n}{of}") }
+        })
+        .collect();
+    if left_out.len() > 10 {
+        parts.push(format!("and {} more layers or headings", left_out.len() - 10));
+    }
+    format!("{}: {}", rows(total), parts.join(", "))
 }
 
 /// What a scale bar is given that changes its labels (#2581): its text size (`null` included, which
@@ -1560,7 +1620,7 @@ pub(in crate::cmd::layout) fn titles_beside_labels(p: &Value, labels: &ClassLabe
 #[cfg(test)]
 mod tests {
     use rustgis_map::layout::LegendFit;
-    use rustgis_render::layout::UnfittedLegend;
+    use rustgis_render::layout::{LeftOutOf, UnfittedLegend};
 
     use crate::{Project, Session};
 
@@ -1583,6 +1643,7 @@ mod tests {
             columns: 1,
             too_wide,
             too_tall,
+            left_out: Vec::new(),
         };
         let shrunk = "even with its text shrunk to 4 points";
         let past = format!("the legend lists more than fits its box's width {shrunk}: the ends of long labels run past it");
@@ -1596,5 +1657,73 @@ mod tests {
             ]),
             [format!("Legend \"Roads\" (7): {past}"), format!("2 legends (\"Rivers\" (8), \"Roads\" (7)): {left_out}")]
         );
+    }
+
+    /// A legend that leaves rows out says how many and of which layer or heading they were
+    /// (#5508): all of one layer's as `N rows of "layer"`, of several with the unnamed counted
+    /// apart, in the order first met.
+    #[test]
+    fn a_cut_legend_says_the_rows_it_left_out_by_layer() {
+        let cut = |id: u32, name: &str, left_out: Vec<(LeftOutOf, usize)>| UnfittedLegend {
+            id,
+            name: name.into(),
+            fit: LegendFit::AdjustSize,
+            columns: 1,
+            too_wide: false,
+            too_tall: true,
+            left_out,
+        };
+        let layer = |name: &str| LeftOutOf::Layer(name.into());
+        let heading = |text: &str| LeftOutOf::Heading(text.into());
+        let reason = "the legend lists more than fits its box even with its text shrunk to 4 points: its last rows or the ends of long labels are left out";
+        assert_eq!(
+            said(&[cut(3, "Overview", vec![(layer("zones"), 85)])]),
+            [format!("Legend \"Overview\" (3) [85 rows of \"zones\"]: {reason}")]
+        );
+        assert_eq!(
+            said(&[cut(4, "Atlas", vec![(layer("zones"), 60), (layer(""), 10), (layer("streams"), 15)])]),
+            [format!("Legend \"Atlas\" (4) [85 rows: 60 of \"zones\", 10 rows, 15 of \"streams\"]: {reason}")]
+        );
+        // A heading is said as one, apart from a layer of its text (#5680).
+        assert_eq!(
+            said(&[cut(6, "Atlas", vec![(heading("Water"), 1)])]),
+            [format!("Legend \"Atlas\" (6) [1 row of heading \"Water\"]: {reason}")]
+        );
+        assert_eq!(
+            said(&[cut(7, "Atlas", vec![(heading("Water"), 1), (layer("Water"), 9)])]),
+            [format!("Legend \"Atlas\" (7) [10 rows: 1 of heading \"Water\", 9 of \"Water\"]: {reason}")]
+        );
+        // Past ten groups the list is cut, as the legends' names are.
+        let many: Vec<(LeftOutOf, usize)> = (0..12).map(|i| (layer(&format!("l{i}")), 1)).collect();
+        let groups = (0..10).map(|i| format!("1 of \"l{i}\"")).collect::<Vec<_>>().join(", ");
+        assert_eq!(
+            said(&[cut(5, "Many", many)]),
+            [format!("Legend \"Many\" (5) [12 rows: {groups}, and 2 more layers or headings]: {reason}")]
+        );
+    }
+
+    /// Each legend's name carries its rows-left-out detail, so ten long-named legends would pass
+    /// what a notice shows: the names join stops at a byte budget and counts the rest (#5508).
+    #[test]
+    fn a_notice_lists_legends_only_within_a_byte_budget() {
+        let long = "x".repeat(100);
+        let left_out: Vec<(LeftOutOf, usize)> = (0..10).map(|i| (LeftOutOf::Layer(format!("{long}{i}")), 1)).collect();
+        let listed: Vec<UnfittedLegend> = (0..5)
+            .map(|i| UnfittedLegend {
+                id: i,
+                name: format!("Legend {i}"),
+                fit: LegendFit::AdjustSize,
+                columns: 1,
+                too_wide: false,
+                too_tall: true,
+                left_out: left_out.clone(),
+            })
+            .collect();
+        let out = said(&listed);
+        assert_eq!(out.len(), 1, "{out:?}");
+        // Three names fit the budget; the other two are counted, and the notice stays short of
+        // the 8 KiB a notice is cut at.
+        assert!(out[0].contains("and 2 more"), "{}", &out[0][..out[0].len().min(500)]);
+        assert!(out[0].len() < 8 * 1024, "{} bytes", out[0].len());
     }
 }

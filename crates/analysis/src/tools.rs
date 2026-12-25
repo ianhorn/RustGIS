@@ -23,7 +23,7 @@ use geo::{
 use rustgis_data::loss::Note;
 use rustgis_data::overlay::{Overlay as _, union_all};
 use rustgis_data::raster::{Crs, Transformer};
-use rustgis_data::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Measure, Value, ValueRef};
+use rustgis_data::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Measure, Shape, Value, ValueRef, Zm};
 use rustgis_geom::Extent;
 use serde_json::Value as Json;
 use std::borrow::Cow;
@@ -1053,7 +1053,7 @@ pub static TOOLS: &[ToolSpec] = &[
         id: "getisOrdGiStar",
         name: "Hot Spot Analysis (Getis-Ord Gi*)",
         toolbox: "Analysis › Statistics",
-        summary: "Finds where high or low values of a field cluster among points: a z-score, p-value and hot or cold spot bin for each point, from the point and its nearest neighbors.",
+        summary: "Finds where high or low values of a field cluster among points: a z-score, p-value and hot or cold spot bin for each point, from the point and its nearest neighbors or the points within a distance of it.",
         params: &[
             P {
                 name: "input",
@@ -1072,13 +1072,30 @@ pub static TOOLS: &[ToolSpec] = &[
                 help: "The numeric field whose clustering is measured. It must not be the same for every point.",
             },
             P {
+                name: "neighborhood",
+                label: "Neighborhood",
+                kind: K::Choice(&["Nearest points", "Distance band"]),
+                required: false,
+                default: "\"Nearest points\"",
+                help: "Whom each point is compared with, besides itself: its nearest points (Neighbors), or every point within a distance (Distance and Units).",
+            },
+            P {
                 name: "neighbors",
                 label: "Neighbors",
                 kind: K::Number,
                 required: false,
                 default: "8",
-                help: "A whole number of nearest points each point is compared with, besides itself. The layer needs at least two more points than this.",
+                help: "With Nearest points: a whole number of nearest points each point is compared with, besides itself. The layer needs at least two more points than this.",
             },
+            P {
+                name: "distance",
+                label: "Distance",
+                kind: K::Number,
+                required: false,
+                default: "",
+                help: "With Distance band: how far from a point, in Units, the points it is compared with can be, one exactly that far included. Above 0. A point with no other point in its band, or with every point in it, gets no score and is reported; a band so wide that it reaches most points is refused as too much work unless the desktop app can cancel the run.",
+            },
+            P { name: "units", label: "Distance Units", kind: K::Choice(UNITS), required: false, default: "\"Kilometers\"", help: "" },
             P {
                 name: "fdr",
                 label: "Correct for Multiple Testing (FDR)",
@@ -2149,6 +2166,13 @@ fn result(ds: Dataset, msg: String) -> Result<ToolResult, String> {
 /// Geometry writes its flat hulls so).
 fn polygon_of(g: &Geometry) -> Option<MultiPolygon<f64>> {
     to_multipolygon(g).filter(|_| !polygon_not_finite(g)).filter(|mp| mp.0.iter().any(|p| !p.exterior().0.is_empty()))
+}
+
+/// Whether [`polygon_of`] gives `g` a polygon, without making it: a polygon with a coordinate
+/// that isn't finite has none, nor one whose polygons all have no outer ring or an empty one.
+fn has_polygon(g: &Geometry) -> bool {
+    matches!(g, Geometry::Polygon(polys) if polys.iter().any(|rings| rings.first().is_some_and(|r| !r.is_empty())))
+        && !polygon_not_finite(g)
 }
 
 /// Says which input features `tool` can't cut ([`polygon_not_finite`]), when there are any: those kept as they
@@ -3992,15 +4016,14 @@ fn erase_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let mut out = copy_schema(ds, out_name(p, format!("{}_Erase", ds.name)), ds.geometry_type);
     keep_source_crs(&mut out, ds, er);
     let input_rows = rows(inp, p, "input", ds);
-    let rests = outside_each(ds, &input_rows, &zones, (&index, &at_poles), None, threads)?;
     let mut rounded = 0;
-    for (r, rest) in input_rows.into_iter().zip(rests) {
-        let Some(f) = ds.features.row(r) else { continue };
+    outside_each(ds, &input_rows, &zones, (&index, &at_poles), None, threads, |r, rest| {
+        let Some(f) = ds.features.row(r) else { return };
         if let Some(Some((rest, overlaid))) = rest {
             rounded += usize::from(overlaid);
             out.push_next(Some(rest), f.values().map(|v| v.to_value()).collect());
         }
-    }
+    })?;
     let n = out.features.len();
     let mut r = result(out, format!("Erase: {n} features remain"))?;
     if rounded > 0 {
@@ -4012,9 +4035,10 @@ fn erase_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
 }
 
 /// Each of `input_rows`' parts outside every zone, as [`outside`] gives it (with whether it is as the
-/// overlay gave it), in their order: `None` for a row with no feature or no geometry, `Some(None)`
-/// for one left with nothing; `written` as for [`outside`]. Made on `threads` threads (by rows and
-/// estimated per-feature scratch when `None`), each feature on its own (#1252); Cancel is looked
+/// overlay gave it), handed to `each` with its row in their order: `None` for a row with no
+/// geometry, `Some(None)` for one left with nothing; `written` as for [`outside`]. Made on
+/// `threads` threads (by rows and estimated per-feature scratch when `None`), each feature on its
+/// own (#1252), a run of them at a time, so only a run's parts wait for `each`; Cancel is looked
 /// at, and progress counted, between features.
 fn outside_each(
     ds: &Dataset,
@@ -4023,13 +4047,18 @@ fn outside_each(
     near: (&ExtentIndex, &AtPoles),
     written: Option<&Dataset>,
     threads: Option<usize>,
-) -> Result<Vec<Option<Option<(Geometry, bool)>>>, String> {
+    mut each: impl FnMut(usize, Option<Option<(Geometry, bool)>>),
+) -> Result<(), String> {
     let threads = geometry_threads(input_rows.len(), threads, || overlay_scratch(ds, input_rows, zones, near, false, written))?;
-    crate::parallel::try_map_on(
+    crate::parallel::try_map_runs_on(
         input_rows,
         threads,
         || (),
         |_, _, &r| Ok::<_, String>(ds.features.geometry(r).map(|g| outside(g, zones, near, written))),
+        |&r, rest| {
+            each(r, rest);
+            Ok(())
+        },
     )
 }
 
@@ -4407,7 +4436,13 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     let written = op.keeps_overlay_rest().then_some(ov);
     let workers =
         geometry_threads(input_rows.len(), threads, || overlay_scratch(ds, &input_rows, &zones, (&index, &at_poles), true, written))?;
-    let cuts = crate::parallel::try_map_on(
+    // For Union and Symmetrical Difference, the rows of the input polygons that overlap each zone.
+    let mut covering: Vec<Vec<usize>> = vec![Vec::new(); zones.len()];
+    // The input's and the overlay's polygon features written as the overlay gave them.
+    let (mut rounded, mut rounded_rest) = (0, 0);
+    // Cut a run of features at a time, each run's rows added before the next is cut, so the parts
+    // waiting to be written are a run's, not the whole output's.
+    crate::parallel::try_map_runs_on(
         &input_rows,
         workers,
         || (),
@@ -4420,38 +4455,35 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
             });
             Ok::<_, String>(cut)
         },
-    )?;
-    // For Union and Symmetrical Difference, the rows of the input polygons that overlap each zone.
-    let mut covering: Vec<Vec<usize>> = vec![Vec::new(); zones.len()];
-    // The input's and the overlay's polygon features written as the overlay gave them.
-    let (mut rounded, mut rounded_rest) = (0, 0);
-    for (&r, cut) in input_rows.iter().zip(cuts) {
-        let Some(f) = ds.features.row(r) else { continue };
-        let Some((inside, rest)) = cut else {
-            // All but Intersect keep every input feature: one without geometry, as it is.
-            if op.keeps_outside() {
-                out.push_next(None, overlay_row(ds, Some(f), ov, None));
+        |&r, cut| {
+            let Some(f) = ds.features.row(r) else { return Ok(()) };
+            let Some((inside, rest)) = cut else {
+                // All but Intersect keep every input feature: one without geometry, as it is.
+                if op.keeps_outside() {
+                    out.push_next(None, overlay_row(ds, Some(f), ov, None));
+                }
+                return Ok(());
+            };
+            let mut as_overlaid = false;
+            for (zi, piece) in inside {
+                if let Some((piece, overlaid)) = piece {
+                    as_overlaid |= overlaid;
+                    out.push_next(Some(piece), overlay_row(ds, Some(f), ov, zones.get(zi).and_then(zone_attrs)));
+                }
+                if op.keeps_overlay_rest()
+                    && let Some(c) = covering.get_mut(zi)
+                {
+                    c.push(r);
+                }
             }
-            continue;
-        };
-        let mut as_overlaid = false;
-        for (zi, piece) in inside {
-            if let Some((piece, overlaid)) = piece {
+            if let Some((rest, overlaid)) = rest {
                 as_overlaid |= overlaid;
-                out.push_next(Some(piece), overlay_row(ds, Some(f), ov, zones.get(zi).and_then(zone_attrs)));
+                out.push_next(Some(rest), overlay_row(ds, Some(f), ov, None));
             }
-            if op.keeps_overlay_rest()
-                && let Some(c) = covering.get_mut(zi)
-            {
-                c.push(r);
-            }
-        }
-        if let Some((rest, overlaid)) = rest {
-            as_overlaid |= overlaid;
-            out.push_next(Some(rest), overlay_row(ds, Some(f), ov, None));
-        }
-        rounded += usize::from(as_overlaid);
-    }
+            rounded += usize::from(as_overlaid);
+            Ok(())
+        },
+    )?;
     if op.keeps_overlay_rest() {
         let pairs: Vec<(&Zone, &Vec<usize>)> = zones.iter().zip(&covering).collect();
         // A remainder worker collects all covering input polygons, unions them, then subtracts
@@ -4479,7 +4511,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
             }
             Ok(scratch)
         })?;
-        let rests = crate::parallel::try_map_on(
+        crate::parallel::try_map_runs_on(
             &pairs,
             workers,
             || (),
@@ -4513,13 +4545,14 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                 };
                 Ok::<_, String>(rest)
             },
+            |&(z, _), rest| {
+                if let Some((rest, overlaid)) = rest {
+                    rounded_rest += usize::from(overlaid);
+                    out.push_next(Some(rest), overlay_row(ds, None, ov, zone_attrs(z)));
+                }
+                Ok(())
+            },
         )?;
-        for (z, rest) in zones.iter().zip(rests) {
-            if let Some((rest, overlaid)) = rest {
-                rounded_rest += usize::from(overlaid);
-                out.push_next(Some(rest), overlay_row(ds, None, ov, zone_attrs(z)));
-            }
-        }
     }
     let n = out.features.len();
     let mut r = result(out, format!("{}: {n} features", op.name()))?;
@@ -4641,10 +4674,9 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
     out.zm_dropped |= up.zm_dropped;
     let input_rows = rows(inp, p, "input", ds);
     // Its update polygons are written whole: an input polygon's rest gets their vertices back too.
-    let rests = outside_each(ds, &input_rows, &zones, (&index, &at_poles), Some(up), threads)?;
     let mut cut_as_overlaid = 0;
-    for (r, rest) in input_rows.into_iter().zip(rests) {
-        let Some(f) = ds.features.row(r) else { continue };
+    outside_each(ds, &input_rows, &zones, (&index, &at_poles), Some(up), threads, |r, rest| {
+        let Some(f) = ds.features.row(r) else { return };
         match rest {
             None => out.push_next(None, f.values().map(|v| v.to_value()).collect()),
             Some(Some((rest, overlaid))) => {
@@ -4653,7 +4685,7 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
             }
             Some(None) => {}
         }
-    }
+    })?;
     let kept = out.features.len();
     // For each input field, how many update values its type couldn't hold, written as null, how
     // many date-times a date field kept only the day of, and how many numbers it cut or rounded.
@@ -5132,8 +5164,10 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let ignored_unsplit = p.get("unsplit").and_then(Json::as_bool).unwrap_or(false);
     let (fi, mut fields) = dissolve_fields(ds, p)?;
     let (requests, separator) = summary_requests(ds, p)?;
-    // Each group's key, polygons and records, in the order first met; found by its key's hash.
-    let mut groups: Vec<(Value, Vec<MultiPolygon<f64>>, Vec<usize>)> = Vec::new();
+    // Each group's key and records, in the order first met; found by its key's hash. A group's
+    // polygons are made in the plane only when it is merged, so one group's are held at a time,
+    // not a converted copy of the whole layer (#4678 B5).
+    let mut groups: Vec<(Value, Vec<usize>)> = Vec::new();
     let mut index: HashMap<crate::stats::KeyPart<'_>, usize> = HashMap::new();
     // Features with no polygon to dissolve (no geometry, an empty polygon, or a point or line in
     // the polygon layer, as Minimum Bounding Geometry's flat hulls are): left out of the groups,
@@ -5144,23 +5178,20 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     for (done, r) in input_rows.into_iter().enumerate() {
         crate::control::check()?;
         crate::control::reached(done);
-        let Some(mp) = ds.features.geometry(r).and_then(polygon_of) else {
+        if !ds.features.geometry(r).is_some_and(has_polygon) {
             not_polygons += 1;
             continue;
-        };
+        }
         let value = fi.map_or(ValueRef::Null, |fi| ds.value(r, fi));
         // A NaN equals no value, so each one stays a group of its own; −0 is 0, as it compares.
         let part = crate::stats::equal_key(value);
         match part.as_ref().and_then(|k| index.get(k)).and_then(|&g| groups.get_mut(g)) {
-            Some(g) => {
-                g.1.push(mp);
-                g.2.push(r);
-            }
+            Some(g) => g.1.push(r),
             None => {
                 if let Some(k) = part {
                     index.insert(k, groups.len());
                 }
-                groups.push((value.to_value(), vec![mp], vec![r]));
+                groups.push((value.to_value(), vec![r]));
             }
         }
     }
@@ -5174,11 +5205,21 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut no_shape = 0usize;
     // The unions are the work: counted, and Cancel looked at, group by group.
     crate::control::begin(groups.len());
-    for (done, (key, parts, mut records)) in groups.into_iter().enumerate() {
+    for (done, (key, mut records)) in groups.into_iter().enumerate() {
         crate::control::check()?;
         crate::control::reached(done);
-        let n = parts.len() as i64;
-        let u = union_all(parts.iter().flat_map(|m| m.0.iter()));
+        let n = records.len() as i64;
+        // Its records' polygons in their order, as one list: each record has one ([`has_polygon`]).
+        let mut parts = Vec::with_capacity(records.len());
+        for &r in &records {
+            crate::control::check()?;
+            if let Some(mp) = ds.features.geometry(r).and_then(polygon_of) {
+                parts.extend(mp.0);
+            }
+        }
+        crate::control::check()?;
+        // Let go of once read into the overlay, not held beside it.
+        let u = rustgis_data::overlay::union_all_owned(parts);
         let mut attrs = if fi.is_some() { vec![key, Value::Int(n)] } else { vec![Value::Int(n)] };
         if !requests.is_empty() {
             record_order(&mut records);
@@ -5667,7 +5708,7 @@ fn size_output_points<'a>(
         if estimate {
             let own = f.values().take(kept);
             let k = u64::try_from(k).unwrap_or(u64::MAX);
-            need = need.saturating_add(k.saturating_mul(point_bytes(own, width)));
+            need = need.saturating_add(k.saturating_mul(point_bytes(own, width).saturating_add(crate::heights::bytes(f.zm(), 1))));
             if need > limit {
                 break;
             }
@@ -5761,6 +5802,8 @@ enum Stopped {
     /// A point came past the count it was allocated for: the count was wrong, and the points
     /// can't be all there.
     Uncounted,
+    /// A point was given other than one height or one measure.
+    Misplaced,
 }
 
 impl Stopped {
@@ -5771,6 +5814,7 @@ impl Stopped {
             Stopped::Uncounted => {
                 format!("{tool}: made more than the {n} points it counted, so stopped rather than leave some out (please report this)")
             }
+            Stopped::Misplaced => crate::heights::misplaced(tool),
         }
     }
 }
@@ -5780,11 +5824,12 @@ impl PointList {
         PointList { points: rustgis_data::Features::default(), cap, stopped: None }
     }
 
-    /// Adds a point at `c` with its feature's `own` attributes (padded to `kept`), then `extra`,
-    /// numbered from 1. Breaks, for good, once the memory has run out or a point comes past `cap`.
+    /// Adds a point at `c`, with its height and measure `zm` when it has any, with its feature's
+    /// `own` attributes (padded to `kept`), then `extra`, numbered from 1. Breaks, for good, once
+    /// the memory has run out, a point comes past `cap` or `zm` isn't one vertex's.
     fn push<'a, const N: usize>(
         &mut self,
-        c: Coord,
+        (c, zm): (Coord, Option<Zm>),
         own: impl IntoIterator<Item = ValueRef<'a>>,
         kept: usize,
         extra: [Value; N],
@@ -5796,10 +5841,22 @@ impl PointList {
             self.stopped = Some(Stopped::Uncounted);
             return ControlFlow::Break(());
         }
-        match point_row(own, kept, extra) {
-            Ok(attrs) => {
+        let point = Geometry::Point(c);
+        let shape = match zm {
+            Some(zm) => Shape::try_with_zm(point, zm),
+            None => Ok(Some(Shape::flat(point))),
+        };
+        let shape = match shape {
+            Ok(Some(shape)) => Ok(shape),
+            Ok(None) => {
+                return self.misplaced();
+            }
+            Err(e) => Err(e),
+        };
+        match shape.and_then(|shape| Ok((shape, point_row(own, kept, extra)?))) {
+            Ok((shape, attrs)) => {
                 let id = u64::try_from(self.points.len()).map_or(u64::MAX, |i| i.saturating_add(1));
-                if let Err(e) = self.points.try_push_parts(id, Some(Geometry::Point(c)), attrs) {
+                if let Err(e) = self.points.try_push_shape(id, Some(shape), attrs) {
                     self.stopped = Some(Stopped::Memory(e));
                     return ControlFlow::Break(());
                 }
@@ -5810,6 +5867,12 @@ impl PointList {
                 ControlFlow::Break(())
             }
         }
+    }
+
+    /// Stops it, for a vertex whose height or measure isn't there to give its point.
+    fn misplaced(&mut self) -> ControlFlow<()> {
+        self.stopped.get_or_insert(Stopped::Misplaced);
+        ControlFlow::Break(())
     }
 
     /// Whether it has stopped taking points.
@@ -5858,6 +5921,8 @@ fn feature_vertices_to_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, 
     // memory while they're built stops the tool with a message. (A desktop system that overcommits
     // memory may instead close the app when it runs out.)
     let mut list = PointList::new(n);
+    // Rings whose closing point, no vertex of its own, has another height or measure than the first.
+    let mut closed_apart = 0usize;
     let int = |k: usize| Value::Int(i64::try_from(k).unwrap_or(i64::MAX));
     for f in feats() {
         if list.stopped() {
@@ -5868,14 +5933,86 @@ fn feature_vertices_to_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, 
         let fid = Value::Int(f.id().cast_signed());
         // A multipoint's points are its parts, as QGIS numbers them.
         let multipoint = matches!(g, Geometry::MultiPoint(_));
+        let zm = f.zm();
+        let mut starts = zm.map(|zm| VertexPlaces::of(g, zm));
+        closed_apart = closed_apart.saturating_add(starts.as_ref().map_or(0, |s| s.closed_apart));
         g.for_each_vertex(|v, c| {
             let (part, index) = if multipoint { (v.index, 0) } else { (v.part, v.index) };
-            let _ = list.push(c, f.values(), kept, [fid.clone(), int(part), int(v.ring), int(index)]);
+            let own = match zm.zip(starts.as_mut()) {
+                None => None,
+                Some((zm, starts)) => {
+                    let own = starts.place(v).and_then(|at| crate::heights::at_vertex(zm, at));
+                    if own.is_none() {
+                        let _ = list.misplaced();
+                        return;
+                    }
+                    own
+                }
+            };
+            let _ = list.push((c, own), f.values(), kept, [fid.clone(), int(part), int(v.ring), int(index)]);
         });
     }
     out.features = list.finish().map_err(|e| e.message("Feature Vertices To Points", n))?;
     let written = out.features.len();
-    result(out, format!("Feature Vertices To Points: {written} points"))
+    let mut r = result(out, format!("Feature Vertices To Points: {written} points"))?;
+    if closed_apart > 0 {
+        r.losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedZm,
+            text: format!(
+                "Feature Vertices To Points: {closed_apart} ring(s) close at another Z or M value (height or measure) than they start at: the point there has the first"
+            ),
+        });
+    }
+    Ok(r)
+}
+
+/// Where each vertex [`Geometry::for_each_vertex`] visits is among a geometry's coordinates, which
+/// its heights and measures are in the order of: a closed ring's repeated last point, which isn't
+/// visited, is counted there.
+struct VertexPlaces {
+    /// Each path's part, ring and first place, in order.
+    paths: std::vec::IntoIter<(usize, usize, usize)>,
+    now: Option<(usize, usize, usize)>,
+    /// Closed rings whose last point has another height or measure than the first.
+    closed_apart: usize,
+}
+
+impl VertexPlaces {
+    fn of(g: &Geometry, zm: &Zm) -> VertexPlaces {
+        let (mut paths, mut at, mut closed_apart) = (Vec::new(), 0usize, 0usize);
+        match g {
+            Geometry::Point(_) | Geometry::MultiPoint(_) => paths.push((0, 0, 0)),
+            Geometry::Line(parts) => {
+                for (part, path) in parts.iter().enumerate() {
+                    paths.push((part, 0, at));
+                    at += path.len();
+                }
+            }
+            Geometry::Polygon(polys) => {
+                for (part, rings) in polys.iter().enumerate() {
+                    for (ring, path) in rings.iter().enumerate() {
+                        paths.push((part, ring, at));
+                        let last = (at + path.len()).saturating_sub(1);
+                        if path.len() > 1 && path.first() == path.last() {
+                            let apart =
+                                |v: Option<&[f64]>| v.is_some_and(|v| v.get(at).map(|z| z.to_bits()) != v.get(last).map(|z| z.to_bits()));
+                            closed_apart += usize::from(apart(zm.z()) || apart(zm.m()));
+                        }
+                        at += path.len();
+                    }
+                }
+            }
+        }
+        VertexPlaces { paths: paths.into_iter(), now: None, closed_apart }
+    }
+
+    /// The place of `v`, vertices asked for in the order they are visited.
+    fn place(&mut self, v: rustgis_data::VertexId) -> Option<usize> {
+        while self.now.is_none_or(|(part, ring, _)| (part, ring) != (v.part, v.ring)) {
+            self.now = Some(self.paths.next()?);
+        }
+        self.now.map(|(_, _, start)| start + v.index)
+    }
 }
 
 /// The fields Points Along Lines adds: a point's feature's OID, as Feature Vertices To Points
@@ -6039,6 +6176,9 @@ struct Segment {
     len: f64,
     azi_a: f64,
     azi_b: f64,
+    /// Where the vertices it runs between are among the line's, for their heights and measures: it
+    /// leaves from the last of those at `a`, and arrives at the first at `b`.
+    ends: [u32; 2],
 }
 
 /// How far apart two vertices are to make a segment, in meters: the direction of a shorter one, such
@@ -6050,19 +6190,20 @@ const MIN_SEGMENT: f64 = 1e-3;
 /// kept, is passed over, its neighbors joined: so is the second end of a line split at the
 /// antimeridian, the same place as the first.
 fn segments(line: &[Vec<Coord>], ring: bool) -> impl Iterator<Item = Segment> + '_ {
-    let mut verts = line.iter().flatten().copied().filter(|c| c.is_finite());
+    // (A line of over four billion vertices would take 64 GB; past them, one with heights is an error.)
+    let place = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
+    let mut verts = line.iter().flatten().copied().enumerate().map(move |(i, c)| (place(i), c)).filter(|(_, c)| c.is_finite());
     let first = verts.next();
     verts
         .chain(first.filter(|_| ring))
-        .scan(first, |kept, b| {
-            let a = (*kept)?;
+        .scan(first, |kept, (at, b)| {
+            let (from, a) = (*kept)?;
             let (len, azi_a, azi_b) = inverse(a, b);
-            // False for NaN; a vertex passed over leaves the next segment starting at `a`.
+            // False for NaN; a vertex passed over leaves the next segment starting at `a`, with its
+            // heights, or those of the last vertex at that same place.
             let long_enough = len >= MIN_SEGMENT;
-            if long_enough {
-                *kept = Some(b);
-            }
-            Some(long_enough.then_some(Segment { a, b, len, azi_a, azi_b }))
+            *kept = Some((if long_enough || len <= 0.0 { at } else { from }, if long_enough { b } else { a }));
+            Some(long_enough.then_some(Segment { a, b, len, azi_a, azi_b, ends: [from, at] }))
         })
         .flatten()
 }
@@ -6147,13 +6288,14 @@ fn bearing(azimuth: f64) -> f64 {
 }
 
 /// Calls `emit` with each point `spacing` puts on a line, given its [`segments`], already solved:
-/// where the point is, how far along, and the line's direction there. Each point takes one direct
+/// where the point is, how far along, the line's direction there, and between which vertices it is
+/// ([`Segment::ends`]) and how far from the first to the second (0 to 1). Each point takes one direct
 /// solution, and one on a vertex none. A point on a vertex takes the mean of the directions either
 /// side, as QGIS's tool does; a ring's first vertex lies between its last segment and its first.
 /// Two points that would both take the same vertex (one just before it, one just after, within the
 /// tolerance) are one: the same vertex of the walk, not the same place, which a line can pass
 /// through twice. The walk stops when `emit` breaks.
-fn walk_line(segs: &[Segment], ring: bool, spacing: Spacing, mut emit: impl FnMut(Coord, f64, f64) -> ControlFlow<()>) {
+fn walk_line(segs: &[Segment], ring: bool, spacing: Spacing, mut emit: impl FnMut(Coord, f64, f64, ([u32; 2], f64)) -> ControlFlow<()>) {
     let (Some(head), Some(tail)) = (segs.first(), segs.last()) else { return };
     let len: f64 = segs.iter().map(|s| s.len).sum();
     let places = spacing.places(len, ring);
@@ -6173,7 +6315,8 @@ fn walk_line(segs: &[Segment], ring: bool, spacing: Spacing, mut emit: impl FnMu
                 if along <= tol { (seg.a, arriving.map_or(seg.azi_a, |inc| mean_azimuth(inc, seg.azi_a))) } else { direct(seg, along) };
             let vertex = (along <= tol).then_some(i);
             if vertex.is_none() || vertex != on_vertex {
-                if emit(c, at(k), bearing(azimuth)).is_break() {
+                let share = if vertex.is_some() { 0.0 } else { along / seg.len };
+                if emit(c, at(k), bearing(azimuth), (seg.ends, share)).is_break() {
                     return;
                 }
                 on_vertex = vertex;
@@ -6191,7 +6334,7 @@ fn walk_line(segs: &[Segment], ring: bool, spacing: Spacing, mut emit: impl FnMu
     // keeps the walk from making that point twice should the two ever disagree.)
     let azimuth = if ring { mean_azimuth(tail.azi_b, head.azi_a) } else { tail.azi_b };
     if k < n && !(ring && on_vertex == Some(0)) {
-        let _ = emit(tail.b, at(k), bearing(azimuth));
+        let _ = emit(tail.b, at(k), bearing(azimuth), (tail.ends, 1.0));
     }
 }
 
@@ -6311,6 +6454,7 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     // Vertices with a latitude past a pole (bad data), taken as that pole.
     let mut past_pole = 0usize;
     let (mut without_geometry, mut point_features, mut without_segments) = (0usize, 0usize, 0usize);
+    let mut between = crate::heights::Between::default();
     // The progress counts features; a cancel stops the walk at the next point, line or feature.
     crate::control::begin(feats().count());
     for (i, f) in feats().enumerate() {
@@ -6330,7 +6474,11 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         // An id a reader wrapped from a negative key (a GeoPackage's) is that key again.
         let fid = Value::Int(f.id().cast_signed());
         let mut has_segments = false;
+        // Where each line's first vertex is among the feature's, for their heights and measures.
+        let (zm, mut next) = (f.zm(), 0usize);
         for_each_line(g, |line, ring| {
+            let start = next;
+            next = line.iter().map(Vec::len).fold(start, usize::saturating_add);
             if list.stopped() || crate::control::cancelled() {
                 return;
             }
@@ -6344,7 +6492,7 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
             // A cancel stops the solving within a line too; the walk below then stops at once.
             segs.extend(segments(line, ring).take_while(|_| !crate::control::cancelled()));
             has_segments |= !segs.is_empty();
-            walk_line(&segs, ring, spacing, |c, along, angle| {
+            walk_line(&segs, ring, spacing, |c, along, angle, (ends, share)| {
                 if crate::control::cancelled() {
                     return ControlFlow::Break(());
                 }
@@ -6352,7 +6500,12 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                 // A vertex's latitude past a pole (bad data) is the pole, where the walk measured it.
                 // (In a projected system's own plane, as it is.)
                 let c = if own_plane { c } else { Coord::new(rustgis_geom::fold_lon(c.x), c.y.clamp(-90.0, 90.0)) };
-                list.push(c, f.values(), kept, [fid.clone(), Value::Float(along / unit), Value::Float(angle)])
+                let ends = ends.map(|i| usize::try_from(i).unwrap_or(usize::MAX).saturating_add(start));
+                let own = zm.and_then(|zm| crate::heights::between(zm, ends, share, &mut between));
+                if own.is_none() && zm.is_some() {
+                    return list.misplaced();
+                }
+                list.push((c, own), f.values(), kept, [fid.clone(), Value::Float(along / unit), Value::Float(angle)])
             });
         });
         if !has_segments {
@@ -6366,6 +6519,7 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     out.features = list.finish().map_err(|e| e.message(TOOL, n))?;
     let written = out.features.len();
     let mut r = result(out, format!("{TOOL}: {written} points"))?;
+    r.losses.extend(between.loss(TOOL));
     if missing > 0 {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedGeometry,
@@ -7019,6 +7173,7 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
             * 1000.0;
     let mut out = copy_schema(ds, out_name(p, format!("{}_Simplified", ds.name)), ds.geometry_type);
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
+    out.polygon_on_left = ds.polygon_on_left;
     let (mut before, mut after, mut without) = (0usize, 0usize, 0usize);
     let mut notes = SimplifyNotes::default();
     let input_rows = rows(inp, p, "input", ds);
@@ -7437,7 +7592,9 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
         // The index also has an independent one-million-reference construction limit. Charge its
         // temporary extent array before building and its retained allocations before selection.
         storage.charge(selectors.len().saturating_mul(std::mem::size_of::<Extent>()))?;
-        let index = ExtentIndex::new(selectors.iter().map(|(_, ext, _)| *ext));
+        // Over the whole layer, strays too: a finer grid holds more bytes, and gives the candidates in
+        // another order, so a run within both limits could go past one.
+        let index = ExtentIndex::build(selectors.iter().map(|(_, ext, _)| *ext), false, crate::control::check)?;
         // The selectors reaching each pole, where they meet whatever else reaches it (#1033).
         let at_poles = AtPoles::new(selectors.iter().map(|(_, _, at)| *at));
         storage.charge(index.storage_bytes().saturating_add(at_poles.storage_bytes()))?;
@@ -9647,7 +9804,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                 }
             }
             out.features.try_reserve_rows(1).map_err(|e| format!("Summarize Within: not enough memory for output rows: {e}"))?;
-            out.push_next(f.geometry().cloned(), attrs);
+            out.push_next_shape(f.shape(), attrs);
         }
     }
 
@@ -11753,6 +11910,7 @@ fn export_features(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     // Its features as they are: in the input's system, which exports use by default, with what it
     // lost on reading.
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
+    out.polygon_on_left = ds.polygon_on_left;
     // Shares the input's storage where it keeps every row of a part, rather than a second copy of them.
     crate::control::begin(rs.len());
     out.features = ds.features.subset(&rs, counted_step).map_err(copy_stopped("Export Features", rs.len()))?;
@@ -12023,6 +12181,14 @@ pub(crate) fn unique_field(out: &Dataset, base: &str) -> String {
 pub(crate) struct ExtentIndex {
     /// The union of the extents.
     total: Extent,
+    /// A few features far from the rest, looked at one by one and not in the grid
+    /// ([`ExtentIndex::fence`]); mostly none.
+    strays: Vec<(usize, Extent)>,
+    /// What the grid covers: `total`, or the union of the rest when there are strays.
+    held: Extent,
+    /// How many cells one of a grid over `total` is cut into, in x and in y: 1, or with strays a
+    /// power of two, so that each cell lies in one of that grid's and a query never finds more.
+    split: (f64, f64),
     cell_w: f64,
     cell_h: f64,
     /// The features each cell meets, in order; `None` without a grid.
@@ -12046,16 +12212,8 @@ pub(crate) struct ExtentIndexBuilder {
 }
 impl ExtentIndexBuilder {
     pub(crate) fn new(total: Extent, len: usize, bytes: usize) -> Self {
-        let cells = (len as f64).sqrt().clamp(4., 256.);
         Self {
-            index: ExtentIndex {
-                total,
-                cell_w: (total.width() / cells).max(1e-9),
-                cell_h: (total.height() / cells).max(1e-9),
-                grid: None,
-                len,
-                references: 0,
-            },
+            index: ExtentIndex::over(total, len),
             // A reference can occupy its own bucket and a minimum-sized vector; include
             // geometric table growth and spare vector capacity before allocating either.
             limit: (bytes / 256).min(ExtentIndex::MAX_REFERENCES),
@@ -12117,6 +12275,116 @@ impl ExtentIndex {
     const MAX_LINEAR_FEATURES: usize = 16;
     /// The most cell references the grid may hold.
     const MAX_REFERENCES: usize = 1_000_000;
+    /// The most features kept out of the grid: with more outside the fence it covers them all.
+    const MAX_STRAYS: usize = 64;
+    /// The most features the fence is found from.
+    const SAMPLE: usize = 1024;
+    /// The most references a feature, on average, a grid without the strays may hold.
+    const CLOSE_REFERENCES: usize = 8;
+
+    /// An index of `len` features whose extents' union is `total`, its grid not made yet.
+    fn over(total: Extent, len: usize) -> Self {
+        let cells = Self::cells(len);
+        ExtentIndex {
+            total,
+            strays: Vec::new(),
+            held: total,
+            split: (1.0, 1.0),
+            cell_w: (total.width() / cells).max(1e-9),
+            cell_h: (total.height() / cells).max(1e-9),
+            grid: None,
+            len,
+            references: 0,
+        }
+    }
+
+    /// How many cells a side the grid of `len` features has, about.
+    fn cells(len: usize) -> f64 {
+        (len as f64).sqrt().clamp(4.0, 256.0)
+    }
+
+    /// The box outside which a feature is a stray, when some may stretch `total` as one record at
+    /// 0,0 does to a city's: the middle 90% of the features' centres and three times its width on
+    /// each side, in each direction `total` is more than eight times wider. Found from at most
+    /// [`Self::SAMPLE`] features, picked at random (the same on every run) so that no order of
+    /// rows misleads it: only a guess, which counting the features outside it then settles.
+    fn fence(total: &Extent, extents: &[Extent]) -> Option<Extent> {
+        fn side(centres: &mut [f64], from: f64, to: f64) -> Option<(f64, f64)> {
+            let cut = (centres.len() / 20).max(1);
+            // The high end's place among those above the low end.
+            let top = centres.len().checked_sub(2 * cut + 2)?;
+            let (_, low, above) = centres.select_nth_unstable_by(cut, f64::total_cmp);
+            let (_, high, _) = above.select_nth_unstable_by(top, f64::total_cmp);
+            let width = *high - *low;
+            (width > 0.0 && to - from > 8.0 * width).then_some((*low - 3.0 * width, *high + 3.0 * width))
+        }
+        if extents.len() > Self::MAX_REFERENCES || !total.width().is_finite() || !total.height().is_finite() {
+            return None;
+        }
+        let (mut xs, mut ys, mut seed) = (Vec::new(), Vec::new(), 1_u64);
+        for i in 0..extents.len().min(Self::SAMPLE) {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let at = if extents.len() <= Self::SAMPLE { i } else { (((seed >> 32) * extents.len() as u64) >> 32) as usize };
+            if let Some(e) = extents.get(at).filter(|e| !e.is_empty()) {
+                xs.push(e.center().x);
+                ys.push(e.center().y);
+            }
+        }
+        let (x, y) = (side(&mut xs, total.min_x, total.max_x), side(&mut ys, total.min_y, total.max_y));
+        if x.is_none() && y.is_none() {
+            return None;
+        }
+        let ((x0, x1), (y0, y1)) = (x.unwrap_or((total.min_x, total.max_x)), y.unwrap_or((total.min_y, total.max_y)));
+        Some(Extent::new(x0, y0, x1, y1))
+    }
+
+    /// This index with `strays` out of its grid, which covers `held`, the rest, in about as many
+    /// cells as it would without them. `None` when that is no finer, or holds too much.
+    fn without<E>(
+        &self,
+        strays: Vec<(usize, Extent)>,
+        held: Extent,
+        extents: &[Extent],
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<Self>, E> {
+        // By powers of two alone, so that scaling a position rounds nothing. Counted in cells, which
+        // no width overflows; a side with no width is not cut.
+        let times = |cell: f64, side: f64| {
+            let (cells, mut n) = (Self::cells(self.len), 1.0_f64);
+            while n < (1_u64 << 40) as f64 && side > 0.0 && side / cell * n * 2.0 <= cells {
+                n *= 2.0;
+            }
+            n
+        };
+        let split = (times(self.cell_w, held.width()), times(self.cell_h, held.height()));
+        if split == (1.0, 1.0) {
+            return Ok(None);
+        }
+        let mut close = ExtentIndex { references: strays.len(), strays, held, split, grid: None, ..*self };
+        for e in extents {
+            check()?;
+            close.references = close.references.saturating_add(close.references_of(e));
+            if close.references > self.len.saturating_mul(Self::CLOSE_REFERENCES).min(Self::MAX_REFERENCES) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(close))
+    }
+
+    /// The cells a feature goes in; `None` for a stray, and beside strays for an empty extent,
+    /// which meets nothing.
+    fn cells_of(&self, e: &Extent) -> Option<((i64, i64), (i64, i64))> {
+        if !self.strays.is_empty() && !extent_contains(&self.held, e) {
+            return None;
+        }
+        Some((self.key(e.min_x, e.min_y), self.key(e.max_x, e.max_y)))
+    }
+
+    /// How many cells a feature goes in.
+    fn references_of(&self, e: &Extent) -> usize {
+        let span = |from: i64, to: i64| usize::try_from(to - from + 1).unwrap_or(usize::MAX);
+        self.cells_of(e).map_or(0, |((x0, y0), (x1, y1))| span(x0, x1).saturating_mul(span(y0, y1)))
+    }
 
     /// An index of these extents, numbered in order from 0.
     pub(crate) fn new(extents: impl Iterator<Item = Extent>) -> Self {
@@ -12126,7 +12394,13 @@ impl ExtentIndex {
         }
     }
 
-    fn with_checks<E>(extents: impl Iterator<Item = Extent>, mut check: impl FnMut() -> Result<(), E>) -> Result<Self, E> {
+    fn with_checks<E>(extents: impl Iterator<Item = Extent>, check: impl FnMut() -> Result<(), E>) -> Result<Self, E> {
+        Self::build(extents, true, check)
+    }
+
+    /// With `strays_apart` false the grid is over the whole layer, strays and all: for a tool that
+    /// refuses a run by what the index holds and how many candidates it gives before a match.
+    fn build<E>(extents: impl Iterator<Item = Extent>, strays_apart: bool, mut check: impl FnMut() -> Result<(), E>) -> Result<Self, E> {
         let mut collected = Vec::new();
         let mut total = Extent::EMPTY;
         for extent in extents {
@@ -12135,31 +12409,40 @@ impl ExtentIndex {
             collected.push(extent);
         }
         let extents = collected;
-        let n_cells = (extents.len() as f64).sqrt().clamp(4.0, 256.0);
-        let mut index = ExtentIndex {
-            total,
-            cell_w: (total.width() / n_cells).max(1e-9),
-            cell_h: (total.height() / n_cells).max(1e-9),
-            grid: None,
-            len: extents.len(),
-            references: 0,
-        };
+        let mut index = Self::over(total, extents.len());
         if extents.len() <= Self::MAX_LINEAR_FEATURES || total.is_empty() {
             return Ok(index);
         }
+        let mut fence = if strays_apart { Self::fence(&total, &extents) } else { None };
+        let (mut strays, mut held) = (Vec::new(), Extent::EMPTY);
         let mut references = 0usize;
-        for e in &extents {
+        for (i, e) in extents.iter().enumerate() {
             check()?;
-            let ((x0, y0), (x1, y1)) = (index.key(e.min_x, e.min_y), index.key(e.max_x, e.max_y));
-            references = references.saturating_add(((x1 - x0 + 1) as usize).saturating_mul((y1 - y0 + 1) as usize));
+            references = references.saturating_add(index.references_of(e));
             if references > Self::MAX_REFERENCES {
                 return Ok(index);
             }
+            if let Some(inside) = fence.filter(|_| !e.is_empty()) {
+                if extent_contains(&inside, e) {
+                    held = held.union(e);
+                } else if strays.len() < Self::MAX_STRAYS {
+                    strays.push((i, *e));
+                } else {
+                    fence = None;
+                }
+            }
+        }
+        index.references = references;
+        if fence.is_some()
+            && !strays.is_empty()
+            && let Some(close) = index.without(strays, held, &extents, &mut check)?
+        {
+            index = close;
         }
         let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
         for (i, e) in extents.iter().enumerate() {
             check()?;
-            let ((x0, y0), (x1, y1)) = (index.key(e.min_x, e.min_y), index.key(e.max_x, e.max_y));
+            let Some(((x0, y0), (x1, y1))) = index.cells_of(e) else { continue };
             for x in x0..=x1 {
                 check()?;
                 for y in y0..=y1 {
@@ -12168,7 +12451,6 @@ impl ExtentIndex {
             }
         }
         index.grid = Some(grid);
-        index.references = references;
         Ok(index)
     }
 
@@ -12177,7 +12459,8 @@ impl ExtentIndex {
     fn storage_bytes(&self) -> usize {
         self.grid.as_ref().map_or(0, |grid| {
             let bucket = std::mem::size_of::<((i64, i64), Vec<usize>)>().saturating_add(1);
-            grid.values().fold(grid.capacity().saturating_mul(2).saturating_mul(bucket), |n, rows| {
+            let strays = self.strays.capacity().saturating_mul(std::mem::size_of::<(usize, Extent)>());
+            grid.values().fold(grid.capacity().saturating_mul(2).saturating_mul(bucket).saturating_add(strays), |n, rows| {
                 n.saturating_add(rows.capacity().saturating_mul(std::mem::size_of::<usize>()))
             })
         })
@@ -12185,9 +12468,9 @@ impl ExtentIndex {
 
     /// The cell holding a position, clamped to the grid (a non-finite one goes in the first).
     fn key(&self, x: f64, y: f64) -> (i64, i64) {
-        let kx = if x.is_finite() { ((x - self.total.min_x) / self.cell_w).floor() } else { 0.0 };
-        let ky = if y.is_finite() { ((y - self.total.min_y) / self.cell_h).floor() } else { 0.0 };
-        (kx.clamp(0.0, 512.0) as i64, ky.clamp(0.0, 512.0) as i64)
+        let kx = if x.is_finite() { ((x - self.total.min_x) / self.cell_w * self.split.0).floor() } else { 0.0 };
+        let ky = if y.is_finite() { ((y - self.total.min_y) / self.cell_h * self.split.1).floor() } else { 0.0 };
+        (kx.clamp(0.0, 512.0 * self.split.0) as i64, ky.clamp(0.0, 512.0 * self.split.1) as i64)
     }
 
     /// Whether `b` holds every feature's extent.
@@ -12198,16 +12481,16 @@ impl ExtentIndex {
     /// The larger side of a cell in degrees (the system's unit in a projected system's own plane),
     /// when there is a grid.
     fn cell_size(&self) -> Option<f64> {
-        self.grid.as_ref().map(|_| self.cell_w.max(self.cell_h))
+        self.grid.as_ref().map(|_| (self.cell_w / self.split.0).max(self.cell_h / self.split.1))
     }
 
     /// The cell bounds of the query's overlap with the grid, excluding empty or disjoint queries.
     fn query_cells(&self, ext: &Extent) -> Option<((i64, i64), (i64, i64))> {
-        if !ext.intersects(&self.total) {
+        if !ext.intersects(&self.held) {
             return None;
         }
         // Clamp to the grid's own bounds, even for a query far larger than the layer.
-        let t = &self.total;
+        let t = &self.held;
         Some((self.key(ext.min_x.max(t.min_x), ext.min_y.max(t.min_y)), self.key(ext.max_x.min(t.max_x), ext.max_y.min(t.max_y))))
     }
 
@@ -12215,6 +12498,9 @@ impl ExtentIndex {
     /// candidate at most once even when it spans several cells; candidate order is unspecified.
     pub(crate) fn any_candidate(&self, ext: &Extent, mut test: impl FnMut(usize) -> bool) -> bool {
         let Some(grid) = &self.grid else { return (0..self.len).any(test) };
+        if self.strays.iter().any(|(i, e)| e.intersects(ext) && test(*i)) {
+            return true;
+        }
         let Some(((x0, y0), (x1, y1))) = self.query_cells(ext) else { return false };
         let mut seen = std::collections::HashSet::new();
         for x in x0..=x1 {
@@ -12239,6 +12525,7 @@ impl ExtentIndex {
             out.extend(0..self.len);
             return;
         };
+        out.extend(self.strays.iter().filter(|(_, e)| e.intersects(ext)).map(|(i, _)| *i));
         let Some(((x0, y0), (x1, y1))) = self.query_cells(ext) else { return };
         for x in x0..=x1 {
             for y in y0..=y1 {
@@ -12264,6 +12551,7 @@ impl ExtentIndex {
             }
             return Ok(());
         };
+        out.extend(self.strays.iter().filter(|(_, e)| e.intersects(ext)).map(|(i, _)| *i));
         let Some(((x0, y0), (x1, y1))) = self.query_cells(ext) else { return Ok(()) };
         for x in x0..=x1 {
             for y in y0..=y1 {
@@ -12632,7 +12920,7 @@ fn near_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRes
             }
             None => attrs.extend([Value::Null, Value::Null, Value::Null, Value::Null]),
         }
-        out.push_next(f.geometry().cloned(), attrs);
+        out.push_next_shape(f.shape(), attrs);
     }
     result(out, format!("Near: {found} of {total} features have a near feature"))
 }
@@ -12915,7 +13203,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                 if !distance_field.is_empty() {
                     attrs.push(metres.map_or(Value::Null, |m| Value::Float(m / unit_m)));
                 }
-                out.push_next(tf.geometry().cloned(), attrs);
+                out.push_next_shape(tf.shape(), attrs);
                 written_features += 1;
             };
             let values_of =
@@ -13271,7 +13559,7 @@ fn zonal_stats_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<
             };
             attrs.push(val);
         }
-        out.features.push_parts(f.id(), f.geometry().cloned(), attrs);
+        out.features.push_row(Feature::with_shape(f.id(), f.shape(), attrs));
     }
 
     let n_features = out.features.len();
@@ -13687,6 +13975,314 @@ mod tests {
         }
     }
 
+    /// A tool given features with heights or measures keeps them or says it dropped them (#726):
+    /// one that builds its output in x and y gets a `dropped.zm` loss with their count; one that
+    /// keeps them, one that makes no features, and the same runs in x and y alone say nothing.
+    #[test]
+    fn a_tool_given_heights_keeps_them_or_says_it_dropped_them() {
+        use rustgis_data::loss::LossCode;
+        use rustgis_data::{Shape, Zm, ZmDrops};
+        let layer = |tall: &[usize]| {
+            let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Integer)]);
+            for i in 0..3 {
+                ds.push(Some(Geometry::Point(Coord::new(10.0 + i as f64 * 0.01, 45.0))), vec![Value::Int(i)]);
+            }
+            for &row in tall {
+                let geometry = ds.features.geometry(row).unwrap().clone();
+                let zm = Zm::new(Some(vec![100.0 + row as f64]), None).unwrap();
+                ds.features.set_shape(row, Some(Shape::with_zm(geometry, zm).unwrap()), &mut ZmDrops::default());
+            }
+            Map(HashMap::from([("pts".to_string(), ds)]))
+        };
+        let zm_losses =
+            |r: &ToolResult| r.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.clone()).collect::<Vec<_>>();
+        let buffer = |m: &Map| crate::run("buffer", m, &serde_json::json!({"input": "pts", "distance": 50})).unwrap();
+        // Lossy: two of the three points had a height, and a buffer has none.
+        let said = zm_losses(&buffer(&layer(&[0, 2])));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Buffer: 2 feature(s) it read had Z or M values"), "{said:?}");
+        // Clean: no point had one.
+        assert!(zm_losses(&buffer(&layer(&[]))).is_empty());
+        // Kept: Export Features copies the rows whole.
+        let kept = crate::run("exportFeatures", &layer(&[0, 2]), &serde_json::json!({"input": "pts"})).unwrap();
+        assert!(zm_losses(&kept).is_empty(), "{:?}", kept.losses);
+        let Output::Layer(out) = &kept.output else { panic!("a layer") };
+        assert_eq!(out.features.zm(2).and_then(Zm::z), Some(&[102.0][..]));
+        assert_eq!(out.features.zm(1), None);
+        // No features made: statistics read values only.
+        let stats = crate::run("summaryStatistics", &layer(&[0, 2]), &serde_json::json!({"input": "pts", "field": "v"})).unwrap();
+        assert!(zm_losses(&stats).is_empty(), "{:?}", stats.losses);
+
+        // Selection: only selected rows count for tools that honor selections.
+        struct SelectedMap {
+            datasets: HashMap<String, Dataset>,
+            selections: HashMap<String, Vec<usize>>,
+        }
+        impl Inputs for SelectedMap {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.datasets.get(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                self.selections.get(layer).map_or(&[], Vec::as_slice)
+            }
+        }
+        let sel_map = SelectedMap { datasets: layer(&[0, 2]).0, selections: HashMap::from([("pts".to_string(), vec![0, 1])]) };
+        let sel_buf = crate::run("buffer", &sel_map, &serde_json::json!({"input": "pts", "distance": 50})).unwrap();
+        let said = zm_losses(&sel_buf);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Buffer: 1 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Multi-layer VectorLayers input (Merge): array, semicolon-separated string, and dedup. The
+        // heights of one layer are dropped when another has none, and kept when each has some.
+        let pts_a = layer(&[0, 2]).0.remove("pts").unwrap();
+        let mut pts_b = layer(&[]).0.remove("pts").unwrap();
+        pts_b.name = "pts_b".into();
+        let merge_map = Map(HashMap::from([("pts".to_string(), pts_a), ("pts_b".to_string(), pts_b)]));
+        for inputs_val in [serde_json::json!(["pts", "pts_b"]), serde_json::json!("pts;pts_b")] {
+            let merged = crate::run("merge", &merge_map, &serde_json::json!({"inputs": inputs_val})).unwrap();
+            let said = zm_losses(&merged);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].starts_with("Merge: 2 feature(s) had Z or M values"), "{said:?}");
+        }
+        let merge_dup = crate::run("merge", &merge_map, &serde_json::json!({"inputs": ["pts", "pts"]})).unwrap();
+        assert!(zm_losses(&merge_dup).is_empty(), "{:?}", merge_dup.losses);
+        let Output::Layer(out) = &merge_dup.output else { panic!("a layer") };
+        let heights: Vec<_> = out.features.rows().map(|row| row.zm().and_then(Zm::z).map(<[f64]>::to_vec)).collect();
+        assert_eq!(heights.iter().flatten().flatten().copied().collect::<Vec<_>>(), [100.0, 102.0].repeat(heights.len() / 3));
+
+        // Join Field: XY target with XYZ joinTable does not read joinTable's geometry.
+        let flat_target = layer(&[]).0.remove("pts").unwrap();
+        let mut tall_join = layer(&[0, 2]).0.remove("pts").unwrap();
+        tall_join.name = "tbl".into();
+        let join_map = Map(HashMap::from([("pts".to_string(), flat_target), ("tbl".to_string(), tall_join)]));
+        let joined = crate::run(
+            "joinField",
+            &join_map,
+            &serde_json::json!({"target": "pts", "joinTable": "tbl", "targetField": "v", "joinField": "v"}),
+        )
+        .unwrap();
+        assert!(zm_losses(&joined).is_empty(), "{:?}", joined.losses);
+
+        // XY Table To Point places points from fields, never from the input's geometry (#5728);
+        // Buffer, which reads that geometry, still says what it dropped.
+        let tall = layer(&[0, 2]);
+        let points = crate::run("xyTableToPoint", &tall, &serde_json::json!({"input": "pts", "x": "v", "y": "v"})).unwrap();
+        assert!(matches!(&points.output, Output::Layer(out) if out.features.len() == 3));
+        assert!(zm_losses(&points).is_empty(), "{:?}", points.losses);
+        assert_eq!(zm_losses(&buffer(&tall)).len(), 1);
+
+        // Helper for square polygons with optional Z on specified rows.
+        let poly_layer = |name: &str, boxes: &[(f64, f64, f64, f64)], tall: &[usize]| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![Field::new("id", FieldType::Integer)]);
+            for (i, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
+                let ring = vec![Coord::new(x0, y0), Coord::new(x1, y0), Coord::new(x1, y1), Coord::new(x0, y1), Coord::new(x0, y0)];
+                ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i as i64)]);
+            }
+            for &row in tall {
+                let geometry = ds.features.geometry(row).unwrap().clone();
+                let zm = Zm::new(Some(vec![200.0; 5]), None).unwrap();
+                ds.features.set_shape(row, Some(Shape::with_zm(geometry, zm).unwrap()), &mut ZmDrops::default());
+            }
+            ds
+        };
+
+        // Overlay/auxiliary inputs: XY input with XYZ clip or join layer gives no false loss;
+        // XYZ input clipped by XY clip layer does report the drop.
+        let flat_pts = layer(&[]).0.remove("pts").unwrap();
+        let tall_pts = layer(&[0, 2]).0.remove("pts").unwrap();
+        let tall_mask = poly_layer("mask", &[(9.9, 44.9, 10.1, 45.1)], &[0]);
+        let flat_mask = poly_layer("mask", &[(9.9, 44.9, 10.1, 45.1)], &[]);
+        let clip_no_loss = Map(HashMap::from([("pts".to_string(), flat_pts.clone()), ("mask".to_string(), tall_mask.clone())]));
+        let clipped = crate::run("clip", &clip_no_loss, &serde_json::json!({"input": "pts", "clip": "mask"})).unwrap();
+        assert!(zm_losses(&clipped).is_empty(), "{:?}", clipped.losses);
+        let sjoin = crate::run("spatialJoin", &clip_no_loss, &serde_json::json!({"target": "pts", "join": "mask"})).unwrap();
+        assert!(zm_losses(&sjoin).is_empty(), "{:?}", sjoin.losses);
+
+        let clip_loss = Map(HashMap::from([("pts".to_string(), tall_pts.clone()), ("mask".to_string(), flat_mask)]));
+        let clipped_loss = crate::run("clip", &clip_loss, &serde_json::json!({"input": "pts", "clip": "mask"})).unwrap();
+        let said = zm_losses(&clipped_loss);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Clip: 2 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Summarize Within (countPoints): polygons always read all rows despite selection, and are
+        // written with their heights; XYZ points inside XY polygons do not trigger a false drop.
+        let two_tall_polys = poly_layer("polys", &[(9.99, 44.99, 10.005, 45.01), (10.005, 44.99, 10.03, 45.01)], &[0, 1]);
+        let cp_map = SelectedMap {
+            datasets: HashMap::from([("polys".to_string(), two_tall_polys), ("pts".to_string(), flat_pts)]),
+            selections: HashMap::from([("polys".to_string(), vec![0])]),
+        };
+        let cp = crate::run("countPoints", &cp_map, &serde_json::json!({"polygons": "polys", "points": "pts", "keepAll": false})).unwrap();
+        assert!(zm_losses(&cp).is_empty(), "{:?}", cp.losses);
+        let Output::Layer(out) = &cp.output else { panic!("a layer") };
+        assert!(out.features.len() == 2 && out.features.rows().all(|row| row.zm().and_then(Zm::z) == Some(&[200.0; 5][..])));
+
+        let flat_polys = poly_layer("polys", &[(9.9, 44.9, 10.1, 45.1)], &[]);
+        let cp_clean = Map(HashMap::from([("polys".to_string(), flat_polys), ("pts".to_string(), tall_pts)]));
+        let cp_ok = crate::run("countPoints", &cp_clean, &serde_json::json!({"polygons": "polys", "points": "pts"})).unwrap();
+        assert!(zm_losses(&cp_ok).is_empty(), "{:?}", cp_ok.losses);
+
+        // Same layer named by two contributing parameters (Union) is counted once.
+        let union_map = Map(HashMap::from([("mask".to_string(), tall_mask.clone())]));
+        let unioned = crate::run("union", &union_map, &serde_json::json!({"input": "mask", "overlay": "mask"})).unwrap();
+        let said = zm_losses(&unioned);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Union: 1 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Pieced input (Clip): Z/M rows in pieces are counted per layer without double-counting.
+        struct PiecedMap {
+            schema: Dataset,
+            pieces: Vec<Dataset>,
+            mask: Dataset,
+        }
+        impl Inputs for PiecedMap {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                match layer {
+                    "pts" => Some(&self.schema),
+                    "mask" => Some(&self.mask),
+                    _ => None,
+                }
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &[]
+            }
+            fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+                if layer != "pts" {
+                    return None;
+                }
+                for piece in &self.pieces {
+                    if let Err(e) = visit(piece) {
+                        return Some(Err(e));
+                    }
+                }
+                Some(Ok(()))
+            }
+        }
+        let piece_a = layer(&[0]).0.remove("pts").unwrap();
+        let piece_b = layer(&[2]).0.remove("pts").unwrap();
+        let schema = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Integer)]);
+        let pieced_map = PiecedMap { schema, pieces: vec![piece_a, piece_b], mask: tall_mask };
+        let clipped_pieced = crate::run("clip", &pieced_map, &serde_json::json!({"input": "pts", "clip": "mask"})).unwrap();
+        let said = zm_losses(&clipped_pieced);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Clip: 2 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Generate Tessellation (a5Grid): input is only read in "Input Layer" mode, not "World".
+        let grid_world =
+            crate::run("a5Grid", &layer(&[0, 2]), &serde_json::json!({"area": "World", "resolution": 1, "input": "pts"})).unwrap();
+        assert!(zm_losses(&grid_world).is_empty(), "{:?}", grid_world.losses);
+        let grid_input =
+            crate::run("a5Grid", &layer(&[0, 2]), &serde_json::json!({"area": "Input Layer", "resolution": 1, "input": "pts"})).unwrap();
+        let said = zm_losses(&grid_input);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Generate Tessellation: 2 feature(s) it read had Z or M values"), "{said:?}");
+
+        // Check Geometry writes the features it finds as stored, their heights too, with
+        // selectedOnly: false those of query_rows rather than of the selection.
+        struct QueryMap {
+            datasets: HashMap<String, Dataset>,
+            selections: HashMap<String, Vec<usize>>,
+            query_rows: HashMap<String, Vec<usize>>,
+        }
+        impl Inputs for QueryMap {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.datasets.get(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                self.selections.get(layer).map_or(&[], Vec::as_slice)
+            }
+            fn query_rows(&self, layer: &str) -> &[usize] {
+                self.query_rows.get(layer).map_or(&[], Vec::as_slice)
+            }
+        }
+        let mut bowties = Dataset::new("bad", GeometryType::Polygon, vec![Field::new("id", FieldType::Integer)]);
+        for i in 0..2 {
+            let x = i as f64 * 2.0;
+            let ring = vec![Coord::new(x, 0.0), Coord::new(x + 1.0, 1.0), Coord::new(x + 1.0, 0.0), Coord::new(x, 1.0), Coord::new(x, 0.0)];
+            bowties.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i)]);
+        }
+        let geom1 = bowties.features.geometry(1).unwrap().clone();
+        let zm1 = Zm::new(Some(vec![50.0; 5]), None).unwrap();
+        bowties.features.set_shape(1, Some(Shape::with_zm(geom1, zm1).unwrap()), &mut ZmDrops::default());
+        let qmap_all = QueryMap {
+            datasets: HashMap::from([("bad".to_string(), bowties.clone())]),
+            selections: HashMap::from([("bad".to_string(), vec![0])]),
+            query_rows: HashMap::new(),
+        };
+        let cg_all = crate::run("checkGeometry", &qmap_all, &serde_json::json!({"input": "bad", "selectedOnly": false})).unwrap();
+        assert!(zm_losses(&cg_all).is_empty(), "{:?}", cg_all.losses);
+        let Output::Layer(out) = &cg_all.output else { panic!("a layer") };
+        assert_eq!((out.features.zm(0), out.features.zm(1).and_then(Zm::z)), (None, Some(&[50.0; 5][..])));
+        let cg_sel = crate::run("checkGeometry", &qmap_all, &serde_json::json!({"input": "bad", "selectedOnly": true})).unwrap();
+        assert!(zm_losses(&cg_sel).is_empty(), "{:?}", cg_sel.losses);
+        let qmap_filtered = QueryMap {
+            datasets: HashMap::from([("bad".to_string(), bowties.clone())]),
+            selections: HashMap::from([("bad".to_string(), vec![0])]),
+            query_rows: HashMap::from([("bad".to_string(), vec![0])]),
+        };
+        let cg_filtered = crate::run("checkGeometry", &qmap_filtered, &serde_json::json!({"input": "bad", "selectedOnly": false})).unwrap();
+        assert!(zm_losses(&cg_filtered).is_empty(), "{:?}", cg_filtered.losses);
+
+        // Repair Geometry rebuilds an invalid feature in x and y, and says whose heights went; a
+        // valid one is written as stored.
+        let square = vec![Coord::new(9.0, 0.0), Coord::new(10.0, 0.0), Coord::new(10.0, 1.0), Coord::new(9.0, 1.0), Coord::new(9.0, 0.0)];
+        bowties.push(Some(Geometry::Polygon(vec![vec![square.clone()]])), vec![Value::Int(2)]);
+        let zm2 = Zm::new(Some(vec![7.0; 5]), None).unwrap();
+        let tall = Shape::with_zm(Geometry::Polygon(vec![vec![square]]), zm2).unwrap();
+        bowties.features.set_shape(2, Some(tall), &mut ZmDrops::default());
+        let repaired =
+            crate::run("repairGeometry", &Map(HashMap::from([("bad".to_string(), bowties)])), &serde_json::json!({"input": "bad"}))
+                .unwrap();
+        let said = zm_losses(&repaired);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Repair Geometry: 1 feature(s) had Z or M values"), "{said:?}");
+        let Output::Layer(out) = &repaired.output else { panic!("a layer") };
+        assert_eq!((out.features.zm(1), out.features.zm(2).and_then(Zm::z)), (None, Some(&[7.0; 5][..])));
+
+        // A polygon around the pole is given to the tool as the area it encloses, without its
+        // heights: said, though the other polygons keep theirs.
+        let cap: Vec<Coord> = (0..=12).map(|i| Coord::new(30.0 * f64::from(i % 12), 80.0)).collect();
+        let mut caps = poly_layer("polys", &[(9.9, 44.9, 10.1, 45.1)], &[0]);
+        let around = Shape::with_zm(Geometry::Polygon(vec![vec![cap]]), Zm::new(Some(vec![3.0; 13]), None).unwrap()).unwrap();
+        caps.push_next_shape(Some(around), vec![Value::Int(1)]);
+        let points = layer(&[]).0.remove("pts").unwrap();
+        let polar = Map(HashMap::from([("polys".to_string(), caps), ("pts".to_string(), points)]));
+        let counted = crate::run("countPoints", &polar, &serde_json::json!({"polygons": "polys", "points": "pts"})).unwrap();
+        let said = zm_losses(&counted);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("Summarize Within: 1 feature(s) had Z or M values") && said[0].contains("pole"), "{said:?}");
+
+        // Numeric table ID input: same dataset supplied by name or by ID gives the same count.
+        struct TableIdMap {
+            ds: Dataset,
+            sel: Vec<usize>,
+        }
+        impl Inputs for TableIdMap {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                (layer == "pts").then_some(&self.ds)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                if layer == "pts" { &self.sel } else { &[] }
+            }
+            fn table(&self, id: u32) -> Option<&Dataset> {
+                (id == 7).then_some(&self.ds)
+            }
+            fn table_selection(&self, id: u32) -> &[usize] {
+                if id == 7 { &self.sel } else { &[] }
+            }
+        }
+        let id_ds = layer(&[0, 2]).0.remove("pts").unwrap();
+        let by_all = TableIdMap { ds: id_ds.clone(), sel: vec![] };
+        let named_all = crate::run("buffer", &by_all, &serde_json::json!({"input": "pts", "distance": 50})).unwrap();
+        let tid_all = crate::run("buffer", &by_all, &serde_json::json!({"input": 7, "distance": 50})).unwrap();
+        assert_eq!(zm_losses(&tid_all), zm_losses(&named_all));
+        assert_eq!(zm_losses(&tid_all).len(), 1);
+        let by_sel = TableIdMap { ds: id_ds, sel: vec![0, 1] };
+        let named_sel = crate::run("buffer", &by_sel, &serde_json::json!({"input": "pts", "distance": 50})).unwrap();
+        let tid_sel = crate::run("buffer", &by_sel, &serde_json::json!({"input": 7, "distance": 50})).unwrap();
+        assert_eq!(zm_losses(&tid_sel), zm_losses(&named_sel));
+        assert!(zm_losses(&tid_sel)[0].starts_with("Buffer: 1 feature(s) it read had Z or M values"));
+    }
+
     struct RasterMap<'a> {
         datasets: HashMap<String, Dataset>,
         rasters: HashMap<String, &'a rustgis_data::raster::Raster>,
@@ -14012,6 +14608,82 @@ mod tests {
         );
         let neither = merged(&["c"]);
         assert!(neither.losses.is_empty() && matches!(&neither.output, Output::Layer(d) if !d.polygon_on_left));
+    }
+
+    /// Export Features and Simplify keep that their input's polygons lie on the left of their
+    /// rings (#1354), and claim nothing of an input that doesn't say so.
+    #[test]
+    fn export_features_and_simplify_keep_the_side_on_the_left() {
+        for left in [true, false] {
+            let mut ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+            ring.push(Coord::new(0.0, 80.0));
+            let mut ds = Dataset::new("caps", GeometryType::Polygon, vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            ds.polygon_on_left = left;
+            let m = Map([(ds.name.clone(), ds)].into_iter().collect());
+            for (tool, params) in [
+                ("exportFeatures", serde_json::json!({"input": "caps"})),
+                ("simplify", serde_json::json!({"input": "caps", "tolerance": 1})),
+            ] {
+                let out = crate::run(tool, &m, &params).unwrap();
+                assert!(matches!(&out.output, Output::Layer(d) if d.polygon_on_left == left), "{tool} {left}");
+            }
+        }
+    }
+
+    /// Tools that read areas in longitude and latitude need no word of the side: they read a ring
+    /// around a pole on the side its layer says, here the whole globe but the cap, and write it cut
+    /// at ±180°, so what they write has no ring whose side could be lost.
+    #[test]
+    fn overlay_tools_write_no_ring_whose_side_could_be_lost() {
+        let mut ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        ring.push(Coord::new(0.0, 80.0));
+        assert!(rustgis_geom::loop_changes_side(&ring, false));
+        let layer = |name: &str, g: Geometry, left: bool| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(g), vec![]);
+            ds.polygon_on_left = left;
+            (name.to_string(), ds)
+        };
+        let m = Map([layer("caps", Geometry::Polygon(vec![vec![ring]]), true), layer("square", sq(0.0, 0.0, 10.0), false)]
+            .into_iter()
+            .collect());
+        for (tool, params) in [
+            ("clip", serde_json::json!({"input": "caps", "clip": "square"})),
+            ("erase", serde_json::json!({"input": "caps", "erase": "square"})),
+            ("dissolve", serde_json::json!({"input": "caps"})),
+            ("buffer", serde_json::json!({"input": "caps", "distance": 1})),
+            ("intersect", serde_json::json!({"input": "caps", "overlay": "square"})),
+            ("identity", serde_json::json!({"input": "caps", "overlay": "square"})),
+            ("union", serde_json::json!({"input": "caps", "overlay": "square"})),
+            ("symmetricalDifference", serde_json::json!({"input": "caps", "overlay": "square"})),
+            ("update", serde_json::json!({"input": "caps", "update": "square"})),
+            ("split", serde_json::json!({"input": "caps", "split": "square"})),
+        ] {
+            let out = crate::run(tool, &m, &params).unwrap_or_else(|e| panic!("{tool}: {e}")).output;
+            let layers = match &out {
+                Output::Layer(d) => vec![d],
+                Output::Layers(all) => {
+                    all.iter().filter_map(|o| if let crate::OutputLayer::Vector(d) = o { Some(d) } else { None }).collect()
+                }
+                _ => panic!("{tool} gives layers"),
+            };
+            let polys: Vec<_> = layers
+                .iter()
+                .flat_map(|d| d.features.rows())
+                .filter_map(|r| match r.geometry() {
+                    Some(Geometry::Polygon(polys)) => Some(polys.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            // What these three give lies in the square, which is all in the side meant; the others
+            // reach past it, where the cap doesn't.
+            let lat = if ["clip", "intersect", "split"].contains(&tool) { 5.0 } else { 45.0 };
+            let meant = polys.iter().any(|rings| rustgis_data::geometry::polygon_contains(rings, Coord::new(5.0, lat)));
+            assert!(meant, "{tool}: the side its layer says");
+            assert!(polys.iter().flatten().all(|r| rustgis_geom::ring_pole_turns(r) == 0), "{tool}");
+        }
     }
 
     #[test]
@@ -15256,6 +15928,27 @@ mod tests {
         assert_eq!((out.value(0, 0), out.value(0, 1)), (ValueRef::Int(9), ValueRef::Int(2)));
     }
 
+    /// Dissolve groups a record by whether it has a polygon before making any ([`has_polygon`]), and
+    /// makes the polygons of each group only when it merges it: the two must agree.
+    #[test]
+    fn has_polygon_is_whether_polygon_of_gives_one() {
+        let c = |x: f64, y: f64| Coord::new(x, y);
+        let ring = vec![c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0), c(0.0, 0.0)];
+        for g in [
+            Geometry::Polygon(vec![vec![ring.clone()]]),
+            Geometry::Polygon(vec![]),
+            Geometry::Polygon(vec![vec![]]),
+            Geometry::Polygon(vec![vec![vec![]]]),
+            Geometry::Polygon(vec![vec![vec![]], vec![ring.clone()]]),
+            Geometry::Polygon(vec![vec![vec![c(f64::NAN, 0.0), c(1.0, 0.0), c(1.0, 1.0)]]]),
+            Geometry::Polygon(vec![vec![ring.clone()], vec![vec![c(f64::INFINITY, 0.0)]]]),
+            Geometry::Point(c(0.0, 0.0)),
+            Geometry::Line(vec![ring.clone()]),
+        ] {
+            assert_eq!(has_polygon(&g), polygon_of(&g).is_some(), "{g:?}");
+        }
+    }
+
     /// Dissolve says how many features it left out for having no polygon: a point and a line in a
     /// polygon layer (as Minimum Bounding Geometry's flat hulls are), an empty polygon and a
     /// feature without geometry. Those in a group add nothing to its count or statistics. A layer
@@ -15743,7 +16436,7 @@ mod tests {
         let c = Coord::new;
         let mut gpkg = Dataset::new("gpkg", GeometryType::Polyline, vec![]);
         let line = Some(Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0)]]));
-        gpkg.features = vec![Feature { id: (-2i64).cast_unsigned(), geometry: line, attrs: vec![] }].into();
+        gpkg.features = vec![Feature::new((-2i64).cast_unsigned(), line, vec![])].into();
         let m = Map(HashMap::from([("gpkg".to_string(), gpkg)]));
         let v = layer(crate::run("featureVerticesToPoints", &m, &serde_json::json!({"input": "gpkg"})).unwrap());
         assert_eq!(v.value(1, v.field_index("orig_fid").unwrap()), &Value::Int(-2));
@@ -15763,8 +16456,8 @@ mod tests {
         let line = Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0), c(2.0, 2.0)]]);
         let mut attrs = own.to_vec();
         attrs.push(Value::Text("not copied".into()));
-        let a = Feature { id: 1, geometry: Some(line), attrs };
-        let b = Feature { id: 2, geometry: None, attrs: vec![] };
+        let a = Feature::new(1, Some(line), attrs);
+        let b = Feature::new(2, None, vec![]);
         assert_eq!(size_output_points([a.as_row(), b.as_row()], 2, 6, false, u64::MAX, vertex_count), (3, None));
         assert_eq!(
             size_output_points([a.as_row(), b.as_row()], 2, 6, true, u64::MAX, vertex_count),
@@ -16153,7 +16846,7 @@ mod tests {
         for start in [0.0, 0.005] {
             let spacing = Spacing { step: len / 4.0, start, end: 0.0, with_end: true };
             let mut at = Vec::new();
-            walk_line(&segs, true, spacing, |p, _, _| {
+            walk_line(&segs, true, spacing, |p, _, _, _| {
                 at.push(p);
                 ControlFlow::Continue(())
             });
@@ -16397,15 +17090,21 @@ mod tests {
     fn point_list_refuses_more_points_than_it_counted() {
         let mut list = PointList::new(1);
         let c = Coord::new(0.0, 0.0);
-        assert!(list.push(c, [], 0, [Value::Int(1)]).is_continue());
-        assert!(list.push(c, [], 0, [Value::Int(2)]).is_break());
+        assert!(list.push((c, None), [], 0, [Value::Int(1)]).is_continue());
+        assert!(list.push((c, None), [], 0, [Value::Int(2)]).is_break());
         assert!(list.stopped());
         let e = list.finish().unwrap_err().message("Tool", 1);
         assert_eq!(e, "Tool: made more than the 1 points it counted, so stopped rather than leave some out (please report this)");
+        // Two heights for a point's one vertex: stopped, never written without them.
+        let mut list = PointList::new(1);
+        let two = Zm::new(Some(vec![1.0, 2.0]), None).unwrap();
+        assert!(list.push((c, Some(two)), [], 0, [Value::Int(1)]).is_break());
+        let e = list.finish().unwrap_err().message("Tool", 1);
+        assert!(e.starts_with("Tool: heights or measures didn't match their vertices"), "{e}");
         // Counted 100, made 10: the layer gets the 10, no room for 100.
         let mut list = PointList::new(100);
         for k in 0..10 {
-            assert!(list.push(c, [], 0, [Value::Int(k)]).is_continue());
+            assert!(list.push((c, None), [], 0, [Value::Int(k)]).is_continue());
         }
         let points = list.finish().unwrap();
         let ten = rustgis_data::Features::from(
@@ -17396,7 +18095,7 @@ mod tests {
         let g = Geometry::Point(Coord::new(8.0, 46.0));
         let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
         ds.push(Some(g.clone()), vec![Value::Text("x".repeat(4096))]);
-        let expected = Feature { id: 1, geometry: geodesic_buffer(&g, 5000.0), attrs: ds.features[0].attrs.clone() };
+        let expected = Feature::new(1, geodesic_buffer(&g, 5000.0), ds.features[0].attrs.clone());
         let bytes = std::mem::size_of::<Feature>() + rustgis_data::source::chunk_memory::feature_bytes(&expected);
         let m = Map(HashMap::from([("points".into(), ds)]));
         let p = serde_json::json!({"input":"points", "distance":5});
@@ -17417,7 +18116,7 @@ mod tests {
         let row: Vec<Value> = (0..fields).map(|k| Value::Int(k as i64)).collect();
         ds.push(Some(g.clone()), row.clone());
         ds.push(Some(g.clone()), row.clone());
-        let expected = Feature { id: 1, geometry: geodesic_buffer(&g, 5000.0), attrs: row };
+        let expected = Feature::new(1, geodesic_buffer(&g, 5000.0), row);
         let used_only = 2 * (std::mem::size_of::<Feature>() + rustgis_data::source::chunk_memory::feature_bytes(&expected));
         // Row 2 grows the tail part from capacity 1 to 4, leaving 2 spare slots across all 64 columns.
         let spare_slot = std::mem::size_of::<u64>() + std::mem::size_of::<Option<Geometry>>() + fields * std::mem::size_of::<Value>();
@@ -22223,6 +22922,194 @@ mod tests {
         assert_eq!(stale_buf, (0..5).collect::<Vec<_>>());
     }
 
+    /// Places from 0 to 1, the same on every run.
+    fn places(mut seed: u32) -> impl FnMut() -> f64 {
+        move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(seed >> 8) / f64::from(1_u32 << 24)
+        }
+    }
+
+    /// The index with its grid over the whole layer, strays and all, as the step-by-step builder makes it.
+    fn over_the_whole_layer(boxes: &[Extent]) -> ExtentIndex {
+        let total = boxes.iter().fold(Extent::EMPTY, |total, e| total.union(e));
+        let mut builder = ExtentIndexBuilder::new(total, boxes.len(), usize::MAX);
+        while !builder.step(boxes) {}
+        builder.finish()
+    }
+
+    /// Whatever the layer, with records far from the rest or not, every query finds the features
+    /// a look at each one finds, in order.
+    #[test]
+    fn extent_index_finds_what_testing_every_extent_finds() {
+        let mut next = places(11);
+        let city: Vec<Extent> = (0..600)
+            .map(|_| {
+                let (x, y, w, h) = (next() * 0.2 - 122.4, next() * 0.2 + 47.5, next() * 0.004, next() * 0.004);
+                Extent::new(x, y, x + w, y + h)
+            })
+            .collect();
+        let at = |x: f64, y: f64| Extent::new(x, y, x, y);
+        let with = |more: &[Extent]| [more, city.as_slice()].concat();
+        let country: Vec<Extent> = (0..100).map(|_| at(next() * 50.0 - 120.0, next() * 20.0 + 25.0)).collect();
+        let mut line: Vec<Extent> = (0..300).map(|i| at(5.0, f64::from(i) * 0.01)).collect();
+        line.push(at(-90.0, -40.0));
+        let layers = [
+            ("no strays", city.clone()),
+            ("one at 0,0", with(&[at(0.0, 0.0)])),
+            ("on every side, one empty", with(&[at(0.0, 0.0), at(-170.0, 80.0), at(-122.3, -60.0), at(150.0, 47.6), Extent::EMPTY])),
+            ("one around them all", with(&[Extent::new(-179.0, -80.0, 179.0, 80.0)])),
+            (
+                "wide ones over the city and a stray",
+                with(&[[Extent::new(-122.4, 47.5, -122.2, 47.7); 60].as_slice(), std::slice::from_ref(&at(0.0, 0.0))].concat()),
+            ),
+            ("a thin country around it", with(&country)),
+            ("absurdly far", with(&[at(1e300, -1e300), at(-1e300, 1e300)])),
+            (
+                "as wide as numbers go",
+                (-10..=10)
+                    .map(|i| at(f64::MAX / 400.0 * f64::from(i), 1.0))
+                    .chain([at(f64::MAX / 2.0, 1.0), at(-f64::MAX / 2.0, 1.0)])
+                    .collect(),
+            ),
+            ("without end", with(&[Extent::new(f64::NEG_INFINITY, 47.0, f64::INFINITY, 48.0)])),
+            ("one place and a stray", [vec![at(8.0, 46.0); 300], vec![at(0.0, 0.0)]].concat()),
+            ("a line and a stray", line),
+            ("a few and a stray", [&city[..17], std::slice::from_ref(&at(0.0, 0.0))].concat()),
+        ];
+        for (name, boxes) in &layers {
+            let index = ExtentIndex::new(boxes.iter().copied());
+            let whole = over_the_whole_layer(boxes);
+            let ((x0, y0), (x1, y1)) = index.query_cells(&index.total).unwrap_or_default();
+            assert!(x1 - x0 <= 512 && y1 - y0 <= 512, "{name}: a search of it all looks in {} by {} cells", x1 - x0 + 1, y1 - y0 + 1);
+            let mut queries = vec![
+                Extent::EMPTY,
+                at(0.0, 0.0),
+                Extent::new(-180.0, -90.0, 180.0, 90.0),
+                Extent::new(-1.0, -1.0, 1.0, 1.0),
+                Extent::new(-122.0, 40.0, -10.0, 47.6),
+                Extent::new(-171.0, 47.6, -122.35, 81.0),
+                Extent::new(160.0, 85.0, 170.0, 86.0),
+                Extent::new(1e299, f64::NEG_INFINITY, f64::INFINITY, 0.0),
+            ];
+            queries.extend(boxes.iter().step_by(7).copied());
+            queries.extend((0..60).map(|_| {
+                let (x, y, size) = (next() * 0.3 - 122.45, next() * 0.3 + 47.45, next() * 0.05);
+                Extent::new(x, y, x + size, y + size)
+            }));
+            let mut checked = Vec::new();
+            for q in &queries {
+                let expected: Vec<usize> = (0..boxes.len()).filter(|&i| boxes[i].intersects(q)).collect();
+                let found = index.candidates(q);
+                assert!(found.is_sorted_by(|a, b| a < b), "{name}, {q:?}: in order, once each");
+                let coarse = whole.candidates(q);
+                assert!(found.iter().all(|i| coarse.binary_search(i).is_ok()), "{name}, {q:?}: none a grid over the whole layer spares");
+                index.checked_candidates_into(q, &mut checked).unwrap();
+                assert_eq!(checked, found, "{name}, {q:?}");
+                let met: Vec<usize> = found.into_iter().filter(|&i| boxes[i].intersects(q)).collect();
+                assert_eq!(met, expected, "{name}, {q:?}");
+                let mut met = Vec::new();
+                index.any_candidate(q, |i| {
+                    met.extend(boxes[i].intersects(q).then_some(i));
+                    false
+                });
+                met.sort_unstable();
+                assert_eq!(met, expected, "{name}, {q:?}: any_candidate");
+            }
+        }
+    }
+
+    /// The nearest feature, and those within a distance, are the ones measuring them all gives,
+    /// the first of equally near ones, with a record at 0,0 in the layer or not.
+    #[test]
+    fn nearby_search_with_a_stray_record_matches_measuring_every_feature() {
+        let mut next = places(5);
+        let mut points: Vec<Geometry> = (0..200).map(|_| Geometry::Point(Coord::new(next() * 0.1 - 122.4, next() * 0.1 + 47.5))).collect();
+        // The same places again: ties, which the first wins.
+        points.extend_from_within(..100);
+        let mut targets: Vec<Geometry> =
+            (0..25).map(|_| Geometry::Point(Coord::new(next() * 0.14 - 122.42, next() * 0.14 + 47.48))).collect();
+        targets.extend_from_slice(&points[..5]);
+        targets.extend([(0.0, 0.0), (-60.0, 20.0), (179.9, 10.0), (3.0, 89.9)].map(|(x, y)| Geometry::Point(Coord::new(x, y))));
+        for stray in [false, true] {
+            if stray {
+                points.insert(150, Geometry::Point(Coord::new(0.0, 0.0)));
+            }
+            let feats: Vec<Located<'_>> = points
+                .iter()
+                .enumerate()
+                .map(|(row, geom)| Located { row, ext: geom.extent(), finite: geom.is_finite(), geo: to_geo(geom), geom })
+                .collect();
+            let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
+            let nearby = Nearby { feats: &feats, index: &index };
+            for t in &targets {
+                let (ext, geo) = (t.extent(), to_geo(t));
+                let mut all: Vec<(usize, f64)> =
+                    feats.iter().enumerate().filter_map(|(i, f)| Some((i, ground_distance(t, &geo, f.geom, &f.geo)?))).collect();
+                all.sort_by(|a, b| a.1.total_cmp(&b.1));
+                assert_eq!(nearby.closest(t, &ext, &geo, None, None), all.first().copied(), "stray {stray}, {t:?}");
+                all.retain(|(_, d)| *d <= 1500.0 * (1.0 + 1e-9) + 1e-6);
+                assert_eq!(nearby.closest(t, &ext, &geo, Some(1500.0), None), all.first().copied(), "stray {stray}, {t:?}");
+                assert_eq!(nearby.all_within(t, &ext, &geo, 1500.0), all, "stray {stray}, {t:?}");
+                assert_eq!(nearby.any_within(t, &ext, &geo, 1500.0).unwrap(), !all.is_empty(), "stray {stray}, {t:?}");
+            }
+        }
+    }
+
+    /// 2,000 places in a city.
+    fn city_places() -> Vec<Extent> {
+        let mut next = places(3);
+        (0..2000)
+            .map(|_| {
+                let (x, y) = (next() * 0.2 - 122.4, next() * 0.2 + 47.5);
+                Extent::new(x, y, x, y)
+            })
+            .collect()
+    }
+
+    /// One record at 0,0, as a failed geocoding leaves, doesn't put a whole city in one cell; nor
+    /// with a few features as wide as the city.
+    #[test]
+    fn extent_index_stays_fine_with_a_stray_record() {
+        for wide in [0, 3] {
+            let mut boxes = city_places();
+            boxes.push(Extent::new(0.0, 0.0, 0.0, 0.0));
+            boxes.extend(std::iter::repeat_n(Extent::new(-122.4, 47.5, -122.2, 47.7), wide));
+            let index = ExtentIndex::new(boxes.iter().copied());
+            let found = index.candidates(&Extent::new(-122.3, 47.6, -122.298, 47.602));
+            assert!(found.len() < 40, "{} candidates", found.len());
+            assert_eq!(index.candidates(&Extent::new(-1.0, -1.0, 1.0, 1.0)), [2000], "the stray record alone");
+        }
+    }
+
+    /// More features outside a city than a few strays, or so many wide ones in it that a closer grid
+    /// would hold too much, and the grid is the one over the whole layer.
+    #[test]
+    fn extent_index_keeps_the_whole_grid_when_a_closer_one_does_not_pay() {
+        let mut next = places(9);
+        let mut country = city_places();
+        country.extend((0..90).map(|_| {
+            let (x, y) = (next() * 50.0 - 120.0, next() * 20.0 + 25.0);
+            Extent::new(x, y, x, y)
+        }));
+        let mut wide = city_places();
+        wide.push(Extent::new(0.0, 0.0, 0.0, 0.0));
+        wide.extend([Extent::new(-122.4, 47.5, -122.2, 47.7); 60]);
+        for (name, boxes) in [("a thin country", country), ("wide features", wide)] {
+            let (index, whole) = (ExtentIndex::new(boxes.iter().copied()), over_the_whole_layer(&boxes));
+            assert!(index.grid.is_some() && index.grid == whole.grid, "{name}");
+            assert_eq!((index.references, index.cell_size()), (whole.references, whole.cell_size()), "{name}");
+            // Out in the country, a search sees what is near it, not all that lies outside the city.
+            let found = index.candidates(&Extent::new(-74.01, 40.7, -73.99, 40.72));
+            assert!(found.len() < 10, "{name}: {} candidates", found.len());
+        }
+        // A tool that refuses a run by what the index holds keeps the strays in the grid.
+        let mut stray = city_places();
+        stray.push(Extent::new(0.0, 0.0, 0.0, 0.0));
+        let (kept, whole) = (ExtentIndex::build(stray.iter().copied(), false, || Ok::<(), ()>(())).unwrap(), over_the_whole_layer(&stray));
+        assert!(kept.strays.is_empty() && kept.grid == whole.grid && kept.references == whole.references);
+    }
+
     #[test]
     fn intersect_needs_an_overlay_of_polygons_and_an_input_with_geometry() {
         let mut m = inputs();
@@ -26161,7 +27048,7 @@ mod tests {
     fn summarize_within_statistics_fill_short_rows() {
         let mut polys =
             Dataset::new("polys", GeometryType::Polygon, vec![Field::new("a", FieldType::Text), Field::new("b", FieldType::Text)]);
-        polys.features.push_row(Feature { id: 0, geometry: Some(sq(0.0, 0.0, 2.0)), attrs: vec![] });
+        polys.features.push_row(Feature::new(0, Some(sq(0.0, 0.0, 2.0)), vec![]));
         let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Integer)]);
         pts.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Int(4)]);
         pts.push(Some(Geometry::Point(Coord::new(1.5, 1.0))), vec![Value::Int(6)]);
@@ -27148,15 +28035,15 @@ mod tests {
         let geom = Some(sq_geom(0.0, 3.0, 2.0, 4.0)); // 2 cells: 1.0, 2.0
 
         // Feature 1: shorter attribute array (only 1 attribute instead of 3)
-        ds.features.push_row(Feature { id: 1, geometry: geom.clone(), attrs: vec![Value::Text("FeatureA".into())] });
+        ds.features.push_row(Feature::new(1, geom.clone(), vec![Value::Text("FeatureA".into())]));
         // Feature 2: full attribute array (3 attributes)
-        ds.features.push_row(Feature {
-            id: 2,
-            geometry: geom.clone(),
-            attrs: vec![Value::Text("FeatureB".into()), Value::Text("Cat1".into()), Value::Float(88.5)],
-        });
+        ds.features.push_row(Feature::new(
+            2,
+            geom.clone(),
+            vec![Value::Text("FeatureB".into()), Value::Text("Cat1".into()), Value::Float(88.5)],
+        ));
         // Feature 3: empty attribute array (0 attributes)
-        ds.features.push_row(Feature { id: 3, geometry: geom, attrs: vec![] });
+        ds.features.push_row(Feature::new(3, geom, vec![]));
 
         let m =
             RasterMap { datasets: HashMap::from([("zones_pad".to_string(), ds)]), rasters: HashMap::from([("elev".to_string(), &raster)]) };
@@ -27260,18 +28147,18 @@ mod tests {
             sq_ring(0.0, 1.0, 3.0, 4.0), // outer 3x3 = 9 cells
             sq_ring(1.0, 2.0, 2.0, 3.0), // hole 1x1 = 1 cell
         ]]);
-        ds.features.push_row(Feature { id: 101, geometry: Some(f1_geom), attrs: vec![Value::Int(1)] });
+        ds.features.push_row(Feature::new(101, Some(f1_geom), vec![Value::Int(1)]));
 
         // Feature 2: Defective polygon: hole has fewer than 3 vertices!
         let f2_geom = Geometry::Polygon(vec![vec![
             sq_ring(0.0, 1.0, 3.0, 4.0),
             vec![Coord::new(1.0, 2.0), Coord::new(2.0, 3.0)], // only 2 points!
         ]]);
-        ds.features.push_row(Feature { id: 102, geometry: Some(f2_geom), attrs: vec![Value::Int(2)] });
+        ds.features.push_row(Feature::new(102, Some(f2_geom), vec![Value::Int(2)]));
 
         // Feature 3: Valid simple polygon
         let f3_geom = Geometry::Polygon(vec![vec![sq_ring(0.0, 3.0, 1.0, 4.0)]]); // 1 cell
-        ds.features.push_row(Feature { id: 103, geometry: Some(f3_geom), attrs: vec![Value::Int(3)] });
+        ds.features.push_row(Feature::new(103, Some(f3_geom), vec![Value::Int(3)]));
 
         let m = RasterMap {
             datasets: HashMap::from([("mixed_zones".to_string(), ds)]),

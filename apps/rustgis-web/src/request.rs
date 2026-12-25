@@ -230,7 +230,8 @@ mod tests {
         assert_eq!(ErrorCode::from_message(&failure.message), Some(ErrorCode::NetworkTimeout), "{}", failure.message);
         assert_eq!(ErrorCode::from_message(&failure.coded_message()), Some(ErrorCode::NetworkTimeout), "{}", failure.coded_message());
         for text in [&formatted, &failure.message] {
-            let detail = text.strip_prefix("[error.network-timeout] ").unwrap_or_default();
+            let parsed = rustgis_data::error::Fail::from_legacy(text.as_str());
+            let detail = parsed.body();
             assert!(!detail.contains("network"), "credential leaked in {text}");
             assert!(!detail.contains("secret"), "query secret leaked in {text}");
             assert!(detail.contains("[redacted]"), "credential not redacted in {text}");
@@ -356,7 +357,7 @@ mod tests {
         let (live, still) = live();
         let prepared = Cell::new(false);
         let finished = Cell::new(false);
-        let mut f = Box::pin(cache::with_still(still, || {
+        let mut f = std::pin::pin!(cache::with_still(still, || {
             handoff(
                 |_, _| async {
                     prepared.set(true);
@@ -392,7 +393,7 @@ mod tests {
         assert!(matches!(poll(clean.as_mut()), Poll::Ready(Ok(()))));
         drop(clean);
         assert_eq!(sends.get(), 1);
-        let mut f = Box::pin(cache::with_still(still, || {
+        let mut f = std::pin::pin!(cache::with_still(still, || {
             handoff(
                 |_, still| {
                     let (released, sends) = (&released, &sends);
@@ -435,7 +436,7 @@ mod tests {
         let still = Some(Arc::new(move || identity.is_current()) as cache::Still);
         let released = Rc::new(Cell::new(false));
         let sends = Cell::new(0);
-        let mut held = Box::pin(prepare_and_send(&still, || Held(released.clone()), |()| sends.set(sends.get() + 1)));
+        let mut held = std::pin::pin!(prepare_and_send(&still, || Held(released.clone()), |()| sends.set(sends.get() + 1)));
         assert!(poll(held.as_mut()).is_pending());
         let other = logins::activate(url, "91500030/connection", Method::Header("X-Key".into()), "synthetic-other", false).unwrap();
         assert!(cache::check_still(&still).is_ok(), "another session preserves consent");
@@ -458,7 +459,7 @@ mod tests {
         let finished = Rc::new(Cell::new(false));
         type Pending = Pin<Box<dyn Future<Output = ()>>>;
         let follow_on: RefCell<Option<Pending>> = RefCell::new(None);
-        let mut f = Box::pin(cache::with_still(still, || {
+        let mut f = std::pin::pin!(cache::with_still(still, || {
             handoff(
                 |_, still| async move { prepare_and_send(&still, || async { Ok(()) }, |()| {}).await },
                 |r| {

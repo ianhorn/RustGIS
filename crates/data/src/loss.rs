@@ -188,8 +188,8 @@ loss_codes! {
     DroppedZm => (
         "dropped.zm",
         Dropped,
-        "Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.",
-        "Keep the source file where heights or measures matter: RustGIS keeps x and y only."
+        "Z (height) or M (measure) values were not kept.",
+        "Keep the source file where heights or measures matter: RustGIS keeps x and y only when it reads one. To export features that have heights with them, write GeoJSON."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -404,8 +404,8 @@ loss_codes! {
     DroppedLockedLabel => (
         "dropped.locked-label",
         Dropped,
-        "Labels were locked while a labelled layer drawn from the rows read for the view was still loading or had failed to read, so features whose rows arrived afterwards have no label while the lock holds.",
-        "Turn Lock off and on once the layer has loaded.",
+        "Labels were locked while a labelled layer was still loading, had failed to read or was drawn as a sample, so features whose rows are drawn afterwards have no label while the lock holds.",
+        "Turn Lock off and on once the layer is drawn in full: loaded, or zoomed in past a sample. A layer that couldn't be read needs the view moved or its source fixed first.",
     ),
     DroppedLockedTileLabel => (
         "dropped.locked-tile-label",
@@ -466,6 +466,18 @@ loss_codes! {
         Dropped,
         "Elevation tiles of a hillshade or color-relief layer couldn't be read (a server error, a timeout or a tile that isn't heights), so the ground they cover was drawn flat, without shading or color.",
         "Check the layer's elevation tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
+    ),
+    DroppedReliefLight => (
+        "dropped.relief-light",
+        Dropped,
+        "Shaded Relief was drawn without its cast shadows, sky visibility, texture shading or landform-adapted light, because they couldn't be worked out (the raster is read in place with only its overview held, or they need more memory than is planned for them) or were still being worked out when the picture was made.",
+        "Draw a raster read in place from a loaded copy, such as one clipped to the area drawn, and clip one that needs too much memory; where they were still being worked out, export again once the map shows them."
+    ),
+    DroppedTableDetail => (
+        "dropped.table-detail",
+        Dropped,
+        "A GeoPackage table was replaced, and the old table's indexes, triggers, titles and descriptions (its own or its columns'), metadata links or extension records went with it, as the new table is made without them.",
+        "Add the layer as a new table to keep the old one, or make them again on the new table with a GeoPackage or SQLite tool, from a copy of the file made before replacing."
     ),
     DroppedRasterTiles => (
         "dropped.raster-tiles",
@@ -557,6 +569,18 @@ loss_codes! {
         "A map frame shaped by a layer's polygons was cut to a thinned outline of them. The notice says what that lost: rings narrower than the outline's spacing; corners merged to stay under 65535 sides; detail finer than the whole layer's outline, where a polygon that can't be placed on the frame's map, or crosses its edge, keeps the frame from having its own; or holes no wider than 0.3 mm on the page, which an inward buffer closed instead of widening.",
         "Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons; for detail lost to the whole layer's outline, leave out with a filter the polygons the frame's map can't place or that cross its edge; for a closed hole, draw the frame at a larger scale.",
     ),
+    ChangedSeriesFrame => (
+        "changed.series-frame",
+        Changed,
+        "A map series page left its frame showing what it showed before, because its feature has no geometry, or none the frame's map can place (all of it past an orthographic or polar map's horizon, or places that can't be converted).",
+        "Give the page's feature a geometry, or show the frame's map in a projection that shows where the feature is.",
+    ),
+    ApproximatedSeriesFit => (
+        "approximated.series-fit",
+        Approximated,
+        "A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: on a map in another coordinate system, the feature has more than 20,000 places, which a page step doesn't convert one by one, or places the map can't convert.",
+        "Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.",
+    ),
     ChangedGridTypeStep => (
         "changed.grid-type-step",
         Changed,
@@ -634,6 +658,12 @@ loss_codes! {
         Approximated,
         "A more accurate datum transformation, usually a grid shift, wasn't available or wasn't applied, so a less accurate one, or none, was used; places may be off by up to the difference.",
         "For a datum's grid, turn on Settings › Datum Grids › Download Datum Grids, or put the grid in the `datum-grids` folder in RustGIS's app data on a computer. A grid the file's own definition names isn't applied: give the layer its EPSG code, or a definition with a shift RustGIS applies."
+    ),
+    ApproximatedZm => (
+        "approximated.zm",
+        Approximated,
+        "A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none.",
+        "Give the vertex its measured height or measure where it matters: a value worked out is the one a straight edge between its neighbours has there."
     ),
     ApproximatedCurve => (
         "approximated.curve",

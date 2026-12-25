@@ -185,6 +185,7 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .when(need_copied)
+            .scoped_read(crate::ScopedRead::AmbiguousAreas)
             .read_ahead("Paste Symbology", true, |s, p, _| Ok(super::design::areas_ahead(s, "layer.pasteSymbology", p).into()))
             .params(
             r#"{"layer"?: name|id | [name|id, …] (default: the layer selection; feature layers of the copied layer's geometry, or rasters if a raster was copied: a layer that can't draw it, as one without a field it classes by or with too few bands, is left as it is and named)}"#,
@@ -277,7 +278,9 @@ fn refusal(l: &Layer, clip: &SymbologyClip) -> Option<String> {
             let Some(rl) = &l.raster else {
                 return Some(format!("{name} is a feature layer; the symbology copied from {source} is for rasters"));
             };
-            let Some(data) = &rl.data else { return Some(format!("{name}'s pixels aren't read yet")) };
+            let Some(data) = rl.preview_ok("checking renderer compatibility with held bands") else {
+                return Some(format!("{name}'s pixels aren't read yet"));
+            };
             let n = data.band_count();
             if let Some(top) = look.style.renderer.bands().into_iter().max().filter(|b| *b >= n) {
                 return Some(format!("{name} has {n} band(s); the symbology copied from {source} draws band {}", top.saturating_add(1)));

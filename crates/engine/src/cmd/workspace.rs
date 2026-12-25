@@ -240,6 +240,7 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"layer"?: name|id (every visible feature layer when omitted)}"#),
         C::new("info.chart", "Chart a Layer", "Home › Inspect", super::info_chart::run)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Chart a Layer", false, |s, p, _| Ok(super::info_chart::chart_ahead(s, p).into()))
             .roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
@@ -574,7 +575,9 @@ fn points(p: &Value) -> Result<Vec<Coord>, String> {
 
 fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Raster>, String> {
     let l = super::given_layer(s.map(), p, "layer").ok_or("layer (an elevation raster) is required")??;
-    super::raster::pixels_of(l.raster.as_ref(), &l.name, || format!("no raster layer '{}'", l.name))
+    super::raster::pixels_of(l.raster.as_ref(), &l.name, "profile sampling reads full source cells or reports the overview", || {
+        format!("no raster layer '{}'", l.name)
+    })
 }
 
 /// `profile.autoComplete`'s line: from its first point through its second on to the raster's edge.
@@ -922,7 +925,7 @@ pub fn diagnostics(s: &Session) -> Value {
             pixels = pixels.saturating_add(
                 l.raster
                     .as_ref()
-                    .and_then(|r| r.data.as_ref())
+                    .and_then(|r| r.preview_ok("listing raster band metadata"))
                     .map_or(0, |d| (d.width as usize).saturating_mul(d.height as usize).saturating_mul(d.band_count())),
             );
             cached += usize::from(l.is_cached(&key));
@@ -1242,6 +1245,26 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// Each conflict's losing version is kept on the area ([`keep_conflicts`]), named by `package`, the
 /// field package that brought `edited` (empty for a sync).
 pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, package: &str) -> CmdResult {
+    // The features whose heights and measures a shape from the area replaced: the area's copy
+    // is in x and y. Said however the sync ends: run by a plugin, one that fails on a later
+    // layer keeps what it wrote to the layers before.
+    let mut drops = rustgis_data::ZmDrops::default();
+    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let done = sync_area_counting(s, ai, edited, package, &mut drops);
+    if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
+        s.say(said);
+    }
+    done
+}
+
+/// [`sync_area`], counting into `drops` the features whose heights and measures it dropped.
+fn sync_area_counting(
+    s: &mut Session,
+    ai: usize,
+    edited: &rustgis_map::Map,
+    package: &str,
+    drops: &mut rustgis_data::ZmDrops,
+) -> CmdResult {
     let area = s.project.offline_areas.get(ai).cloned().ok_or("no such area")?;
     let offline_map = offline_map_index(&s.project, &area);
     let si = s
@@ -1451,7 +1474,11 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
                                 let shape = (x.geometry() != f.geometry()).then(|| x.geometry().cloned());
                                 lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
                             }
-                            sl.dataset.features.set_geometry(r, f.geometry().cloned());
+                            // Only a shape that differs is written: a feature whose values alone
+                            // changed in the area keeps its shape, heights and measures and all.
+                            if sl.dataset.features.geometry(r) != f.geometry() {
+                                sl.dataset.features.set_geometry(r, f.geometry().cloned(), drops);
+                            }
                             for (i, j) in to_source.iter().enumerate() {
                                 if let Some(j) = *j {
                                     sl.dataset.features.set_value(r, j, f.value(i).to_value());

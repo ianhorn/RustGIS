@@ -172,7 +172,8 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
         let default = ds.name.clone();
         let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
         let lonlat = ds.lonlat_extent_checked().map_err(|e| e.to_string())?;
-        let mut notes = rustgis_data::export_notes([(&ds, lonlat)], &path, rustgis_data::raster::Crs::LonLat);
+        let mut notes =
+            rustgis_data::export_notes_holding([(&ds, lonlat)], &path, rustgis_data::raster::Crs::LonLat, rustgis_data::ZmHeld::of(&ext));
         if matches!(ext.as_str(), "shp" | "zip") {
             notes.extend(rustgis_data::io::shapefile_names_note(&ds.fields, &path));
             notes.extend(rustgis_data::io::shapefile_geometry_notes(&ds, &path, rustgis_data::raster::Crs::LonLat));
@@ -210,11 +211,8 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
             )
         });
         let query_note = super::query_export_note(&path, &default, &query_report);
-        let mut refused_notes = table
-            .iter()
-            .flat_map(|t| super::table_write_notes(&path, &gpkg, &default, t))
-            .map(|note| note.english())
-            .collect::<rustgis_data::loss::Notes>();
+        let mut refused_notes =
+            table.iter().flat_map(|t| super::table_refused_notes(&path, &gpkg, &default, t)).collect::<rustgis_data::loss::Notes>();
         let declaration_note = super::declaration_change_note(&path, None, &declaration_changes);
         refused_notes.extend(declaration_note.iter().map(super::NoticeText::english));
         if let Some(note) = super::null_numbers_note(&path, null_numbers) {

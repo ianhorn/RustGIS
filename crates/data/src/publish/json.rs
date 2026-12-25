@@ -16,6 +16,19 @@ use std::path::Path;
 /// seen; rendering, source hashing and number-text validation check Cancel between features or
 /// blocks. The source lock covers every check through the final atomic rename.
 pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
+    geojson_with(ds, path, synced, None)
+}
+
+/// [`geojson`], of the layer `known` holds, given its digests made before ([`crate::sync::Known`]):
+/// when the file reads back as the layer is, to the bit, they are the rows read back's too, which
+/// aren't hashed again.
+pub fn geojson_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Synced) -> Result<Published> {
+    geojson_with(known.layer(), path, synced, Some(known))
+}
+
+/// [`geojson`], with any digests of `ds` made before: `known`, of `ds` itself.
+fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
+    super::refuse_heights(ds, path)?;
     let _lock = source_lock(path)?;
     let unchanged = || -> Result<()> {
         refuse_link(path, path)?;
@@ -132,9 +145,9 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
         )]
     };
     let targets = vec![(path.to_path_buf(), written)];
-    // The file as it will be, hashed while the rows read back are.
-    let (digests, files) = crate::sync::digests_beside(&read, || FileSync::of_written(path, &targets));
-    let ((rows, native), files) = (digests?, files?);
+    // The file as it will be, hashed while the rows read back are, unless they are the layer's.
+    let same = known.and_then(|k| k.of_same(&read));
+    let ((rows, native), files) = crate::sync::digests_and_record(&read, same, || FileSync::of_written(path, &targets))?;
     let staged = crate::io::stage_shapefile(&targets)?;
     let placed = (|| -> Result<()> {
         let (temporary, _) = staged.first().ok_or_else(|| refused(path, "no file was staged"))?;
@@ -1118,6 +1131,22 @@ mod tests {
         assert_eq!(names(&published.read), names(&before));
     }
 
+    /// A file that reads back as the layer is, to the bit, takes the layer's digests made before;
+    /// one that reads back otherwise (a number in the text field, which the file then reads back
+    /// as a number field) is hashed as it reads. Either way the record is the file's as it reads.
+    #[test]
+    fn a_file_read_back_to_the_bit_takes_the_layers_digests() {
+        for (value, same) in [(Value::Text("Jones".into()), true), (Value::Int(1), false)] {
+            let (_dir, path, mut ds, sync) = loaded(SOURCE);
+            ds.features.set_value(0, 0, value);
+            let known = crate::sync::Known::of(&ds, true).unwrap();
+            let published = geojson_known(&known, &path, &sync).unwrap();
+            let (again, _) = crate::io::read_path(&path).unwrap();
+            assert_eq!((published.rows, published.native), crate::sync::digests(&again).unwrap());
+            assert_eq!(Some(published.rows) == known.rows(), same);
+        }
+    }
+
     /// Mutates an attribute through the shared feature container's copy-on-write API.
     fn rename_owner(ds: &mut Dataset, owner: &str) {
         let mut rows: Vec<_> = ds.features.iter().cloned().collect();
@@ -1300,6 +1329,22 @@ mod tests {
         let error = geojson(&ds, &path, &sync).err().unwrap().to_string();
         assert!(error.contains("reading it isn't lossless") && !error.contains("reordered"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), unreadable);
+    }
+
+    /// A layer given heights isn't published in x and y alone: refused with their count, whatever
+    /// the format, before its file is looked at.
+    #[test]
+    fn a_layer_with_heights_is_refused() {
+        use crate::{Shape, Zm, ZmDrops};
+        let (_dir, path, mut ds, sync) = loaded(SOURCE);
+        let g = ds.features.geometry(0).unwrap().clone();
+        let zm = Zm::new(Some(vec![5.0; g.coord_count()]), None).unwrap();
+        ds.features.set_shape(0, Some(Shape::with_zm(g, zm).unwrap()), &mut ZmDrops::default());
+        for publish in [geojson, super::super::shapefile, super::super::geoparquet] {
+            let error = publish(&ds, &path, &sync).err().unwrap().to_string();
+            assert!(error.contains("1 feature(s) of the layer have Z or M values"), "{error}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SOURCE);
     }
 
     #[test]

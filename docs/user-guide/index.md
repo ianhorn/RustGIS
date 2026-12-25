@@ -134,6 +134,10 @@ end, by double-clicking a tab, or with ++ctrl+f1++ (++cmd+f1++ on macOS, where F
 key). Click a tab to peek at its commands while collapsed. When the window is narrower than the
 ribbon, arrows at its ends scroll it.
 
+A submenu that lists more than 12 fields, bands or colour ramps starts with a search box: type part
+of a name to keep only the rows that contain it, whatever its case. ++down++ goes from the box to
+the rows. ++esc++ clears the text, and on an empty box closes the menu.
+
 ### Messages
 
 Open **View › Windows › Messages**, click the status-bar notice or **Messages** button,
@@ -748,6 +752,7 @@ with `{"layer":"parcels"}`.
 | ++ctrl+d++ | Duplicate the selected layout element |
 | Arrow keys / ++shift++ + arrow keys | Nudge the selected layout element / nudge it further |
 | Arrow keys / ++enter++ | In the attribute table, move the current cell / edit it |
+| ++tab++ / ++shift+tab++ | While typing in a table cell, keep the value and edit the next / previous cell |
 | ++alt+shift+right++ / ++alt+shift+left++ | Indent the active layer into the group above it / outdent it out of its group |
 | ++alt+shift+up++ / ++alt+shift+down++ | Move the active layer up / down one step in the Layers pane |
 | ++f2++ | Rename the active layer; on the map and layout tabs, and in a layout, the map or layout in view |
