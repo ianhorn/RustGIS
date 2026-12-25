@@ -455,6 +455,14 @@ A session script leaves out commands, or has them only as comments: the session 
 
 **What to do:** Read the comments in the script: fill in what was taken out, or do the steps it names again by hand. Turn the session log on before work you want a script of.
 
+### `dropped.recorded-step` { #dropped.recorded-step }
+
+A recording stopped while a tool started in it was still running, so the tool's step was left out. When that was its only step, no task was made.
+
+**Where you see it:** Stop Recording in the browser, while a GeoLibre tool started in the recording runs. Such a tool can't be cancelled there, so the recording doesn't wait for it.
+
+**What to do:** Add the tool to the task as a step by hand. With no task made, record again and stop the recording once the tool has ended.
+
 ### `dropped.source-details` { #dropped.source-details }
 
 Unsupported details of a saved data source were left out when this session replaced its configuration.
@@ -690,7 +698,9 @@ or KMZ file whose placemarks carry a time (`TimeStamp`, `TimeSpan`), address, ph
 link, author or `Metadata`, whose `gx:Track`s carry times (`when`), angles or data of their own, or
 that links to other KML files (`NetworkLink`), which aren't read; or a GeoRSS feed (RSS or Atom)
 whose items carry elements other than the title, link, description, date, id, category and place
-RustGIS reads, such as an earthquake's depth in `georss:elev`, an author or an enclosure.
+RustGIS reads, such as an earthquake's depth in `georss:elev`, an author or an enclosure, or a second
+value for one of those (a `content` beside a `summary`), a category's `label`, or addresses inside the
+text that is read.
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
 
