@@ -424,6 +424,11 @@ fn r_script(r: &Request) -> Result<String, String> {
 
 fn rust(r: &Request) -> Result<String, String> {
     let body = pretty(&r.body)?;
+    // rustc lexes at most 255 `#` in a raw string: a text that closes a 255-hash literal can't be written.
+    let closes_255 = |t: &str| t.contains(&format!("\"{}", "#".repeat(255)));
+    if closes_255(&body) || closes_255(&r.post) {
+        return Err("the search holds a value a Rust script can't carry (a quote followed by 255 hashes)".into());
+    }
     // Rust's raw strings: r#"..."#, with as many hashes as the text needs.
     let lit = |t: &str| raw(t, |n| format!("r{}\"", "#".repeat(n)), |n| format!("\"{}", "#".repeat(n)));
     Ok(format!(
@@ -771,5 +776,15 @@ mod tests {
         let ctx = crate::cmd::InputSource::input_context(&s);
         let inputs = spec.inputs.unwrap()(&ctx, &json!({"intersects": "selection", "layer": "later"})).unwrap();
         assert_eq!(inputs.future_layers, vec!["later".to_string()]);
+    }
+
+    /// rustc takes at most 255 hashes in a raw string: 254 after a quote still writes, 255 is refused.
+    #[test]
+    fn a_rust_script_refuses_a_value_that_needs_more_than_255_hashes() {
+        let mut r = request(&["x"]);
+        r.body["collections"] = json!([format!("a\"{}", "#".repeat(254))]);
+        assert!(rust(&r).unwrap().contains(&"#".repeat(255)));
+        r.body["collections"] = json!([format!("a\"{}", "#".repeat(255))]);
+        assert!(rust(&r).unwrap_err().contains("255 hashes"));
     }
 }
