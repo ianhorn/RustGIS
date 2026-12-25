@@ -1893,6 +1893,7 @@ fn clear_area(app: &mut RustGisApp) {
     app.ui.stac.parts.clear();
     app.ui.stac.loading = None;
     app.ui.stac.preparing = None;
+    app.ui.stac.exporting = None;
     app.ui.stac.area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
 }
 
@@ -2358,6 +2359,10 @@ fn land_prepared(
     opened: u64,
 ) {
     let exporting = app.ui.stac.exporting.take();
+    if exporting.is_some() {
+        // The area is made (or not): the export no longer waits on it.
+        app.ui.stac.info = None;
+    }
     if opened != app.session.opened {
         app.ui.stac.info = None;
         return;
@@ -3385,7 +3390,6 @@ fn links_unusable(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-
     /// The Export script menu writes the search the pane describes (its collection, dates, cloud
     /// limit and the map's view as the area) as a script, which the browser downloads.
     #[test]

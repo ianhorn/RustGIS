@@ -27,6 +27,7 @@ pub fn commands() -> Vec<C> {
                 if super::stac_area::names_selection(p) {
                     let layer = super::Inputs::single_layer(ctx, p)?;
                     inputs.layers.extend(layer.layers);
+                    inputs.future_layers.extend(layer.future_layers);
                     inputs.uses_default |= layer.uses_default;
                 }
                 Ok(inputs)
@@ -100,6 +101,9 @@ const MOST_BYTES: usize = 4 << 20;
 /// The longest line a `.cmd` file may have (cmd reads 8191 characters of one), with room to spare.
 const CMD_LINE: usize = 6000;
 
+/// The most collections a search asks (`tiles::search_body` keeps this many).
+const MOST_COLLECTIONS: usize = 50;
+
 /// The request a search makes: where, and with what body.
 struct Request {
     /// The API's address, the root its search is found from.
@@ -110,7 +114,17 @@ struct Request {
     body: Value,
 }
 
+/// Writes the search the STAC pane describes as a script. It runs on the calling thread: building
+/// the body is a few lines of JSON, and a selection area reads at most `area::MAX_FEATURES` features'
+/// geometries, the same bounded read `stac.area` makes on the calling thread.
 fn export(s: &mut Session, p: &Value) -> CmdResult {
+    // `ps` reads a key that isn't text as absent, which would write another kind, search another
+    // API or drop the date: refused, as `bbox` of a wrong type is.
+    for key in ["as", "url", "datetime", "sortby"] {
+        if p.get(key).is_some_and(|v| !v.is_null() && !v.is_string()) {
+            return Err(format!("{key} is text: give it as a string, or leave it out"));
+        }
+    }
     let kind = Kind::from_params(p)?;
     code_path_in(p, kind.extensions())?;
     if p.get("connection").is_some_and(|c| !c.is_null()) {
@@ -130,6 +144,22 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     let (search, _) = stac::search_with_area(s, p)?;
+    // What the request itself cuts, said here: a script is the one place the user never sees it.
+    let kept = search.collections.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).take(MOST_COLLECTIONS).count();
+    let named = search.collections.iter().filter(|c| !c.trim().is_empty()).count();
+    s.notify_counted(
+        Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+        "{n} collection(s) past the first 50 are left out of the script (a search asks at most 50)",
+        u32::try_from(named.saturating_sub(kept)).unwrap_or(u32::MAX),
+    );
+    let asked_limit = crate::cmd::f(p, "limit").unwrap_or(0.0);
+    if asked_limit > tiles::MAX_ITEMS as f64 {
+        s.notify_counted(
+            Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+            "{n} item(s) past the most a search returns (200) are left out of the script's limit",
+            u32::try_from((asked_limit - tiles::MAX_ITEMS as f64) as u64).unwrap_or(u32::MAX),
+        );
+    }
     let body = tiles::search_body(&search)?;
     let request = Request { post: tiles::search_post_url(&api), api, body };
     let text = render(kind, &request)?;
@@ -361,10 +391,15 @@ fn cmd(r: &Request) -> Result<String, String> {
         let redirect = if i == 0 { ">" } else { ">>" };
         out.push_str(&format!("{redirect}\"%BODY%\" echo {l} || exit /b 1\r\n"));
     }
-    out.push_str(&format!(
+    let curl = format!(
         "curl --silent --show-error --fail-with-body --request POST {} --header \"Content-Type: application/json\" --header \"Accept: application/geo+json\" --data-binary \"@%BODY%\"\r\nset \"CODE=%ERRORLEVEL%\"\r\ndel \"%BODY%\"\r\nexit /b %CODE%\r\n",
         cmd_url(&r.post)?
-    ));
+    );
+    // The curl line is one line to cmd too: the address makes it long.
+    if curl.lines().next().is_some_and(|l| l.len() > CMD_LINE) {
+        return Err("the address is too long for a Windows cmd script (a line holds 8191 characters)".into());
+    }
+    out.push_str(&curl);
     Ok(out)
 }
 
@@ -696,5 +731,45 @@ mod tests {
         assert!(bind(json!({"intersects": " Selection "})).uses_default);
         assert!(!bind(json!({"bbox": [10, 45, 11, 46]})).uses_default);
         assert!(!bind(json!({"intersects": {"type": "Point", "coordinates": [10, 45]}})).uses_default);
+    }
+
+    #[test]
+    fn an_address_too_long_for_the_curl_line_is_refused_for_cmd() {
+        let mut r = request(&["x"]);
+        r.post = format!("https://example.test/{}/search", "a".repeat(6000));
+        assert!(cmd(&r).unwrap_err().contains("address is too long"));
+    }
+
+    /// A key that isn't text is refused, not read as absent: `{"as": 5}` is not Python.
+    #[test]
+    fn a_key_that_isnt_text_is_refused_not_left_out() {
+        for (key, v) in [("as", json!(5)), ("url", json!(5)), ("datetime", json!(1)), ("sortby", json!(true))] {
+            let (got, _) = run(json!({key: v, "collections": ["x"]}));
+            assert!(got.unwrap_err().contains("is text"), "{key}");
+        }
+        assert!(run(json!({"as": null, "collections": ["x"]})).0.is_ok());
+    }
+
+    /// What the request cuts is said with a code: collections past 50, a limit past 200.
+    #[test]
+    fn collections_past_fifty_and_a_limit_past_the_most_are_said() {
+        let many: Vec<String> = (0..60).map(|i| format!("c{i}")).collect();
+        let (got, said) = run(json!({"as": "bash", "collections": many, "limit": 500}));
+        let text = got.unwrap()["text"].as_str().unwrap().to_string();
+        assert!(!text.contains("\"c50\"") && text.contains("\"c49\""), "the first 50 are in the script");
+        assert!(said.iter().any(|m| m.contains("10 collection(s) past the first 50")), "{said:?}");
+        assert!(said.iter().any(|m| m.contains("300 item(s) past the most")), "{said:?}");
+        let (_, clean) = run(json!({"as": "bash", "collections": ["a", "b"], "limit": 20}));
+        assert!(clean.iter().all(|m| !m.contains("past the")), "{clean:?}");
+    }
+
+    /// A selection area names its layer for a replay, an absent one too.
+    #[test]
+    fn a_selection_of_a_layer_not_made_yet_is_bound_by_name() {
+        let s = Session::new(crate::Project::default());
+        let spec = crate::cmd::all().into_iter().find(|c| c.id == "stac.exportScript").unwrap();
+        let ctx = crate::cmd::InputSource::input_context(&s);
+        let inputs = spec.inputs.unwrap()(&ctx, &json!({"intersects": "selection", "layer": "later"})).unwrap();
+        assert_eq!(inputs.future_layers, vec!["later".to_string()]);
     }
 }
