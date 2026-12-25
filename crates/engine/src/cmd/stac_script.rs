@@ -409,6 +409,8 @@ mod tests {
         let mut r = request(&["x"]);
         r.body["note"] = json!("RUSTGIS_SEARCH");
         let text = bash(&r);
+        let body: Value = serde_json::from_str(between(&text, "<<'RUSTGIS_SEARCH'\n", "\nRUSTGIS_SEARCH\n")).unwrap();
+        assert_eq!(body, r.body, "a note that is only the delimiter's words is no line of the body");
         let d = delimiter("a\nRUSTGIS_SEARCH\nb");
         assert_eq!(d, "RUSTGIS_SEARCH_");
     }
