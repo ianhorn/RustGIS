@@ -285,8 +285,8 @@ struct Sieve<'a> {
     thinner: Thinner,
     /// How many points the filter kept, before the thinning.
     passed: u64,
-    /// The brightest colour value of every point offered, kept or not: how a file's colours are
-    /// read doesn't depend on the filter.
+    /// The brightest colour value of every point offered, kept or not, so that which points a
+    /// filter keeps doesn't change how the file's colours are read ([`Points::brightest`]).
     brightest: u16,
 }
 
@@ -356,7 +356,8 @@ pub(crate) fn read_sample<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: O
 /// the sample is spread evenly over the points kept, not over the file: hiding a class from a
 /// sample taken first would leave a few of its points. The whole file is read (a LAZ file up to
 /// [`MAX_DECOMPRESSED`] points) on one thread: a LAZ file only decompresses in order, and going
-/// through 20 million LAS records takes under half a second once they are in memory. What the
+/// through 20 million LAS records takes under half a second once they are in memory. A LAS file has
+/// no such limit: it is read to its end, however large, with progress and Cancel. What the
 /// filter kept is said. A filter no point can pass, or none of the file's does, is an error; a file
 /// with no points is an empty layer, as without one.
 pub(crate) fn read_sample_filtered<R: Read + Seek + Send + Sync>(
@@ -468,7 +469,8 @@ pub(crate) struct Points {
     pub(crate) colours: bool,
     /// The brightest colour value read (0 without colours): over the points kept of a LAS file,
     /// over every point decompressed of a LAZ file, and over every point looked at, kept or not,
-    /// of a filtered read.
+    /// of a filtered read. Past the cap an unfiltered read only sees its sample, so a 16-bit file
+    /// dark in all of it is taken as 8-bit there, where a filtered read finds its bright points.
     pub(crate) brightest: u16,
 }
 
@@ -659,8 +661,10 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_
     let mut looked = 0u64;
     let picks = Picks::new(plan, total, h.compressed);
     let Points { points, report, brightest, count, .. } = &mut kept;
-    // A filtered read goes through every record.
-    crate::progress::begin(if h.compressed || filtering { picks.readable } else { picks.n } as usize);
+    // A filtered read goes through every record. A header may claim more than the browser's 32-bit
+    // `usize` counts: the total stops there, not wraps.
+    let steps = if h.compressed || filtering { picks.readable } else { picks.n };
+    crate::progress::begin(usize::try_from(steps).unwrap_or(usize::MAX));
     crate::progress::check()?;
     let rec_len = usize::from(h.record_len);
     if h.compressed {
@@ -713,9 +717,12 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_
             }
             pos = Some(at.saturating_add(rec_len as u64));
             if r.read_exact(&mut rec).is_err() {
+                // A read of every record knows how many are missing; a sample that seeks doesn't.
+                let missing =
+                    if filtering { format!(" ({} of {total} couldn't be read)", total.saturating_sub(looked)) } else { String::new() };
                 report.messages.push(crate::loss::Note::loss(
                     crate::loss::LossCode::DroppedFeature,
-                    format!("{name}: the file ends before its last points"),
+                    format!("{name}: the file ends before its last points{missing}"),
                 ));
                 break;
             }
@@ -729,6 +736,8 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_
         }
     }
     let passed = sieve.passed;
+    // Those whose place isn't a number are left out below, and said there.
+    let shown = |points: &[Point]| points.iter().filter(|p| Coord::new(p.x, p.y).is_finite()).count();
     let sampled = if filtering { (points.len() as u64) < passed } else { picks.sampled(total) };
     if filtering {
         let unread = total.saturating_sub(looked);
@@ -752,13 +761,13 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_
         if sampled {
             report.messages.push(crate::loss::Note::loss(
                 crate::loss::LossCode::DroppedOverLimit,
-                format!("{name}: {} of the {passed} points the filter kept are shown, evenly spread", points.len()),
+                format!("{name}: {} of the {passed} points the filter kept are shown, evenly spread", shown(points)),
             ));
         }
     } else if sampled && !of_a_list {
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedOverLimit,
-            format!("{name}: {} of its {total} points are shown, evenly spread", points.len()),
+            format!("{name}: {} of its {total} points are shown, evenly spread", shown(points)),
         ));
     }
     // Kept as the file holds them, held in its system when RustGIS converts it (#2032 C2f-4b).
@@ -1130,7 +1139,8 @@ pub(crate) mod tests {
             let _ = filtered(&packed[..cut.min(packed.len())], &PointFilter::without_noise(), 8);
         }
         let cut = filtered(&bytes[..bytes.len() - 7], &PointFilter::classes([2]), 100).unwrap();
-        assert!(cut.report.messages.iter().any(|m| m.contains("ends before its last points")), "{:?}", cut.report.messages);
+        let said = &cut.report.messages;
+        assert!(said.iter().any(|m| m.contains("ends before its last points (1 of 20 couldn't be read)")), "{said:?}");
     }
 
     /// A filter no point can pass is refused before the points are read, even of a file without any
@@ -1218,6 +1228,41 @@ pub(crate) mod tests {
             assert_eq!(kept.ds.features.len(), 1);
             assert_eq!(kept.ds.features[0].attrs, all.ds.features[0].attrs);
             assert_eq!(kept.ds.features[0].attrs[4], Value::Int(0), "200 of 65,535 is dark");
+        }
+    }
+
+    /// Past the cap an unfiltered read tells the colours from its sample alone: a bright point
+    /// between two of its picks goes unseen there, and is seen by a filtered read, which looks at
+    /// every point.
+    #[test]
+    fn past_the_cap_only_a_filtered_read_sees_every_colour() {
+        let pts: Vec<_> = (0..4).map(|i| (f64::from(i), 0.0, 1.0, if i == 1 { 1 } else { 2 })).collect();
+        let mut b = las(2, 2, &pts, None);
+        for (k, value) in [200u16, 0xFF00, 200, 200].into_iter().enumerate() {
+            let at = 227 + k * usize::from(RECORD_LEN[2]) + 20;
+            for c in 0..3 {
+                b[at + c * 2..at + c * 2 + 2].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        // Points 0 and 2 are the sample.
+        let all = filtered(&b, &PointFilter::keep_all(), 2).unwrap();
+        assert_eq!(all.ds.features[0].attrs[4], Value::Int(200));
+        let kept = filtered(&b, &PointFilter::classes([2]), 2).unwrap();
+        assert_eq!(kept.ds.features[0].attrs[4], Value::Int(0));
+    }
+
+    /// The points said to be shown are those in the layer, without the ones left out because their
+    /// place isn't a number.
+    #[test]
+    fn a_sample_counts_only_the_points_it_shows() {
+        let pts: Vec<_> = (0..8).map(|i| (f64::from(i), 0.0, 1.0, 2)).collect();
+        let mut b = las(2, 1, &pts, None);
+        // Stored as 100 for each unit: from the second unit on, x is past the largest number.
+        b[131..139].copy_from_slice(&1e306f64.to_le_bytes());
+        for (filter, said) in [(PointFilter::classes([2]), "1 of the 8 points"), (PointFilter::keep_all(), "1 of its 8 points")] {
+            let read = filtered(&b, &filter, 4).unwrap();
+            assert_eq!(read.ds.features.len(), 1);
+            assert!(read.report.messages.iter().any(|m| m.contains(said)), "{:?}", read.report.messages);
         }
     }
 

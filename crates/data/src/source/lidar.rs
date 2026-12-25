@@ -109,7 +109,8 @@ impl FeatureSource for LidarSource {
         self.crs
     }
 
-    /// Point ids are zero-based file offsets. They are dense when the reader retained every point.
+    /// Point ids are zero-based places among the points the reader took: file offsets when it
+    /// retained every point, and then dense; for a filtered cloud, places among those the filter kept.
     fn window_row_order(&self, _: &Batch) -> Option<super::WindowRowOrder> {
         (self.info.count == Some(self.features.len() as u64)).then_some(super::WindowRowOrder::IdsStartingAt(0))
     }
