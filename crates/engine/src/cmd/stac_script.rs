@@ -20,7 +20,17 @@ pub fn commands() -> Vec<C> {
         // A `path` writes the text to a file too: the file-write effect then comes with the path
         // (`policy::effects::declared`), so the access level and protected files apply to it.
         C::new("stac.exportScript", "Export STAC Search As Script", "Home › Add › Web Data › STAC Search", export)
-            .inputs(|_, p| written_file_in(p, Kind::from_params(p).map_or(ALL_EXTENSIONS, |k| k.extensions())))
+            .inputs(|ctx, p| {
+                let mut inputs = written_file_in(p, Kind::from_params(p).map_or(ALL_EXTENSIONS, |k| k.extensions()))?;
+                // A selection area is read from a layer: the one named, else the active one. Bound
+                // as other commands bind theirs, so a replay refuses another layer's selection.
+                if super::stac_area::names_selection(p) {
+                    let layer = super::Inputs::single_layer(ctx, p)?;
+                    inputs.layers.extend(layer.layers);
+                    inputs.uses_default |= layer.uses_default;
+                }
+                Ok(inputs)
+            })
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .null_path_in_memory()
@@ -122,14 +132,7 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
     let (search, _) = stac::search_with_area(s, p)?;
     let body = tiles::search_body(&search)?;
     let request = Request { post: tiles::search_post_url(&api), api, body };
-    let text = match kind {
-        Kind::Python => python(&request)?,
-        Kind::Notebook => notebook(&request)?,
-        Kind::Bash => bash(&request),
-        Kind::Cmd => cmd(&request)?,
-        Kind::R => r(&request),
-        Kind::Rust => rust(&request),
-    };
+    let text = render(kind, &request)?;
     if text.len() > MOST_BYTES {
         return Err(format!("the script is too large ({} MB at most): narrow the search area", MOST_BYTES >> 20));
     }
@@ -141,6 +144,27 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
         json!({"fileName": name, "kind": format!("{kind:?}").to_lowercase(), "url": request.post, "text": text})
     };
     written_in(s, "stac.exportScript", p, &text, answer, kind.extensions())
+}
+
+/// The script of `kind` for `r`. A search field the scripts don't carry is refused for every kind,
+/// so no kind sends a request another would not.
+fn render(kind: Kind, r: &Request) -> Result<String, String> {
+    if let Some(k) = unknown_field(&r.body) {
+        return Err(format!("the search has a field ({k}) the script doesn't carry"));
+    }
+    match kind {
+        Kind::Python => python(r),
+        Kind::Notebook => notebook(r),
+        Kind::Bash => bash(r),
+        Kind::Cmd => cmd(r),
+        Kind::R => r_script(r),
+        Kind::Rust => rust(r),
+    }
+}
+
+/// The body as the readable JSON the scripts hold, or why it can't be written.
+fn pretty(body: &Value) -> Result<String, String> {
+    serde_json::to_string_pretty(body).map_err(|e| format!("the search can't be written as JSON: {e}"))
 }
 
 /// `t` on one line, for a comment in any of the languages.
@@ -219,14 +243,14 @@ fn delimiter(body: &str) -> String {
     d
 }
 
-fn bash(r: &Request) -> String {
-    let body = serde_json::to_string_pretty(&r.body).unwrap_or_default();
+fn bash(r: &Request) -> Result<String, String> {
+    let body = pretty(&r.body)?;
     let d = delimiter(&body);
-    format!(
+    Ok(format!(
         "#!/usr/bin/env bash\n# A STAC search, from RustGIS ({}).\n# Needs curl. This is the first page of the answer; its \"next\" link, if any, is the next.\nset -euo pipefail\n\ncurl --silent --show-error --fail-with-body \\\n  --request POST {} \\\n  --header 'Content-Type: application/json' \\\n  --header 'Accept: application/geo+json' \\\n  --data-binary @- <<'{d}'\n{body}\n{d}\n",
         comment_text(&r.api),
         shell(&r.post)
-    )
+    ))
 }
 
 /// `v` as compact JSON in which every character a batch file could read as more than text, and
@@ -302,27 +326,40 @@ fn lines_of(t: &str, most: usize) -> Vec<String> {
 
 /// `url` in double quotes for a batch file, or why it can't be.
 fn cmd_url(url: &str) -> Result<String, String> {
-    if !url.chars().all(|c| c.is_ascii_graphic()) || url.contains('"') || url.contains('^') {
-        return Err("the address has a character a Windows cmd script can't carry safely (a quote, a caret or a non-ASCII one)".into());
+    // `!` is expanded inside quotes when the calling session has delayed expansion on.
+    if !url.chars().all(|c| c.is_ascii_graphic()) || url.contains(['"', '^', '!']) {
+        return Err(
+            "the address has a character a Windows cmd script can't carry safely (a quote, a caret, an exclamation mark or a non-ASCII one)"
+                .into(),
+        );
     }
     Ok(format!("\"{}\"", url.replace('%', "%%")))
+}
+
+/// `t` for a `rem` line of a batch file: cmd splits a line on `& | < > ^` before `rem` runs, and
+/// expands `%`, so those are replaced and the percent doubled.
+fn cmd_comment(t: &str) -> String {
+    comment_text(t).replace(['&', '|', '<', '>', '^', '"'], "_").replace('%', "%%")
 }
 
 fn cmd(r: &Request) -> Result<String, String> {
     let mut json = String::new();
     cmd_json(&r.body, &mut json);
     let lines = lines_of(&json, CMD_LINE);
-    if lines.iter().any(|l| l.len() > CMD_LINE + CMD_LINE / 2) {
+    // A line is cut by cmd past 8191 characters, with its `>>"%BODY%" echo ` and ` || exit /b 1`
+    // around it: no line may pass `CMD_LINE`, which leaves them room.
+    if lines.iter().any(|l| l.len() > CMD_LINE) {
         return Err("a value in the search is too long for a Windows cmd script (a line holds 8191 characters)".into());
     }
     let mut out = format!(
-        "@echo off\r\nrem A STAC search, from RustGIS ({}).\r\nrem Needs curl (in Windows 10 and later). This is the first page of the answer.\r\nsetlocal\r\nset \"BODY=%TEMP%\\rustgis-stac-search.json\"\r\n",
-        comment_text(&r.api).replace('%', "%%")
+        "@echo off\r\nrem A STAC search, from RustGIS ({}).\r\nrem Needs curl (in Windows 10 and later). This is the first page of the answer.\r\nsetlocal\r\n\
+         rem A file of this run's own, so two runs at once don't read each other's body.\r\nset \"BODY=%TEMP%\\rustgis-stac-search-%RANDOM%%RANDOM%.json\"\r\ndel \"%BODY%\" 2>nul\r\n",
+        cmd_comment(&r.api)
     );
     for (i, l) in lines.iter().enumerate() {
-        // The redirection first, so a line's last digit is not read as a handle.
+        // The redirection first, so a line's last digit is not read as a handle; a write that fails stops the script.
         let redirect = if i == 0 { ">" } else { ">>" };
-        out.push_str(&format!("{redirect}\"%BODY%\" echo {l}\r\n"));
+        out.push_str(&format!("{redirect}\"%BODY%\" echo {l} || exit /b 1\r\n"));
     }
     out.push_str(&format!(
         "curl --silent --show-error --fail-with-body --request POST {} --header \"Content-Type: application/json\" --header \"Accept: application/geo+json\" --data-binary \"@%BODY%\"\r\nset \"CODE=%ERRORLEVEL%\"\r\ndel \"%BODY%\"\r\nexit /b %CODE%\r\n",
@@ -338,28 +375,28 @@ fn raw(t: &str, prefix: impl Fn(usize) -> String, suffix: impl Fn(usize) -> Stri
     format!("{}{t}{}", prefix(n), suffix(n))
 }
 
-fn r(r: &Request) -> String {
-    let body = serde_json::to_string_pretty(&r.body).unwrap_or_default();
+fn r_script(r: &Request) -> Result<String, String> {
+    let body = pretty(&r.body)?;
     // R's raw strings: r"---( ... )---", with as many dashes as the text needs.
     let lit = |t: &str| raw(t, |n| format!("r\"{}(", "-".repeat(n)), |n| format!("){}\"", "-".repeat(n)));
-    format!(
+    Ok(format!(
         "# A STAC search, from RustGIS ({}).\n# Needs R 4.1 or later and httr2: install.packages(\"httr2\")\nlibrary(httr2)\n\nbody <- {}\n\nresponse <- request({}) |>\n  req_headers(Accept = \"application/geo+json\") |>\n  req_body_raw(body, type = \"application/json\") |>\n  req_perform()\nfound <- resp_body_json(response)\ncat(length(found$features), \"items\\n\")\nfor (item in found$features) {{\n  cat(item$id, item$properties$datetime, \"\\n\")\n}}\n",
         comment_text(&r.api),
         lit(&body),
         lit(&r.post)
-    )
+    ))
 }
 
-fn rust(r: &Request) -> String {
-    let body = serde_json::to_string_pretty(&r.body).unwrap_or_default();
+fn rust(r: &Request) -> Result<String, String> {
+    let body = pretty(&r.body)?;
     // Rust's raw strings: r#"..."#, with as many hashes as the text needs.
     let lit = |t: &str| raw(t, |n| format!("r{}\"", "#".repeat(n)), |n| format!("\"{}", "#".repeat(n)));
-    format!(
+    Ok(format!(
         "// A STAC search, from RustGIS ({}).\n//\n// In a new project: cargo add ureq serde_json, then put this in src/main.rs.\n// This is the first page of the answer; its \"next\" link, if any, is the next.\n\nfn main() -> Result<(), Box<dyn std::error::Error>> {{\n    let body = {};\n    let mut response = ureq::post({})\n        .header(\"Content-Type\", \"application/json\")\n        .header(\"Accept\", \"application/geo+json\")\n        .send(body)?;\n    let found: serde_json::Value = serde_json::from_str(&response.body_mut().read_to_string()?)?;\n    let items = found[\"features\"].as_array().cloned().unwrap_or_default();\n    println!(\"{{}} items\", items.len());\n    for item in &items {{\n        println!(\"{{}} {{}}\", item[\"id\"], item[\"properties\"][\"datetime\"]);\n    }}\n    Ok(())\n}}\n",
         comment_text(&r.api),
         lit(&body),
         lit(&r.post)
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -398,7 +435,7 @@ mod tests {
     #[test]
     fn bash_holds_the_body_as_it_was() {
         let r = request(&[HOSTILE, "sentinel-2-l2a"]);
-        let text = bash(&r);
+        let text = bash(&r).unwrap();
         let body: Value = serde_json::from_str(between(&text, "<<'RUSTGIS_SEARCH'\n", "\nRUSTGIS_SEARCH\n")).unwrap();
         assert_eq!(body, r.body);
         assert!(text.contains("--request POST 'https://example.test/stac/v1/search'"), "{text}");
@@ -408,7 +445,7 @@ mod tests {
     fn a_body_that_holds_the_delimiter_gets_another() {
         let mut r = request(&["x"]);
         r.body["note"] = json!("RUSTGIS_SEARCH");
-        let text = bash(&r);
+        let text = bash(&r).unwrap();
         let body: Value = serde_json::from_str(between(&text, "<<'RUSTGIS_SEARCH'\n", "\nRUSTGIS_SEARCH\n")).unwrap();
         assert_eq!(body, r.body, "a note that is only the delimiter's words is no line of the body");
         let d = delimiter("a\nRUSTGIS_SEARCH\nb");
@@ -425,6 +462,7 @@ mod tests {
         for line in text.split("\r\n") {
             if let Some(rest) = line.strip_prefix(">\"%BODY%\" echo ").or_else(|| line.strip_prefix(">>\"%BODY%\" echo ")) {
                 echoed += 1;
+                let rest = rest.strip_suffix(" || exit /b 1").expect("a write that fails stops the script");
                 // What follows `echo` holds none of what a batch file reads as more than text.
                 assert!(rest.chars().all(|c| c.is_ascii_alphanumeric() || " ._:/,+-{}[]\"\\".contains(c)), "{rest}");
                 json.push_str(rest);
@@ -444,7 +482,7 @@ mod tests {
         let lines: Vec<&str> = text.split("\r\n").filter(|l| l.contains("echo ")).collect();
         assert!(lines.len() > 5, "{} lines", lines.len());
         assert!(lines.iter().all(|l| l.len() < 8000), "a line passes what cmd reads");
-        let json: String = lines.iter().filter_map(|l| l.split_once(" echo ").map(|(_, r)| r)).collect();
+        let json: String = lines.iter().filter_map(|l| l.split_once(" echo ").map(|(_, r)| r.trim_end_matches(" || exit /b 1"))).collect();
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), r.body);
     }
 
@@ -464,7 +502,7 @@ mod tests {
         let mut r = request(&[HOSTILE, "x"]);
         // Text that closes both languages' raw strings at their shortest.
         r.body["note"] = json!("end )--\" and \"# and \"## and )---\"");
-        let text = super::r(&r);
+        let text = r_script(&r).unwrap();
         let from = text.find("body <- r\"").unwrap() + "body <- r\"".len();
         let dashes = text[from..].chars().take_while(|c| *c == '-').count();
         let open = from + dashes + 1;
@@ -472,7 +510,7 @@ mod tests {
         let body: Value = serde_json::from_str(&text[open..open + text[open..].find(&close).unwrap()]).unwrap();
         assert_eq!(body, r.body);
 
-        let text = rust(&r);
+        let text = rust(&r).unwrap();
         let from = text.find("let body = r").unwrap() + "let body = r".len();
         let hashes = text[from..].chars().take_while(|c| *c == '#').count();
         let open = from + hashes + 1;
@@ -590,5 +628,73 @@ mod tests {
         assert_eq!(body["intersects"]["type"], "Polygon");
         assert!(body.get("bbox").is_none());
         assert!(said.iter().any(|t| t.contains("bbox")), "{said:?}");
+    }
+
+    /// What a batch file's comment line holds is never more than text: `rem x & calc` would run `calc`.
+    #[test]
+    fn an_address_with_a_command_in_it_leaves_no_command_in_the_comment() {
+        let mut r = request(&["x"]);
+        r.api = "https://example.test/a&calc|b<c>d^e\"f%PATH%".into();
+        r.post = "https://example.test/stac/v1/search".into();
+        let text = cmd(&r).unwrap();
+        let rem = text.split("\r\n").find(|l| l.starts_with("rem A STAC search")).unwrap();
+        assert!(!rem.contains(['&', '|', '<', '>', '^', '"']), "{rem}");
+        assert!(rem.contains("%%PATH%%"), "a percent sign is doubled: {rem}");
+    }
+
+    /// cmd cuts a line past 8191 characters, so a value no line can hold is refused, not cut.
+    #[test]
+    fn a_value_too_long_for_a_batch_line_is_refused_and_a_long_one_that_fits_is_kept() {
+        // Each emoji is 12 characters once escaped: 700 of them are 8,400 in one string.
+        let mut r = request(&["x"]);
+        r.body["collections"] = json!(["\u{1f30d}".repeat(700)]);
+        assert!(cmd(&r).unwrap_err().contains("too long"));
+        r.body["collections"] = json!(["\u{1f30d}".repeat(400)]);
+        let text = cmd(&r).unwrap();
+        assert!(text.split("\r\n").all(|l| l.len() < 8191), "no line passes what cmd reads");
+    }
+
+    #[test]
+    fn an_address_with_an_exclamation_mark_is_refused_for_cmd() {
+        let mut r = request(&["x"]);
+        r.post = "https://example.test/a!b/search".into();
+        assert!(cmd(&r).unwrap_err().contains("exclamation mark"));
+    }
+
+    /// A run of the script has a body file of its own, deleted before the first write, and a write
+    /// that fails stops it, so it never posts a body an earlier run left.
+    #[test]
+    fn a_batch_script_writes_a_body_file_of_its_own_and_stops_when_a_write_fails() {
+        let text = cmd(&request(&["x"])).unwrap();
+        assert!(text.contains("set \"BODY=%TEMP%\\rustgis-stac-search-%RANDOM%%RANDOM%.json\""), "{text}");
+        let (set, del, first) =
+            (text.find("set \"BODY=").unwrap(), text.find("del \"%BODY%\" 2>nul").unwrap(), text.find(">\"%BODY%\" echo").unwrap());
+        assert!(set < del && del < first, "the file is named, cleared, then written");
+        assert!(text.split("\r\n").filter(|l| l.contains("\"%BODY%\" echo")).all(|l| l.ends_with(" || exit /b 1")));
+        assert!(text.contains("del \"%BODY%\"\r\nexit /b %CODE%"));
+    }
+
+    /// Every kind refuses a search field the scripts don't carry, not only Python.
+    #[test]
+    fn every_kind_refuses_a_field_it_doesnt_carry() {
+        let mut r = request(&["x"]);
+        r.body["filter"] = json!({"op": "="});
+        for kind in [Kind::Python, Kind::Notebook, Kind::Bash, Kind::Cmd, Kind::R, Kind::Rust] {
+            assert!(render(kind, &r).unwrap_err().contains("filter"), "{kind:?}");
+        }
+    }
+
+    /// A selection area is read from a layer, so the command binds it: the active one when no layer
+    /// is named, as a replay of an approved command then refuses another layer's selection.
+    #[test]
+    fn a_selection_area_is_bound_to_the_layer_it_is_read_from() {
+        let s = Session::new(crate::Project::default());
+        let spec = crate::cmd::all().into_iter().find(|c| c.id == "stac.exportScript").unwrap();
+        let ctx = crate::cmd::InputSource::input_context(&s);
+        let bind = |p: Value| spec.inputs.unwrap()(&ctx, &p).unwrap();
+        assert!(bind(json!({"intersects": "selection"})).uses_default);
+        assert!(bind(json!({"intersects": " Selection "})).uses_default);
+        assert!(!bind(json!({"bbox": [10, 45, 11, 46]})).uses_default);
+        assert!(!bind(json!({"intersects": {"type": "Point", "coordinates": [10, 45]}})).uses_default);
     }
 }

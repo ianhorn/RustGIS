@@ -3394,6 +3394,7 @@ mod tests {
         app.ui.stac.api = "https://example.test/stac/v1".into();
         app.ui.stac.collection = "sentinel-2-l2a".into();
         app.ui.stac.use_view = true;
+        let view = rustgis_engine::cmd::stac::view(&app.session).unwrap();
         let downloads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let output = downloads.clone();
         app.services.download = Some(Box::new(move |name, bytes| {
@@ -3407,7 +3408,11 @@ mod tests {
             assert!(got.0.ends_with(&format!(".{ext}")), "{kind}: {}", got.0);
             let text = String::from_utf8(got.1.to_vec()).unwrap();
             assert!(text.contains("sentinel-2-l2a") && text.contains("https://example.test/stac/v1"), "{kind}: {text}");
-            assert!(text.contains("bbox") || text.contains("\\u0062box"), "{kind}: the view is the area: {text}");
+            // The area is the map's view: its west and north edges, as the body writes numbers.
+            let [west, _, _, north] = view;
+            for edge in [west, north] {
+                assert!(text.contains(&serde_json::json!(edge).to_string()), "{kind}: the view's edge {edge} is in the script: {text}");
+            }
         }
     }
 
