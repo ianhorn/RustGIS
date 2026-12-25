@@ -2305,16 +2305,21 @@ fn export_script(app: &mut RustGisApp, mut p: serde_json::Value, kind: &'static 
                 app.download_bytes(&name, bytes);
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
-                let _ = app.ask_save(&name, &[ext], tl!("Script"), move |app, picked| {
+                if let Err(e) = app.ask_save(&name, &[ext], tl!("Script"), move |app, picked| {
                     let Some(path) = picked else { return Ok(serde_json::Value::Null) };
                     match rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
                         Ok(()) => app.session.notify(i18n::fmt("Saved {path}", &[("path", &path)]), false),
                         Err(e) => app.session.notify(e.to_string(), true),
                     }
                     Ok(serde_json::Value::Null)
-                });
+                }) {
+                    app.ui.stac.error = Some(crate::connectionui::translated(&e));
+                }
                 #[cfg(target_arch = "wasm32")]
-                let _ = (ext, name, bytes);
+                {
+                    app.ui.stac.error = Some(tl!("This browser can't save the script: nothing was saved").to_string());
+                    let _ = (ext, name, bytes);
+                }
             }
         }
         Err(e) => app.ui.stac.error = Some(crate::connectionui::translated(&e)),

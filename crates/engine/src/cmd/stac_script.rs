@@ -37,7 +37,7 @@ pub fn commands() -> Vec<C> {
             .null_path_in_memory()
             .view()
             .params(
-                r#"{"as"?: "python" (default, pystac-client)|"notebook" (.ipynb)|"bash" (curl)|"cmd" (Windows, curl)|"r" (httr2)|"rust" (ureq), "path"?: ".py, .ipynb, .sh, .cmd or .bat, .r, .rs file to write the script to as well, as its kind says (replaced when it is there)", "url"?: the API's address (as stac.search takes it), "collections"?: ids, "bbox"?: [west, south, east, north]|"view", "intersects"?: "selection"|a GeoJSON geometry, "layer"?, "buffer"?, "unit"?, "datetime"?, "limit"?, "maxCloud"?, "sortby"?, "connection"?: refused, a script holds no login} → {fileName, text, kind, url: the address the script searches, path?: the file written}. The script holds the search stac.search describes and always asks with a POST of its body (the pane GETs a search with no area). It holds no login: a connection or an address with a password or a token is refused, and so is a static catalog, which has no search to ask."#,
+                r#"{"as"?: "python" (default, pystac-client)|"notebook" (.ipynb)|"bash" (curl)|"cmd" (Windows, curl)|"r" (httr2)|"rust" (ureq), "path"?: ".py, .ipynb, .sh, .cmd or .bat, .r, .rs file to write the script to as well, as its kind says (replaced when it is there)", "url"?: the API's address (as stac.search takes it), "collections"?: ids, "bbox"?: [west, south, east, north]|"view", "intersects"?: "selection"|a GeoJSON geometry, "layer"?, "buffer"?, "unit"?, "datetime"?, "limit"?, "maxCloud"?, "sortby"?, "connection"?: refused, a script holds no login, "anonymous"?: bool (the search sends no saved login, so none is refused)} → {fileName, text, kind, url: the address the script searches, path?: the file written}. The script holds the search stac.search describes and always asks with a POST of its body (the pane GETs a search with no area). It holds no login: a connection or an address with a password or a token is refused, and so is a static catalog, which has no search to ask."#,
             ),
     ]
 }
@@ -147,13 +147,14 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
         return Err("this catalog has no search to ask (RustGIS reads its files itself): a script can't search it".into());
     }
     // The search the pane makes may carry a login saved for this address, though no connection is
-    // named: a script can't, so it is refused rather than written without it.
-    if crate::service_logins::may_carry_login(s, &api) {
+    // named: a script can't, so it is refused rather than written without it. `anonymous` asks the
+    // pane's search to send none, so it needs no refusal.
+    if !super::b(p, "anonymous").unwrap_or(false) && crate::service_logins::may_carry_login(s, &api) {
         return Err(
             "a login is saved for this address, and a script holds no login: the search is refused rather than written without it".into()
         );
     }
-    for ignored in ["phase", "properties", "footprints", "anonymous"] {
+    for ignored in ["phase", "properties", "footprints"] {
         if p.get(ignored).is_some_and(|v| !v.is_null()) {
             s.warn(format!("{ignored} is not used: a script holds the search, not what the app does with its results"));
         }
@@ -429,11 +430,11 @@ fn cmd(r: &Request) -> Result<String, String> {
     Ok(out)
 }
 
-/// `t` as a raw string literal of a language that spells them `<open>` + dashes/hashes + `<close>`:
-/// `prefix(n)` and `suffix(n)` with the fewest `n` the text doesn't contain the closing of.
 /// The longest run of dashes or hashes a raw string is given: a text that closes every shorter one is refused.
 const MOST_RAW: usize = 255;
 
+/// `t` as a raw string literal of a language that spells them `<open>` + dashes/hashes + `<close>`:
+/// `prefix(n)` and `suffix(n)` with the fewest `n` the text doesn't contain the closing of.
 fn raw(t: &str, prefix: impl Fn(usize) -> String, suffix: impl Fn(usize) -> String) -> Result<String, String> {
     let n = (0..=MOST_RAW)
         .find(|n| !t.contains(&suffix(*n)))
@@ -795,6 +796,8 @@ mod tests {
         assert!(!text.contains("\"c50\"") && text.contains("\"c49\""), "the first 50 are in the script");
         assert!(said.iter().any(|m| m.contains("10 collection(s) past the first 50")), "{said:?}");
         assert!(said.iter().any(|m| m.contains("300 item(s) past the most")), "{said:?}");
+        // The notices spell the caps in words: they fail here, not silently, if a cap changes.
+        assert_eq!((tiles::MOST_COLLECTIONS, tiles::MAX_ITEMS), (50, 200), "reword the two notices of export");
         let (_, clean) = run(json!({"as": "bash", "collections": ["a", "b"], "limit": 20}));
         assert!(clean.iter().all(|m| !m.contains("past the")), "{clean:?}");
     }
@@ -894,5 +897,7 @@ mod tests {
         // Several saved connections and none chosen: refused, with no chooser queued by the export.
         let err = s.run("stac.exportScript", &json!({"url": origin, "collections": ["x"]})).unwrap_err();
         assert!(err.contains("a login is saved"), "{err}");
+        // `anonymous` asks the search to send no login: nothing to refuse.
+        assert!(s.run("stac.exportScript", &json!({"url": origin, "collections": ["x"], "anonymous": true})).is_ok());
     }
 }
