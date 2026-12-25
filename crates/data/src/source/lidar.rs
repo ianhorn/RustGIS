@@ -52,7 +52,12 @@ impl LidarSource {
     }
 
     /// Opens an uploaded cloud keeping the points `filter` keeps.
-    pub fn open_bytes_filtered(bytes: &[u8], name: &str, crs: Option<Crs>, filter: &crate::lidar_filter::PointFilter) -> Result<LidarSource> {
+    pub fn open_bytes_filtered(
+        bytes: &[u8],
+        name: &str,
+        crs: Option<Crs>,
+        filter: &crate::lidar_filter::PointFilter,
+    ) -> Result<LidarSource> {
         Self::from_read(crate::lidar::read_sample_filtered(std::io::Cursor::new(bytes), name, crs, filter)?)
     }
 
