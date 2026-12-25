@@ -1084,6 +1084,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// Without overlap points, a file of a format with no overlap flag loses its class 12; one with
+    /// the flag keeps that class, reserved there.
+    #[test]
+    fn overlap_is_class_12_in_a_format_without_the_flag() {
+        let pts = [(0.0, 0.0, 1.0, 2), (1.0, 0.0, 1.0, 12), (2.0, 0.0, 1.0, 2)];
+        let no_overlap = PointFilter::new(0..=255, ReturnGroups::ALL, true);
+        for (minor, format, classes) in [(2, 1, &[2, 2][..]), (4, 6, &[2, 12, 2])] {
+            let plain = las(minor, format, &pts, None);
+            for file in [laz(&plain, 5), plain] {
+                assert_eq!(classes_of(&filtered(&file, &no_overlap, 100).unwrap()), classes, "format {format}");
+            }
+        }
+    }
+
     #[test]
     fn a_filter_that_keeps_nothing_is_an_error_that_says_why() {
         let bytes = las(2, 1, &[(0.0, 0.0, 1.0, 2), (1.0, 0.0, 1.0, 2)], None);

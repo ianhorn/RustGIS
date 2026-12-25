@@ -9,6 +9,12 @@
 //! return is *first*, its last is *last* and any between are *intermediate*. Single and last ticked
 //! together are the last returns, single ones included, which is what is usually kept for ground;
 //! last alone is the last return of a pulse with several.
+//!
+//! Overlap points are those of the overlap flag in point formats 6 to 10, and those of class 12 in
+//! formats 0 to 5, which have no such flag.
+
+/// The class of overlap points in point formats 0 to 5; in formats 6 to 10 it is reserved.
+const LEGACY_OVERLAP: u8 = 12;
 
 /// The classes with a name in the ASPRS standard, and the name of each.
 pub const CLASS_NAMES: [&str; 23] = [
@@ -120,13 +126,14 @@ pub struct PointFacts {
     pub return_number: u8,
     /// How many returns its pulse had.
     pub returns: u8,
-    /// Whether the point is flagged as one of a swath overlap (LAS 1.4's point formats 6 to 10).
+    /// Whether the point is one of a swath overlap: flagged so in point formats 6 to 10, classed so
+    /// (class 12) in formats 0 to 5.
     pub overlap: bool,
 }
 
 impl PointFacts {
-    /// The facts of a point record of `format`: its return bits, and for the extended formats its
-    /// overlap flag. `returns_byte` is the record's byte 14 and `flags_byte` its byte 15 (the
+    /// The facts of a point record of `format`: its return bits, and whether it is an overlap point,
+    /// by its flag in the extended formats and by its class in the others. `returns_byte` is the record's byte 14 and `flags_byte` its byte 15 (the
     /// classification byte of formats 0 to 5, whose flags nothing here reads).
     pub fn of_record(format: u8, class: u8, returns_byte: u8, flags_byte: u8) -> PointFacts {
         if format >= 6 {
@@ -134,8 +141,9 @@ impl PointFacts {
             // is bit 3 of the classification flags byte.
             PointFacts { class, return_number: returns_byte & 0x0F, returns: returns_byte >> 4, overlap: flags_byte & 0x08 != 0 }
         } else {
-            // Return number in the low three bits, count in the next three; there is no flag.
-            PointFacts { class, return_number: returns_byte & 0x07, returns: (returns_byte >> 3) & 0x07, overlap: false }
+            // Return number in the low three bits, count in the next three; there is no flag, overlap
+            // points have a class of their own.
+            PointFacts { class, return_number: returns_byte & 0x07, returns: (returns_byte >> 3) & 0x07, overlap: class == LEGACY_OVERLAP }
         }
     }
 }
@@ -316,6 +324,9 @@ mod tests {
         // Formats 0 to 5: return number in bits 0-2, count in bits 3-5; no overlap flag.
         let f = PointFacts::of_record(3, 2, 0b0010_1001, 0xFF);
         assert_eq!((f.return_number, f.returns, f.overlap), (1, 5, false));
+        // Their overlap points are class 12, which formats 6 to 10 reserve.
+        assert!((0..=5).all(|format| PointFacts::of_record(format, 12, 0x09, 12).overlap));
+        assert!((6..=10).all(|format| !PointFacts::of_record(format, 12, 0x11, 0).overlap));
         // Formats 6 to 10: return number in bits 0-3, count in bits 4-7; overlap is flag bit 3.
         let f = PointFacts::of_record(6, 2, 0b0111_1010, 0b0000_1000);
         assert_eq!((f.return_number, f.returns, f.overlap), (10, 7, true));
