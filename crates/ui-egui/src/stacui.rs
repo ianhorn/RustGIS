@@ -2368,7 +2368,9 @@ fn poll_preparing(app: &mut RustGisApp, ctx: &egui::Context) {
     let Some(preparing) = &app.ui.stac.preparing else { return };
     if preparing.opened != app.session.opened {
         app.ui.stac.preparing = None;
-        app.ui.stac.exporting = None;
+        if app.ui.stac.exporting.take().is_some() {
+            app.ui.stac.error = Some(tl!("The project changed before the script was made: nothing was saved").to_string());
+        }
         app.ui.stac.info = None;
         return;
     }
