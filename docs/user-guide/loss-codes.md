@@ -36,7 +36,7 @@ A polygon ring was left out. Rings that could not be read, or that have no area,
 
 A layer's source said its polygons lie on the left of their rings, and the file written doesn't keep that. A ring that goes around a pole without being cut at 180 degrees is read back as its smaller side, which may not be the side meant.
 
-**Where you see it:** exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole; Merge where only some of its inputs say so; Copy, whose GeoJSON text doesn't say it; and Paste of features copied in this session into a layer that doesn't say what their source does (pasting GeoJSON text from elsewhere says nothing, as the text declares no side). Each counts only the rings that would be read as another side.
+**Where you see it:** exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole; Merge where only some of its inputs say so; Copy, whose GeoJSON text doesn't say it; and Paste of features copied in this session into a layer that doesn't say what their source does (pasting GeoJSON text from elsewhere says nothing, as the text declares no side). Each counts only the rings that would be read as another side. A plugin tool given such a layer as GeoJSON, which doesn't say the side, and a plugin reading it with `host.features` are counted the same way.
 
 **What to do:** Cut such rings at 180 degrees and close them along the pole on the side meant before exporting, or save the project, which keeps it.
 
@@ -108,7 +108,7 @@ A GeoTIFF drawn as a tile layer leaves out its band names, class names, waveleng
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
 
-**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean.
+**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean; a GeoLibre Principal Component Analysis whose report can't be made into a table.
 
 **What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
 
@@ -156,9 +156,9 @@ A calculation gave no result for some rows, or for some points along a line over
 
 Z (height) or M (measure) values were not kept.
 
-**Where you see it:** reading KML, CSV, WKT or DXF, the irregular lines of LandXML, or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (GeoJSON holds heights, not measures); a GeoJSON geometry with Z or M values given to Create Feature, Set Geometry, Cut Polygon or Reshape (`edit.addFeature`, `edit.setGeometry`, `edit.cutPolygon`, `edit.reshape`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, Merge, Split, Explode, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
+**Where you see it:** reading KML, CSV, WKT or DXF, GeoJSON or TopoJSON positions with more numbers than a height, the irregular lines of LandXML, infinite values in a GeoPackage, FlatGeobuf or GeoParquet, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, FlatGeobuf or GeoParquet 2.0 holds both, GeoJSON and GeoParquet 1.1 heights only); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, Merge, Split, Explode, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
 
-**What to do:** Keep the source file where heights or measures matter: RustGIS keeps x and y only when it reads one. To export features that have heights with them, write GeoJSON.
+**What to do:** Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf or GeoParquet 2.0, or GeoJSON or GeoParquet 1.1 for heights alone.
 
 ### `dropped.unreadable-z` { #dropped.unreadable-z }
 
@@ -202,6 +202,14 @@ Whole features, rows or items were left out because they could not be read, are 
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
+### `dropped.unread-feature` { #dropped.unread-feature }
+
+A layer read in place held only the features loaded for its view, so the command looked at those and not at the rest of the layer.
+
+**Where you see it:** selecting (Select All, Switch Selection, Select By Attributes and selecting by rectangle, polygon or radius), Explore, Profile, Domain, Similar Records and the Workflows commands on a layer read in place from its file or database, when not all of it is loaded.
+
+**What to do:** Load All Features on the layer (`layer.loadAll`), which clears its selection, then run the command again, first selecting again whatever it started from.
+
 ### `dropped.geometry` { #dropped.geometry }
 
 A feature's geometry could not be read or written, or its place can't be given in longitude and latitude. The feature was kept without its place, the place was left out, or the place was kept as the file holds it and doesn't draw.
@@ -209,6 +217,14 @@ A feature's geometry could not be read or written, or its place can't be given i
 **Where you see it:** reading CSV with WKT, GPX, LandXML, TopoJSON or MapInfo data; reading a GeoParquet with a feature of several parts, of which only those that can be read, of one type (points, lines or polygons), are kept; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging, Kernel Density, Aggregate Points to Grid or Generate Tessellation; reading data in a coordinate system that cannot give some of its places in longitude and latitude (a File Geodatabase, GML, DXF, LandXML, MapInfo, Shapefile, GeoJSON, LiDAR, CityGML, CityJSON or feature service layer, or any other layer read whole), or Reproject Vector's output.
 
 **What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
+
+### `dropped.bent-vertices` { #dropped.bent-vertices }
+
+A line with more than two vertices was bent between its two ends, so the vertices between them were left out.
+
+**Where you see it:** Bend Lines; the notice says how many lines.
+
+**What to do:** Keep the input layer where its path matters, or run Split Line At Vertices first to bend each segment on its own.
 
 ### `dropped.mask` { #dropped.mask }
 
@@ -455,6 +471,14 @@ A session script leaves out commands, or has them only as comments: the session 
 
 **What to do:** Read the comments in the script: fill in what was taken out, or do the steps it names again by hand. Turn the session log on before work you want a script of.
 
+### `dropped.recorded-step` { #dropped.recorded-step }
+
+A recording stopped while a tool started in it was still running, so the tool's step was left out. When that was its only step, no task was made.
+
+**Where you see it:** Stop Recording in the browser, while a GeoLibre tool started in the recording runs. Such a tool can't be cancelled there, so the recording doesn't wait for it.
+
+**What to do:** Add the tool to the task as a step by hand. With no task made, record again and stop the recording once the tool has ended.
+
 ### `dropped.source-details` { #dropped.source-details }
 
 Unsupported details of a saved data source were left out when this session replaced its configuration.
@@ -690,7 +714,9 @@ or KMZ file whose placemarks carry a time (`TimeStamp`, `TimeSpan`), address, ph
 link, author or `Metadata`, whose `gx:Track`s carry times (`when`), angles or data of their own, or
 that links to other KML files (`NetworkLink`), which aren't read; or a GeoRSS feed (RSS or Atom)
 whose items carry elements other than the title, link, description, date, id, category and place
-RustGIS reads, such as an earthquake's depth in `georss:elev`, an author or an enclosure.
+RustGIS reads, such as an earthquake's depth in `georss:elev`, an author or an enclosure, or a second
+value for one of those (a `content` beside a `summary`), a category's `label`, or addresses inside the
+text that is read.
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
 
@@ -834,9 +860,9 @@ Longitude and latitude on a body other than the Earth were written as Earth coor
 
 Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.
 
-**Where you see it:** reading a Shapefile or dBASE file, a DXF drawing, a MapInfo file, or feature service answers in PBF; exporting copyright text in a GeoTIFF or COG.
+**Where you see it:** reading a Shapefile or dBASE file, a DXF drawing, a MapInfo file, or feature service answers in PBF; adding a ZIP whose member names aren't UTF-8; exporting copyright text in a GeoTIFF or COG.
 
-**What to do:** For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file.
+**What to do:** For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. For a member of a ZIP, rename it and zip it again with UTF-8 names. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file.
 
 ### `changed.rounded` { #changed.rounded }
 
@@ -1343,3 +1369,11 @@ A layer's or table's heights are recorded in a vertical coordinate system RustGI
 **Where you see it:** opening a project, importing maps, or adding a layer or group file whose layers or tables record the vertical system of their heights (`crs_block`) in a form this release can't use, such as one a newer release wrote. The definition is kept and saved again unchanged.
 
 **What to do:** Open the project in a RustGIS release that reads that vertical system (a newer one, if a newer release saved it), or correct the layer's vertical system in the project file.
+
+### `assumed.shapefile-order` { #assumed.shapefile-order }
+
+A Shapefile's `.shx` index couldn't be read or isn't one, so RustGIS paired its shapes with the `.dbf` rows in the order the `.shp` holds them.
+
+**Where you see it:** adding a Shapefile, read whole or in place, when its `.shx` sidecar is damaged, truncated, or not a regular file.
+
+**What to do:** Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again.

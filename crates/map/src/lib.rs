@@ -182,6 +182,13 @@ pub struct ExtentPieces {
     req: rustgis_data::source::Request,
 }
 
+/// A streamed layer to read whole a piece at a time ([`Layer::whole_pieces`]): its opened source.
+#[derive(Clone)]
+pub struct WholePieces {
+    copy: source::SourceLayer,
+    src: std::sync::Arc<dyn rustgis_data::source::FeatureSource>,
+}
+
 /// What a whole read of a layer's source ([`Layer::load_all_counted`]) couldn't read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Unreadable {
@@ -702,10 +709,11 @@ impl Layer {
         self.replacement_rev = next_layer_instance();
     }
 
-    /// Starts a distinct live instance after copying a layer or its owning map.
-    /// Undo and render snapshots must retain the original identity instead.
+    /// Starts a distinct live instance after copying a layer or its owning map, with a merge of
+    /// its own ([`Layer::merged_shapes`]). Undo and render snapshots must retain both instead.
     pub fn renew_instance_id(&mut self) {
         self.instance_id = next_layer_instance();
+        self.merged_shapes = Default::default();
     }
 
     /// Baseline rows for a layer loaded for source editing.
@@ -1573,6 +1581,52 @@ impl Layer {
                 .map_err(rustgis_data::DataError::Format)?;
             visit(piece).map_err(|e| {
                 // Kept as it is, not taken for the reader's.
+                failed = Some(e);
+                rustgis_data::DataError::Cancelled
+            })
+        });
+        let report = match (read, failed) {
+            (Err(_), Some(e)) => return Err(e),
+            (read, _) => read.map_err(|e| e.with_context(&src.info().name))?,
+        };
+        let empty = rustgis_data::source::extent_dataset(src.as_ref(), Vec::new()).map_err(|e| e.with_context(&src.info().name))?;
+        let read = self.read_source_kept(copy, None, || Ok((empty, report)))?;
+        Ok(Self::counted_report(read).1)
+    }
+
+    /// Opens a streamed layer to read its whole source a piece at a time
+    /// ([`Layer::visit_whole_pieces`]), returning the handle and an empty schema dataset named
+    /// and typed as the layer is. Returns `None` when the layer is not streamed, is remote,
+    /// declares no geometry type, or cannot stream chunks.
+    pub fn whole_pieces(&self) -> Result<Option<(WholePieces, Dataset)>, String> {
+        let Some(copy) = self.open_source()? else { return Ok(None) };
+        let Some(src) = copy.source_handle() else { return Ok(None) };
+        if src.info().geometry_type == GeometryType::None || src.remote().is_some() || (!src.visits_chunks() && !src.visits_extent_chunks())
+        {
+            return Ok(None);
+        }
+        let empty = rustgis_data::source::extent_dataset(src.as_ref(), Vec::new()).map_err(|e| e.with_context(&src.info().name))?;
+        let (schema, _) = self.read_source_kept(&copy, None, || Ok((empty, rustgis_data::ReadReport::default())))?;
+        Ok(Some((WholePieces { copy, src }, schema)))
+    }
+
+    /// Reads `pieces` ([`Layer::whole_pieces`]) a piece at a time, each given to `visit` as
+    /// [`Layer::load_all_counted`] would have held its rows ([`rustgis_data::source::visit_whole`]),
+    /// none kept, pieces of about `bytes`. Returns what the read couldn't read, as
+    /// `load_all_counted` says it. An error of `visit`'s is returned as it is.
+    pub fn visit_whole_pieces(
+        &self,
+        pieces: &WholePieces,
+        bytes: usize,
+        visit: &mut dyn FnMut(Dataset) -> Result<(), String>,
+    ) -> Result<Unreadable, String> {
+        let WholePieces { copy, src } = pieces;
+        let mut failed = None;
+        let read = rustgis_data::source::visit_whole(src, bytes, &mut |piece| {
+            let (piece, _) = self
+                .read_source_kept(copy, None, || Ok((piece, rustgis_data::ReadReport::default())))
+                .map_err(rustgis_data::DataError::Format)?;
+            visit(piece).map_err(|e| {
                 failed = Some(e);
                 rustgis_data::DataError::Cancelled
             })
@@ -2835,7 +2889,8 @@ impl Layer {
     /// selected and no failed read on either side. A layer with a selection is read again, as before Undo kept rows:
     /// what it selects after Undo is left to the read. `live` is left emptied
     /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
-    /// otherwise the view is read again. A different definition query, projection or datum grid
+    /// otherwise the view is read again, and a source of the same opening takes `live`'s count, which
+    /// Save Edits may have changed since. A different definition query, projection or datum grid
     /// is taken from here as when it is changed, by reading again where that needs it.
     pub fn take_read_rows(&mut self, live: &mut Layer) -> bool {
         let reads_as = match (&self.source, &live.source) {
@@ -2861,6 +2916,13 @@ impl Layer {
             || failed(self)
             || failed(live)
         {
+            // The rows aren't taken, but the file has the rows it had just before.
+            if self.replacement_rev == live.replacement_rev
+                && let (Some(restored), Some(read)) = (&mut self.source, &live.source)
+                && restored.same_opening(read)
+            {
+                restored.take_counts(read);
+            }
             return false;
         }
         std::mem::swap(&mut self.source, &mut live.source);
@@ -3173,7 +3235,12 @@ impl Layer {
             let strokes = entries.first().map(|e| e.strokes.as_slice()).filter(|s| !s.is_empty()).unwrap_or(&self.line_strokes);
             entries.extend(s.legend(like, strokes));
         }
-        // Proportional Symbols' rows draw the layer's marks at each size, as the map does.
+        self.with_row_marks(entries)
+    }
+
+    /// Proportional Symbols' own rows with the layer's marks at each row's size, as the map draws
+    /// them; other `entries` as they are.
+    pub fn with_row_marks(&self, mut entries: Vec<symbology::LegendEntry>) -> Vec<symbology::LegendEntry> {
         if let Renderer::Proportional { base, .. } = &self.renderer
             && !self.graphics
             && !self.line_strokes.is_empty()
@@ -3851,6 +3918,10 @@ pub struct Map {
     /// Process-local identity, kept by undo snapshots but never stored in a project.
     #[serde(skip, default = "next_layer_instance")]
     instance_id: u64,
+    /// The live identity of each group and service group added, by id: Undo gives a removed one's
+    /// id to the next one made. Kept and stored as `instance_id` is.
+    #[serde(skip)]
+    group_instances: std::collections::BTreeMap<u32, u64>,
     /// This copy draws what its layers hold: the map it was copied from reads for it
     /// ([`Map::leave_reads`]).
     #[serde(skip)]
@@ -3958,6 +4029,7 @@ impl Map {
             body: _,
             next_layer_id: _,
             instance_id: _,
+            group_instances: _,
             reads_left: _,
         } = self;
         layers.iter().any(|l| l.any_saved_crs(pred))
@@ -4008,6 +4080,7 @@ impl Map {
             body: earth(),
             next_layer_id: 1,
             instance_id: next_layer_instance(),
+            group_instances: Default::default(),
             reads_left: false,
         }
     }
@@ -4061,6 +4134,11 @@ impl Map {
     /// Starts a distinct live map after copying one. Undo snapshots keep the original identity.
     pub fn renew_instance_id(&mut self) {
         self.instance_id = next_layer_instance();
+    }
+
+    /// The live identity of each group and service group added to this map, by id.
+    pub fn group_instances(&self) -> &std::collections::BTreeMap<u32, u64> {
+        &self.group_instances
     }
 
     /// Every address the map keeps to read its data again (service groups and their layers'
@@ -4137,6 +4215,7 @@ impl Map {
     pub fn add_service_group(&mut self, mut group: ServiceGroup) -> u32 {
         group.id = self.next_id();
         let id = group.id;
+        self.group_instances.insert(id, next_layer_instance());
         self.service_groups.push(group);
         id
     }
@@ -4149,6 +4228,7 @@ impl Map {
         let snap = has_children.then(|| self.snapshot_group_outlines());
         group.id = self.next_id();
         let id = group.id;
+        self.group_instances.insert(id, next_layer_instance());
         if group.parent.is_some_and(|p| self.group(p).is_none() || self.group_depth(p) >= MAX_GROUP_DEPTH) {
             group.parent = None;
         }
@@ -6555,6 +6635,7 @@ impl Map {
             body: _,
             next_layer_id: _,
             instance_id: _,
+            group_instances: _,
             reads_left: _,
         } = self;
         let mut out = Vec::new();
@@ -8549,6 +8630,9 @@ mod tests {
             let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applies)));
             src.limit = 50;
             assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(400), 50, applies)), "{applies:?}");
+            // Rows RustGIS wrote are counted here too, not only by the layer (#5796).
+            src.count_written(0, 1);
+            assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(399), 50, applies)), "{applies:?}");
         }
     }
 

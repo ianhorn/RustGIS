@@ -149,6 +149,12 @@ loss_codes! {
         "A session script leaves out commands, or has them only as comments: the session log no longer held them (past its limit, cleared, or run while it was off), or they can't be run as they ran (they failed, their parameters were cut or had secrets taken out, or a file they read is gone).",
         "Read the comments in the script: fill in what was taken out, or do the steps it names again by hand. Turn the session log on before work you want a script of.",
     ),
+    DroppedRecordedStep => (
+        "dropped.recorded-step",
+        Dropped,
+        "A recording stopped while a tool started in it was still running, so the tool's step was left out. When that was its only step, no task was made.",
+        "Add the tool to the task as a step by hand. With no task made, record again and stop the recording once the tool has ended.",
+    ),
     DroppedSourceDetails => (
         "dropped.source-details",
         Dropped,
@@ -189,7 +195,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: RustGIS keeps x and y only when it reads one. To export features that have heights with them, write GeoJSON."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf or GeoParquet 2.0, or GeoJSON or GeoParquet 1.1 for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -238,6 +244,12 @@ loss_codes! {
         Dropped,
         "Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON \"features\" member.",
         "Correct those features in the source, or read the source in the way the notice suggests."
+    ),
+    DroppedUnreadFeature => (
+        "dropped.unread-feature",
+        Dropped,
+        "A layer read in place held only the features loaded for its view, so the command looked at those and not at the rest of the layer.",
+        "Load All Features on the layer (`layer.loadAll`), which clears its selection, then run the command again, first selecting again whatever it started from."
     ),
     DroppedGeometry => (
         "dropped.geometry",
@@ -316,6 +328,12 @@ loss_codes! {
         Dropped,
         "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room; a range draws its rows as bars when its second field is gone from its layer, a row past its maximum to the end of its scale, and nothing but its placeholder when its labels, values and marks leave its rows no room.",
         "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
+    ),
+    DroppedBentVertices => (
+        "dropped.bent-vertices",
+        Dropped,
+        "A line with more than two vertices was bent between its two ends, so the vertices between them were left out.",
+        "Keep the input layer where its path matters, or run Split Line At Vertices first to bend each segment on its own.",
     ),
     DroppedCurve => (
         "dropped.curve",
@@ -543,7 +561,7 @@ loss_codes! {
         "changed.encoding",
         Changed,
         "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
-        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. For a member of a ZIP, rename it and zip it again with UTF-8 names. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
     ),
     ChangedRounded => (
         "changed.rounded",
@@ -947,6 +965,12 @@ loss_codes! {
         "A layer's or table's heights are recorded in a vertical coordinate system RustGIS cannot use, so RustGIS takes them as in an unknown vertical system.",
         "Open the project in a RustGIS release that reads that vertical system (a newer one, if a newer release saved it), or correct the layer's vertical system in the project file."
     ),
+    AssumedShapefileOrder => (
+        "assumed.shapefile-order",
+        Assumed,
+        "A Shapefile's .shx index couldn't be read or isn't one, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
+        "Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again."
+    ),
 }
 
 /// The guide's page of loss codes, which has an entry for each, anchored by its identifier.
@@ -1126,6 +1150,8 @@ pub enum Counted {
     RowsWithoutGeometry,
     /// Features whose Z or M values were dropped.
     ZmDropped,
+    /// Features with an infinite Z or M value, read as missing.
+    InfiniteZm,
     /// Rows that couldn't be read while checking a replacement.
     UnreadableRows,
     /// A layer with no declared coordinate system, left unprojected: its count is 1.
@@ -1172,6 +1198,10 @@ impl Tally {
                 None => format!("{n} source feature(s) may have had Z or M coordinates dropped; conversion keeps only XY coordinates"),
             },
             (Counted::ZmDropped, _) => crate::zm_note(self.count),
+            (Counted::InfiniteZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                format!("{n} {features} had infinite Z or M values (heights or measures), which are read as missing")
+            }
             (Counted::UnreadableRows, _) => format!("{n} rows could not be read while checking the replacement"),
             // Said of each layer that has none, so with no count.
             (Counted::NoDeclaredCrs, _) => "no declared coordinate system; the coordinates were left unprojected".to_string(),
@@ -1198,6 +1228,24 @@ impl Notes {
 
     pub fn insert(&mut self, at: usize, note: impl Into<Note>) {
         self.0.insert(at, note.into());
+    }
+
+    /// Says that `features` more had an infinite height or measure, read as missing: one note,
+    /// whose count grows.
+    pub(crate) fn count_infinite_zm(&mut self, features: u64) {
+        // Called for each feature read: only one that has such a value makes the note again.
+        if features == 0 {
+            return;
+        }
+        let infinite = |note: &&mut Note| note.tally.as_ref().is_some_and(|t| t.counted == Counted::InfiniteZm);
+        let note = self.0.iter_mut().find(infinite);
+        let before = note.as_ref().and_then(|n| n.tally.as_ref()?.count).unwrap_or(0);
+        let Some(count) = before.checked_add(features).filter(|n| *n > 0) else { return };
+        let counted = Note::tallied(Some(LossCode::DroppedZm), Tally::new(Finder::Rustgis, Counted::InfiniteZm, Some(count)));
+        match note {
+            Some(note) => *note = counted,
+            None => self.0.push(counted),
+        }
     }
 
     pub fn retain(&mut self, keep: impl FnMut(&Note) -> bool) {

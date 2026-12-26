@@ -42,6 +42,7 @@ pub mod io;
 pub mod kml;
 pub mod landxml;
 pub mod lidar;
+pub mod lidar_filter;
 pub mod login_address;
 pub mod loss;
 pub mod mapinfo;
@@ -92,7 +93,7 @@ pub mod zip_range;
 pub use date::{Date, DateTime};
 pub use geometry::{AMBIGUOUS_WHY, Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
 pub use geometry_z::{CoordZ, GeometryZ, Inserted};
-pub use row_access::{RowRef, RowsIter, SavedValues, Values};
+pub use row_access::{LeftOutZm, PerVertex, RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use shape::{Shape, Zm, ZmDrops, ZmError};
 pub use value::{Field, FieldType, Value, ValueRef};
@@ -1506,7 +1507,7 @@ pub fn zm_note(features: Option<u64>) -> String {
         Some(n) => format!("{n} features had Z or M values (heights or measures), which were"),
         None => "its Z or M values (heights or measures) were".to_string(),
     };
-    format!("{what} dropped: RustGIS keeps x and y only, so exports won't have them")
+    format!("{what} dropped: they are read in x and y only, so exports won't have them")
 }
 
 /// What an export of `layers` says when any lost Z or M values on import, or `None`: one notice,
@@ -1530,8 +1531,10 @@ pub enum ZmHeld {
     #[default]
     Neither,
     /// GeoJSON's: a position's third number is a height, and nothing in it is a measure
-    /// (RFC 7946 §3.1.1).
+    /// (RFC 7946 §3.1.1). A vertex without a height has two numbers.
     Heights,
+    /// Heights alone, NaN at a vertex without one: GeoParquet 1.1's.
+    HeightsOrNan,
     /// Both, so nothing is left out; or what is left out is counted elsewhere.
     Both,
 }
@@ -1540,7 +1543,10 @@ impl ZmHeld {
     /// What a file of the extension or text format `format` holds as RustGIS writes it.
     pub fn of(format: &str) -> ZmHeld {
         match format.to_ascii_lowercase().as_str() {
+            // A GeoParquet as written by default, 1.1 ([`source::parquet::ParquetLayout::zm_held`]).
+            "parquet" | "geoparquet" => ZmHeld::HeightsOrNan,
             "geojson" | "json" => ZmHeld::Heights,
+            "gpkg" | "fgb" => ZmHeld::Both,
             _ => ZmHeld::Neither,
         }
     }
@@ -1556,7 +1562,7 @@ impl ZmHeld {
         let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
         match self {
             ZmHeld::Neither => any(zm.z()) || any(zm.m()),
-            ZmHeld::Heights => any(zm.m()),
+            ZmHeld::Heights | ZmHeld::HeightsOrNan => any(zm.m()),
             ZmHeld::Both => false,
         }
     }
@@ -1610,7 +1616,7 @@ pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Opti
         return None;
     }
     let (what, holds) = match held {
-        ZmHeld::Heights => ("M values (measures)", "x, y and heights only"),
+        ZmHeld::Heights | ZmHeld::HeightsOrNan => ("M values (measures)", "x, y and heights only"),
         ZmHeld::Neither | ZmHeld::Both => ("Z or M values (heights or measures)", "x and y only"),
     };
     let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");
@@ -2650,6 +2656,19 @@ impl Dataset {
     pub fn push_next_shape(&mut self, shape: Option<Shape>, mut attrs: Vec<Value>) {
         attrs.resize(self.fields.len(), Value::Null);
         self.features.push_after_last(shape, attrs);
+    }
+
+    /// [`Dataset::push_next_shape`], its memory asked for first.
+    pub fn try_push_next_shape(
+        &mut self,
+        shape: Option<Shape>,
+        mut attrs: Vec<Value>,
+    ) -> std::result::Result<(), std::collections::TryReserveError> {
+        attrs.try_reserve_exact(self.fields.len().saturating_sub(attrs.len()))?;
+        attrs.resize(self.fields.len(), Value::Null);
+        let last = self.features.row(self.features.len().wrapping_sub(1));
+        let id = last.map_or(1, |r| r.id().saturating_add(1));
+        self.features.try_push_shape(id, shape, attrs)
     }
 
     /// Adds a field (if missing) and returns its index.
