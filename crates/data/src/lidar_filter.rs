@@ -133,8 +133,9 @@ pub struct PointFacts {
 
 impl PointFacts {
     /// The facts of a point record of `format`: its return bits, and whether it is an overlap point,
-    /// by its flag in the extended formats and by its class in the others. `returns_byte` is the record's byte 14 and `flags_byte` its byte 15 (the
-    /// classification byte of formats 0 to 5, whose flags nothing here reads).
+    /// by its flag in the extended formats and by its class in the others. `returns_byte` is the
+    /// record's byte 14 and `flags_byte` its byte 15 (the classification byte of formats 0 to 5,
+    /// whose flags nothing here reads).
     pub fn of_record(format: u8, class: u8, returns_byte: u8, flags_byte: u8) -> PointFacts {
         if format >= 6 {
             // Extended: return number in the low four bits, count in the high four; the overlap flag

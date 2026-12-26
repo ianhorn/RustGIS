@@ -249,8 +249,9 @@ fn point_facts(h: &Header, rec: &[u8]) -> Option<PointFacts> {
 }
 
 /// Keeps every `stride`-th point offered and, when more than `cap` are kept, every other one of
-/// those with the stride doubled: one pass over points whose number isn't known yet leaves between
-/// `cap / 2` and `cap` of them spread evenly from the first, the same on every run.
+/// those with the stride doubled: one pass over points whose number isn't known yet. Once more
+/// than `cap` have been kept it leaves between `cap / 2` and `cap` of them, spread evenly from the
+/// first, the same on every run; fewer than that are all kept.
 struct Thinner {
     cap: usize,
     stride: u64,
@@ -356,7 +357,8 @@ pub(crate) fn read_sample<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: O
 /// the sample is spread evenly over the points kept, not over the file: hiding a class from a
 /// sample taken first would leave a few of its points. The whole file is read (a LAZ file up to
 /// [`MAX_DECOMPRESSED`] points) on one thread: a LAZ file only decompresses in order, and going
-/// through 20 million LAS records takes under half a second once they are in memory. A LAS file has
+/// through 20 million LAS records took under half a second once they were in memory (measured in a
+/// dev build, not a release one). A LAS file has
 /// no such limit: it is read to its end, however large, with progress and Cancel. What the
 /// filter kept is said. A filter no point can pass, or none of the file's does, is an error; a file
 /// with no points is an empty layer, as without one.
@@ -530,6 +532,45 @@ fn read_points<R: Read + Seek + Send + Sync>(
     crate::progress::begin(points.len());
     push_rows(&mut ds, points, Ids::ByPoint, colours, brightest > 255, true)?;
     Ok(Cloud { ds, report, count, places })
+}
+
+/// What a filtered read counted: the points it looked at, those the filter kept, the file's
+/// count, whether the sample thinned the kept ones, and how many it shows.
+#[derive(Clone, Copy)]
+struct Tally {
+    looked: u64,
+    passed: u64,
+    total: u64,
+    sampled: bool,
+    shown: usize,
+}
+
+/// What a filtered read says when it ends, or why it can't: a file cut off before its first point
+/// is the file's fault, a filter that keeps nothing is the filter's. The user's own choice is not
+/// a loss; what the sample then leaves out of it is.
+fn finish_filtered(name: &str, filter: &PointFilter, t: &Tally, report: &mut ReadReport) -> Result<()> {
+    let Tally { looked, passed, total, sampled, shown } = *t;
+    if looked == 0 {
+        return Err(DataError::Format(format!("{name}: the file ends before its first point (a damaged or cut-off file)")));
+    }
+    if passed == 0 {
+        let unread = total.saturating_sub(looked);
+        let rest = if unread > 0 { format!(" ({unread} more couldn't be read)") } else { String::new() };
+        return Err(DataError::Format(format!(
+            "{name}: no point passes the filter ({}) among the {looked} points read{rest}: choose more classes or returns",
+            filter.describe()
+        )));
+    }
+    report
+        .messages
+        .push(crate::loss::Note::plain(format!("{name}: {passed} of {looked} points kept by the filter ({})", filter.describe())));
+    if sampled {
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedOverLimit,
+            format!("{name}: {shown} of the {passed} points the filter kept are shown, evenly spread"),
+        ));
+    }
+    Ok(())
 }
 
 /// Reads a file's header, records and the points `plan` picks, with what is lost.
@@ -743,27 +784,7 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_
         let unread = total.saturating_sub(looked);
         *brightest = sieve.brightest;
         *count = passed.saturating_add(unread);
-        if looked == 0 {
-            // The file's fault, not the filter's.
-            return Err(DataError::Format(format!("{name}: the file ends before its first point (a damaged or cut-off file)")));
-        }
-        if passed == 0 {
-            let rest = if unread > 0 { format!(" ({unread} more couldn't be read)") } else { String::new() };
-            return Err(DataError::Format(format!(
-                "{name}: no point passes the filter ({}) among the {looked} points read{rest}: choose more classes or returns",
-                filter.describe()
-            )));
-        }
-        // The user's own choice is not a loss; what the sample then leaves out of it is.
-        report
-            .messages
-            .push(crate::loss::Note::plain(format!("{name}: {passed} of {looked} points kept by the filter ({})", filter.describe())));
-        if sampled {
-            report.messages.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedOverLimit,
-                format!("{name}: {} of the {passed} points the filter kept are shown, evenly spread", shown(points)),
-            ));
-        }
+        finish_filtered(name, filter, &Tally { looked, passed, total, sampled, shown: shown(points) }, report)?;
     } else if sampled && !of_a_list {
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedOverLimit,
