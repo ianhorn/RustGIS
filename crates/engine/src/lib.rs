@@ -871,9 +871,17 @@ pub struct Notice {
     /// What is known of the failure it says, when it is a command's own error
     /// ([`Session::run_detailed`]).
     failed: Option<rustgis_data::cmd_error::Failed>,
+    /// The layer, by its incarnation, and its field whose date-times it says were taken as UTC.
+    unzoned: Option<(u64, String)>,
 }
 
 impl Notice {
+    /// The layer ([`rustgis_map::Layer::instance_id`]) and field whose date-times without a zone
+    /// it says were taken as UTC: a time zone set on the field settles it.
+    pub fn unzoned(&self) -> Option<(u64, &str)> {
+        self.unzoned.as_ref().map(|(layer, field)| (*layer, field.as_str()))
+    }
+
     /// The cause when this notice describes a classified data loss.
     pub fn loss(&self) -> Option<rustgis_data::loss::LossCode> {
         self.loss
@@ -1344,6 +1352,10 @@ pub struct Session {
     /// answers: a plugin command there is held to the usual two minutes, whatever longer
     /// `timeout` it declares. The command line, Python, scripts and tests run off any window.
     pub on_window_thread: bool,
+    /// Whether a front end draws the active map live, so its label lock is the one on screen.
+    /// Without one (the command line, Python, a headless server), the first Export Map with Lock
+    /// on keeps its lock for the exports that follow (#5115). Set by the app.
+    pub live_view: bool,
     pub notices: Vec<Notice>,
     /// Counted losses await the outermost guard's cleanup, including failed nested commands.
     /// Runtime-only: never in Project, undo or PutAside, so replacement cannot erase them.
@@ -1466,6 +1478,10 @@ pub struct Session {
     /// Where ArcGIS packages are unpacked ([`Session::set_packages_folder`]); `None` for the
     /// default, the user's documents ([`rustgis_data::dirs::packages_dir`]).
     packages_folder: Option<std::path::PathBuf>,
+    /// The folder chosen for the package being added, by the path it is added by, while that
+    /// add is asked for ([`Session::set_package_folder_for`]). The browser opens none.
+    #[cfg(not(target_arch = "wasm32"))]
+    packages_chosen: std::collections::HashMap<String, std::path::PathBuf>,
     /// The unpacked packages whose left-out parts this session has said, so that adding their
     /// layers one at a time (as the layer picker does) says them once: each by its folder and what
     /// tells the package from another that takes the folder. The browser opens none.
@@ -2009,6 +2025,8 @@ pub(crate) fn edits_features(id: &str) -> bool {
         "edit.copy",
         "edit.elevation",
         "edit.groundToGrid",
+        // Kept with the project's fields, not in the rows a view reads.
+        "edit.fieldTimeZone",
     ];
     id.starts_with("edit.") && !SETTINGS.contains(&id)
 }
@@ -2107,6 +2125,15 @@ impl Session {
         // The engine's tests never add Shapefile indexes to the user's cache (#1230).
         #[cfg(all(test, not(target_arch = "wasm32")))]
         rustgis_data::source::shp::use_temporary_index_dir();
+        // Unpacked zips an ended RustGIS left behind go off the window's thread; a running one's
+        // stay, and if the OS refuses the thread the next unpack sweeps instead.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static UNPACK_CLEANED: std::sync::Once = std::sync::Once::new();
+            UNPACK_CLEANED.call_once(|| {
+                let _ = std::thread::Builder::new().name("zip-shp-cleanup".into()).spawn(rustgis_data::source::shp::cleanup_abandoned);
+            });
+        }
         // Trusted native startup publishes tool schemas before restricted metadata consumers run.
         #[cfg(feature = "geolibre")]
         rustgis_geolibre::register();
@@ -2174,6 +2201,7 @@ impl Session {
             picked_file_text: false,
             in_place_retried: false,
             on_window_thread: false,
+            live_view: false,
             notices: Vec::new(),
             loss_notices: Vec::new(),
             loss_notice_overflow: Vec::new(),
@@ -2239,6 +2267,8 @@ impl Session {
             auto_cache: false,
             point_scale: None,
             packages_folder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            packages_chosen: std::collections::HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             packages_said: std::collections::HashSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3185,8 +3215,10 @@ impl Session {
             }
         };
         // Preserve an explicit standalone-table error before classifying a layer selection
-        // or type refusal that ran without that table as its condition target.
-        if matches!(why, cmd::NO_ACTIVE_LAYER | cmd::FEATURE_LAYER_REQUIRED)
+        // or type refusal that ran without that table as its condition target. Export to
+        // PostGIS's "table" is the one it makes, not one of the project's (#5183).
+        if spec.id != "pg.exportLayer"
+            && matches!(why, cmd::NO_ACTIVE_LAYER | cmd::FEATURE_LAYER_REQUIRED)
             && params.get("layer").is_none_or(Value::is_null)
             && params.get("table").is_some_and(|table| !table.is_null())
             && spec.param_keys().is_some_and(|keys| keys.contains(&"table"))
@@ -4746,6 +4778,16 @@ impl Session {
         self.retain_written_notices(mark);
     }
 
+    /// Says that the last notice is about `field` of `layer`, whose date-times were taken as UTC
+    /// ([`Notice::unzoned`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn offer_time_zone(&mut self, layer: u32, field: &str) {
+        let instance = self.map().layer(layer).map(rustgis_map::Layer::instance_id);
+        if let (Some(instance), Some(notice)) = (instance, self.notices.iter_mut().next_back()) {
+            notice.unzoned = Some((instance, field.to_string()));
+        }
+    }
+
     /// Marks only the still-kept notices since `mark` as describing a confirmed external
     /// write. Call after commit, including for preparation losses published before it. A
     /// failed write or queued browser download must not retain its preparation notices.
@@ -5318,8 +5360,8 @@ impl Session {
         }
     }
 
-    /// Says, once, the legends just read that give a class a code or a text (#5196), which are kept
-    /// and not drawn.
+    /// Says, once, the legends just read that give a class a text (#5196), which is kept and not
+    /// drawn.
     pub(crate) fn say_class_texts_undrawn(&mut self, legends: usize) {
         let count = u32::try_from(legends).unwrap_or(u32::MAX);
         self.notify_counted(Some(rustgis_data::loss::LossCode::DroppedLegendDetail), crate::project::CLASS_TEXTS_UNDRAWN, count);
@@ -5455,6 +5497,7 @@ impl Session {
                 record: None,
                 command: None,
                 failed: None,
+                unzoned: None,
             });
             return;
         }
@@ -5476,6 +5519,7 @@ impl Session {
             record: Some(record),
             command,
             failed: None,
+            unzoned: None,
         });
         self.notices_given += 1;
         if let Some(code) = loss {
@@ -5607,6 +5651,7 @@ impl Session {
                 record: None,
                 command: None,
                 failed: None,
+                unzoned: None,
             }
         };
         let mut said = self.notices_since(mark).to_vec();
@@ -5987,16 +6032,35 @@ impl Session {
         self.undo.iter().chain(&self.redo).flat_map(|step| &step.0.shared).chain(&self.project.shared).map(|i| i.id).max().unwrap_or(0)
     }
 
-    /// After undo, redo or a failed command's rollback swaps the project: the shared items
-    /// published to a server stay as they are in `before`, as restoring the project doesn't change
-    /// the server, and each holds the key its next publish updates by. One `share.removeItem`
-    /// took out comes back when the restored project is from before the removal, and goes when
-    /// it is from after. Returns whether the restored project took a different list, which then
-    /// needs saving.
+    /// Restoring a project keeps the latest server state and dataset keys while restoring
+    /// local map bindings. Items removed by `share.removeItem` return only
+    /// when restoring a state before their removal. Returns whether the list needs saving.
     fn keep_shared_remote(&mut self, before: &Project) -> bool {
         let removed =
             |p: &Project, i: &cmd::sharing::SharedItem| i.remote.as_ref().is_some_and(|r| p.removed_shared_keys.contains(&r.dataset_key));
         let mut live: Vec<_> = before.shared.iter().filter(|i| i.remote.is_some() && !removed(&self.project, i)).cloned().collect();
+        // Copies share layer ids. A live binding survives only if it still names the same layer.
+        for item in &mut live {
+            let Some(r) = item.remote.as_mut() else { continue };
+            let Some(id) = r.layer_id else { continue };
+            let owner = |p: &Project, name: &str| {
+                let map = p.maps.iter().find(|m| m.name == name)?;
+                Some(crate::policy::LayerKey::of(map, map.layer(id)?))
+            };
+            if !r.map.is_empty() && owner(before, &r.map) == owner(&self.project, &r.map) {
+                continue;
+            }
+            r.map.clear();
+            // Undo of a rename or removal can bring the original binding back.
+            if let Some(saved) = self.project.shared.iter().find(|i| i.id == item.id).and_then(|i| i.remote.as_ref())
+                && saved.dataset_key == r.dataset_key
+                && saved.layer_id == Some(id)
+                && let Some(restored) = owner(&self.project, &saved.map)
+                && owner(before, &saved.map) != Some(restored)
+            {
+                r.map.clone_from(&saved.map);
+            }
+        }
         let back: Vec<_> =
             self.project.shared.iter().filter(|i| removed(before, i) && !live.iter().any(|l| l.id == i.id)).cloned().collect();
         live.extend(back);
@@ -6166,6 +6230,12 @@ impl Session {
             self.last_camera = None;
             self.history_projection = code;
         }
+    }
+
+    /// Saved model revisions reachable through project Undo or Redo. The
+    /// Designer uses these to retire old confirmations when history is pruned.
+    pub fn model_history_revisions<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u64> + 'a {
+        self.undo.iter().chain(&self.redo).map(move |step| step.0.model_revision(name))
     }
 
     /// How many changes can be undone.
@@ -6451,6 +6521,47 @@ impl Session {
         }
         let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
         named.or_else(|| self.packages_folder.clone()).or_else(rustgis_data::dirs::packages_dir)
+    }
+
+    /// Sets the folder the package added by the path `package` is unpacked in, chosen by the user
+    /// (Ask Where to Unpack Packages); `None` for the folder every other package goes to
+    /// ([`Session::packages_folder`]). The caller sets it to ask for one add, and clears it after:
+    /// the add's read takes the folder when it is asked for, so a later choice doesn't move it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_package_folder_for(&mut self, package: &str, folder: Option<std::path::PathBuf>) {
+        let key = self.package_key(package);
+        match folder {
+            Some(folder) => self.packages_chosen.insert(key, folder),
+            None => self.packages_chosen.remove(&key),
+        };
+    }
+
+    /// `package` as `layer.addData` reads it now: a relative one from the project's folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn package_key(&self, package: &str) -> String {
+        let params = serde_json::json!({"path": package});
+        self.command_paths("layer.addData", &params)["path"].as_str().unwrap_or(package).to_string()
+    }
+
+    /// The folder set for `package` ([`Session::set_package_folder_for`]), for an add that waits
+    /// before it is asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn package_folder_chosen(&self, package: &str) -> Option<std::path::PathBuf> {
+        self.packages_chosen.get(&self.package_key(package)).cloned()
+    }
+
+    /// Where the package added by the path `package` is unpacked: `RUSTGIS_PACKAGES_DIR`, else the
+    /// folder chosen for it ([`Session::set_package_folder_for`]), else
+    /// [`Session::packages_folder`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn packages_folder_for(&self, package: &str) -> Option<std::path::PathBuf> {
+        // A test's own folders, whatever this computer's `RUSTGIS_PACKAGES_DIR` names.
+        #[cfg(test)]
+        if let Some(own) = self.package_folder_chosen(package).or_else(|| self.packages_folder.clone()) {
+            return Some(own);
+        }
+        let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        named.or_else(|| self.package_folder_chosen(package)).or_else(|| self.packages_folder())
     }
 
     /// Says the folders left from unpacking ArcGIS packages that couldn't be removed by any

@@ -195,7 +195,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf or GeoParquet 2.0, or GeoJSON or GeoParquet 1.1 for heights alone."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -212,8 +212,8 @@ loss_codes! {
     DroppedVerticalCrs => (
         "dropped.vertical-crs",
         Dropped,
-        "A coordinate system gives a vertical system for heights that RustGIS does not keep, so heights are read as they are, without it.",
-        "Nothing changes in x and y. Where heights matter, note the vertical system the file names, and compare heights only with data in the same one."
+        "A vertical system for heights is not kept: one a coordinate system gives, so heights are read as they are, without it, or a layer's own, which an exported file does not say.",
+        "Nothing changes in x and y. Where heights matter, note the vertical system the message names, and compare heights only with data in the same one."
     ),
     ChangedStaleSidecar => (
         "changed.stale-sidecar",
@@ -398,8 +398,8 @@ loss_codes! {
     DroppedLegendDetail => (
         "dropped.legend-detail",
         Dropped,
-        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code or a text a file gives a class is kept but not drawn, and a title takes the classLabels text's place.",
-        "List the sizes one under another (`sizes`: `rows`); clear the class's details (`null` or `{}`) before putting a code or shortened text (at most 200 characters) in its title; take off either the classLabels text or the title.",
+        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code is written only in a patch that is a box with room for it, a text a file gives a class is kept but not drawn, and a title takes the classLabels text's place.",
+        "List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; put a shortened text (at most 200 characters) in the class's title; take off either the classLabels text or the title.",
     ),
     DroppedLabelMove => (
         "dropped.label-move",
@@ -512,7 +512,7 @@ loss_codes! {
     DroppedDisplayFilter => (
         "dropped.display-filter",
         Dropped,
-        "Display filters that could not be read on a layer's reloaded fields were removed.",
+        "Display filters that could not be read on a layer's reloaded fields were removed, or, after a cut-short answer, kept but not applied.",
         "Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.",
     ),
     DroppedExclusion => (
@@ -568,6 +568,12 @@ loss_codes! {
         Changed,
         "A number or time was rounded to what the format or the field holds.",
         "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field)."
+    ),
+    ChangedDateType => (
+        "changed.date-type",
+        Changed,
+        "A date was changed to a date and time at midnight UTC, because the format it was sent in has no type for dates.",
+        "Use only the day of these values where the data is read, or make the field a date there.",
     ),
     ChangedGridStep => (
         "changed.grid-step",
@@ -863,6 +869,12 @@ loss_codes! {
         "An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.",
         "Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them."
     ),
+    DroppedTimeZone => (
+        "dropped.time-zone",
+        Dropped,
+        "The time zone set on a date-time field was left out of a file, copy or shared item, which holds the clock times as written: a program that reads them as UTC takes them for other moments.",
+        "Tell whoever uses the file which time zone its times are in, or share a project, which keeps the setting. An export to PostGIS writes the moments themselves."
+    ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",
         Approximated,
@@ -944,7 +956,7 @@ loss_codes! {
     AssumedNoQuery => (
         "assumed.no-query",
         Assumed,
-        "A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query; other operations ignore it for that operation.",
+        "A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query, unless the service cut its answer short: the query is then kept, as its field may be in what was left out, and isn't applied. Other operations ignore it for that operation.",
         "Fix or clear the layer's definition query (Data › Definition Query)."
     ),
     AssumedTimeZone => (
@@ -952,6 +964,12 @@ loss_codes! {
         Assumed,
         "The computer's time zone could not be read, so {date} and {time} printed the time in UTC.",
         "Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again."
+    ),
+    AssumedClockTime => (
+        "assumed.clock-time",
+        Assumed,
+        "A date-time field with a time zone set holds clock times that aren't one moment there: skipped when clocks go forward, taken as the later moment, or shown twice when they go back, taken as the earlier one. Or layers merged into one set different time zones on the same field, which then has none, so its clock times are taken as UTC.",
+        "Check those times where the hour matters: write them with their offset from UTC (2026-11-01T01:30:00-06:00) so the intended moment is kept (PostGIS stores timestamptz values in UTC without keeping the original offset), or correct them. For merged layers whose values were recorded in the same zone, set that time zone on the field in each first; if the layers hold values from different local zones, write explicit UTC offsets before merging."
     ),
     AssumedColourDepth => (
         "assumed.colour-depth",

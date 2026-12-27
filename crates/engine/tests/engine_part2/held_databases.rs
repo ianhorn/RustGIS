@@ -21,6 +21,149 @@ fn test_postgis_url() -> Option<String> {
     Some(url.strip_prefix("postgres:").filter(|r| !r.starts_with("//")).unwrap_or(&url).to_string())
 }
 
+/// Date-times without a zone go into a `timestamptz` column as the moment their field's time zone
+/// makes them, by the server's own reckoning; with none set they go in as UTC, and that notice
+/// offers to set one. A `timestamp` column holds them as written either way (#1994).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_time_zone_live() {
+    /// Drops the test's tables, however the test ends.
+    struct Cleanup(String, String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(mut c) = postgres::Client::connect(&self.0, postgres::NoTls) {
+                let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS public.{0}; DROP TABLE IF EXISTS public.{0}_out", self.1));
+            }
+        }
+    }
+    let Some(url) = test_postgis_url() else { return };
+    let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let table = format!("rustgis_zone_test_{}", std::process::id());
+    let _cleanup = Cleanup(url.clone(), table.clone());
+    db.batch_execute(&format!(
+        "CREATE TABLE public.{table} (id int PRIMARY KEY, seen timestamptz, wall timestamp, short timestamptz(0), geom geometry(Point, 4326));
+         INSERT INTO public.{table} SELECT n, '2020-01-01Z', '2020-01-01', NULL, ST_SetSRID(ST_MakePoint(n, n), 4326) FROM generate_series(1, 4) n;"
+    ))
+    .unwrap();
+    let mut held = |sql: &str| -> Vec<String> { db.query(sql, &[]).unwrap().iter().map(|r| r.get(0)).collect() };
+    let as_utc = |table: &str, column: &str| {
+        format!("SELECT to_char({column} AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') FROM public.{table} ORDER BY id")
+    };
+
+    let mut s = crate::common::new_session(Project::default());
+    s.run("pg.connect", &json!({"connection": url})).unwrap();
+    let r = s.run("pg.addLayer", &json!({"table": format!("public.{table}"), "name": "T"})).unwrap();
+    let id = r["layers"][0].as_u64().unwrap() as u32;
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    let edit = |s: &mut Session, times: [&str; 4]| {
+        for (key, time) in (1u64..).zip(times) {
+            let row = s.map().layer(id).unwrap().dataset.features.iter().position(|f| f.id == key).unwrap();
+            for field in ["seen", "wall"] {
+                s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": field, "value": time})).unwrap();
+            }
+        }
+    };
+    let texts = |s: &Session, mark: u64| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+
+    // None set: UTC, said, and the notice knows which field a time zone would settle.
+    edit(&mut s, ["2026-01-05T14:30:00", "2026-07-05T14:30:00", "2026-01-05T14:30:00Z", "2026-01-05T14:30:00"]);
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(held(&as_utc(&table, "seen")), ["2026-01-05 14:30", "2026-07-05 14:30", "2026-01-05 14:30", "2026-01-05 14:30"]);
+    let instance = s.map().layer(id).unwrap().instance_id();
+    let offered: Vec<_> =
+        s.notices_since(mark).iter().filter_map(|n| n.unzoned().map(|(l, f)| (l, f.to_string(), n.text.clone()))).collect();
+    assert_eq!(offered.len(), 1, "{:?}", texts(&s, mark));
+    assert_eq!((offered[0].0, offered[0].1.as_str()), (instance, "seen"));
+    assert!(
+        offered[0].2.contains("3 date-times") && offered[0].2.contains("saved as UTC") && offered[0].2.contains("'seen'"),
+        "{}",
+        offered[0].2
+    );
+
+    // The layer holds the moments saved: a zone set now doesn't move them when the row is saved again.
+    s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "seen", "zone": "Asia/Tokyo"})).unwrap();
+    for row in 0..4 {
+        s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "wall", "value": "2026-01-08T00:00:00"})).unwrap();
+    }
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(held(&as_utc(&table, "seen")), ["2026-01-05 14:30", "2026-07-05 14:30", "2026-01-05 14:30", "2026-01-05 14:30"]);
+
+    // Chicago's: six hours behind in January, five in July; one with a zone of its own stays, and
+    // the server agrees on which moment a repeated hour is.
+    s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "seen", "zone": "America/Chicago"})).unwrap();
+    edit(&mut s, ["2026-01-05T14:31:00", "2026-07-05T14:31:00", "2026-01-05T14:31:00Z", "2026-11-01T01:30:00"]);
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    let want = ["2026-01-05 20:31", "2026-07-05 19:31", "2026-01-05 14:31", "2026-11-01 06:30"];
+    assert_eq!(held(&as_utc(&table, "seen")), want);
+    let said = texts(&s, mark);
+    assert!(said.iter().any(|t| t.contains("America/Chicago time")), "{said:?}");
+    assert!(said.iter().any(|t| t.contains("happen") && t.contains("twice")), "{said:?}");
+    assert!(!said.iter().any(|t| t.contains("as UTC")), "{said:?}");
+    assert!(s.notices_since(mark).iter().all(|n| n.unzoned().is_none()));
+    let wall = format!("SELECT to_char(wall, 'YYYY-MM-DD HH24:MI') FROM public.{table} ORDER BY id");
+    assert_eq!(held(&wall), ["2026-01-05 14:31", "2026-07-05 14:31", "2026-01-05 14:31", "2026-11-01 01:30"]);
+
+    // The layer holds the moments saved, so another zone set, or none, moves none of them when an
+    // edit elsewhere in the row is saved, and nothing is said of them again.
+    let row = s.map().layer(id).unwrap().dataset.features.iter().position(|f| f.id == 1).unwrap();
+    let seen = s.map().layer(id).unwrap().dataset.fields.iter().position(|f| f.name == "seen").unwrap();
+    assert_eq!(s.map().layer(id).unwrap().dataset.value(row, seen).to_string(), "2026-01-05T20:31:00Z");
+    for (zone, wall) in [
+        (json!("Asia/Tokyo"), "2026-01-06T00:00:00"),
+        (json!(null), "2026-01-07T00:00:00"),
+        (json!("America/Chicago"), "2026-01-05T14:31:00"),
+    ] {
+        s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "seen", "zone": zone})).unwrap();
+        s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "wall", "value": wall})).unwrap();
+        let mark = s.notice_mark();
+        s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+        assert_eq!(held(&as_utc(&table, "seen")), want, "{zone}");
+        assert!(!texts(&s, mark).iter().any(|t| t.contains("'seen'")), "{:?}", texts(&s, mark));
+    }
+
+    // A column of whole seconds rounds: the layer holds what it does. A copy of a row, with that
+    // row's id, takes its own moment and leaves the row's alone.
+    s.run("edit.fieldTimeZone", &json!({"layer": "T", "field": "short", "zone": "America/Chicago"})).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "short", "value": "2026-01-05T14:30:00.600"})).unwrap();
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    let ds = |s: &Session| s.map().layer(id).unwrap().dataset.clone();
+    let short = ds(&s).fields.iter().position(|f| f.name == "short").unwrap();
+    assert_eq!(ds(&s).value(row, short).to_string(), "2026-01-05T20:30:01Z");
+    // The end of 9999 in Chicago is in 10000 in UTC, which can't be read back: nothing is saved.
+    s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "short", "value": "9999-12-31T23:59:59"})).unwrap();
+    let refused = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap_err();
+    assert!(refused.contains("'short'") && refused.contains("America/Chicago") && refused.contains("Nothing was saved"), "{refused}");
+    assert_eq!(held(&format!("SELECT short::text FROM public.{table} WHERE id = 1")), ["2026-01-05 20:30:01+00"]);
+    s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "short", "value": "2026-01-05T20:30:01Z"})).unwrap();
+    let mut copy = ds(&s).features.row(row).unwrap().to_feature();
+    let key = ds(&s).fields.iter().position(|f| f.name == "id").unwrap();
+    copy.attrs[key] = rustgis_data::Value::Int(9);
+    copy.attrs[short] = rustgis_data::Value::parse("2026-01-05T08:00:00", rustgis_data::FieldType::DateTime);
+    s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(copy);
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(ds(&s).value(row, short).to_string(), "2026-01-05T20:30:01Z");
+    assert_eq!(ds(&s).value(ds(&s).features.len() - 1, short).to_string(), "2026-01-05T14:00:00Z");
+    assert!(ds(&s).features.iter().any(|f| f.id == 9));
+    s.map_mut().layer_mut(id).unwrap().dataset.features.retain_rows(|f| f.id() != 9);
+    s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+
+    // Discarded edits keep the zone, and the name a column is shown by.
+    s.run("edit.fieldAlias", &json!({"layer": "T", "field": "seen", "alias": "First seen"})).unwrap();
+    s.run("pg.discardEdits", &json!({"layer": "T"})).unwrap();
+    let seen = s.map().layer(id).unwrap().dataset.fields.iter().find(|f| f.name == "seen").unwrap();
+    assert_eq!((seen.zone, seen.alias.as_deref()), (rustgis_data::Zone::find("America/Chicago"), Some("First seen")));
+
+    // A new table's column holds the same moments.
+    s.run("pg.exportLayer", &json!({"layer": "T", "table": format!("{table}_out")})).unwrap();
+    let kind =
+        held(&format!("SELECT data_type::text FROM information_schema.columns WHERE table_name = '{table}_out' AND column_name = 'seen'"));
+    assert_eq!(kind, ["timestamp with time zone"]);
+    assert_eq!(held(&as_utc(&format!("{table}_out"), "seen")), want);
+}
+
 /// A table in LV95 is loaded for editing held in LV95, with the table's coordinates exactly; an
 /// attribute edit leaves its geometry as it was, to the bit, and a feature added lands in LV95
 /// where `cs2cs` puts it. A layer held in longitude/latitude, as a project saved by an older
@@ -442,13 +585,12 @@ impl Drop for ExportDb {
 
 /// What opening a table loses is said when it is loaded for editing and when its rows are read
 /// again: the system assumed when none is given, a shift its `crs` gives that isn't applied, the rows
-/// in another system than the first, and the Z values of the rows loaded, not of those the
-/// condition leaves out (#5426).
+/// in another system than the first (#5426). Heights are kept, so nothing is said of them (#726).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
 fn postgis_add_layer_says_what_opening_lost_live() {
-    use rustgis_data::loss::LossCode::{self, ApproximatedTransformation, AssumedCrs, DroppedFeature, DroppedZm};
+    use rustgis_data::loss::LossCode::{self, ApproximatedTransformation, AssumedCrs, DroppedFeature};
     let bound = r#"BOUNDCRS[SOURCECRS[PROJCRS["ED50 / UTM zone 31N",BASEGEOGCRS["ED50",DATUM["European Datum 1950",ELLIPSOID["International 1924",6378388,297]]],CONVERSION["UTM zone 31N",METHOD["Transverse Mercator"],PARAMETER["Latitude of natural origin",0],PARAMETER["Longitude of natural origin",3],PARAMETER["Scale factor at natural origin",0.9996],PARAMETER["False easting",500000],PARAMETER["False northing",0]],CS[Cartesian,2],AXIS["easting",east],AXIS["northing",north],LENGTHUNIT["metre",1],ID["EPSG",23031]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["latitude",north],AXIS["longitude",east],ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["ED50 to WGS 84 (NTv2)",METHOD["NTv2"],PARAMETERFILE["Latitude and longitude difference file","SPED2ETV2.gsb"]]]"#;
     let shifted = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#;
     let Some(mut live) = ExportDb::open(&["notes_flat", "notes_z", "notes_mixed"]) else { return };
@@ -471,7 +613,7 @@ fn postgis_add_layer_says_what_opening_lost_live() {
         ("Grid", json!({"table": flat, "crs": bound}), &[ApproximatedTransformation]),
         ("Shift", json!({"table": flat, "crs": shifted}), &[ApproximatedTransformation]),
         ("Code", json!({"table": flat, "crs": "EPSG:23031"}), &[]),
-        ("Heights", json!({"table": z}), &[DroppedZm]),
+        ("Heights", json!({"table": z}), &[]),
         ("Flat row", json!({"table": z, "where": "id = 2"}), &[]),
         ("Mixed", json!({"table": mixed}), &[DroppedFeature]),
         ("One other", json!({"table": mixed, "where": "id < 3"}), &[DroppedFeature]),
@@ -486,9 +628,6 @@ fn postgis_add_layer_says_what_opening_lost_live() {
             s.run(command, &params).unwrap();
             let said = s.notices_since(mark);
             assert_eq!(said.iter().filter_map(|n| n.loss()).collect::<Vec<_>>(), lost, "{command} {name}: {said:?}");
-            if name == "Heights" {
-                assert!(said.iter().any(|n| n.text.starts_with("Heights: 1 feature had Z or M values")), "{said:?}");
-            }
             let left_out = match name {
                 "Mixed" => Some("2 rows in one other than EPSG:4326 are left out"),
                 "One other" => Some("1 row in one other than EPSG:4326 is left out"),
@@ -499,20 +638,66 @@ fn postgis_add_layer_says_what_opening_lost_live() {
             assert_eq!(others.len(), usize::from(left_out.is_some()), "{command} {name}: {said:?}");
             assert!(left_out.is_none_or(|text| others.iter().all(|n| n.text.ends_with(&format!(": {text}")))), "{others:?}");
             let layer = s.map().layers.iter().find(|l| l.name == name).unwrap();
-            assert_eq!(layer.dataset.zm_dropped, lost == [DroppedZm], "{command} {name}");
+            assert!(!layer.dataset.zm_dropped, "{command} {name}");
+            // The table's SRID gives no vertical system.
+            let block = (name == "Heights").then(rustgis_data::crs_block::CrsBlock::unknown);
+            assert_eq!(layer.dataset.crs_block, block, "{command} {name}");
+            let heights: Vec<_> = layer.dataset.features.rows().map(|row| row.zm().and_then(|zm| zm.z()).map(<[f64]>::to_vec)).collect();
+            assert!(heights.iter().skip(1).all(Option::is_none), "{command} {name}: {heights:?}");
+            assert_eq!(heights.first().cloned().flatten(), (name == "Heights").then(|| vec![7.0]), "{command} {name}");
         }
     }
     // A layer whose name is taken is said by the name it gets.
     let mark = s.notice_mark();
-    s.run("pg.addLayer", &json!({"table": z, "name": "Heights"})).unwrap();
+    s.run("pg.addLayer", &json!({"table": mixed, "name": "Mixed"})).unwrap();
     let said = s.notices_since(mark);
-    assert!(said.iter().any(|n| n.text.starts_with("Heights (2): 1 feature had Z or M values")), "{said:?}");
-    assert!(!said.iter().any(|n| n.text.starts_with("Heights: ")), "{said:?}");
+    assert!(said.iter().any(|n| n.text.starts_with("Mixed (2): ") && n.loss() == Some(DroppedFeature)), "{said:?}");
+    assert!(!said.iter().any(|n| n.text.starts_with("Mixed: ")), "{said:?}");
     // Add From Database reads its `crs` the same way.
     let mark = s.notice_mark();
     s.run("layer.addDatabase", &json!({"database": live.url, "layer": flat, "crs": shifted})).unwrap();
     let said = s.notices_since(mark);
     assert!(said.iter().any(|n| n.loss() == Some(ApproximatedTransformation)), "{said:?}");
+}
+
+/// A save that leaves a row's heights in the table, though the layer has none, says so and counts it.
+/// Loaded again after the table's SRID changed, a layer takes the new one's vertical system (#726).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_heights_kept_and_loaded_again_live() {
+    use rustgis_data::crs_block::CrsBlock;
+    let Some(mut live) = ExportDb::open(&["zm_kept", "zm_again"]) else { return };
+    let [kept, again] = [0, 1].map(|i| format!("public.{}", live.tables[i]));
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {kept} (id int PRIMARY KEY, geom geometry(PointZ, 4326));
+             INSERT INTO {kept} VALUES (1, ST_SetSRID(ST_MakePoint(1, 2, 7), 4326));
+             CREATE TABLE {again} (id int PRIMARY KEY, geom geometry(PointZ, 7415));
+             INSERT INTO {again} VALUES (1, ST_SetSRID(ST_MakePoint(155000, 463000, 7), 7415));"
+        ))
+        .unwrap();
+    let mut s = live.session();
+    s.map_mut().editing.settings.enabled = true;
+    s.run("pg.addLayer", &json!({"table": kept, "name": "Kept"})).unwrap();
+    for (point, said) in [(json!([1, 2]), 1), (json!([1, 2, 9]), 0)] {
+        s.run("edit.setGeometry", &json!({"layer": "Kept", "row": 0, "geometry": {"type": "Point", "coordinates": point}})).unwrap();
+        let mark = s.notice_mark();
+        s.run("pg.saveEdits", &json!({"layer": "Kept"})).unwrap();
+        let notices = s.notices_since(mark);
+        assert_eq!(notices.iter().filter(|n| n.text.contains("1 feature(s) without heights")).count(), said, "{notices:?}");
+        let stored: String = live.db.query_one(format!("SELECT ST_AsText(geom) FROM {kept}").as_str(), &[]).unwrap().get(0);
+        assert_eq!(stored, if said == 1 { "POINT Z (1 2 7)" } else { "POINT Z (1 2 9)" });
+    }
+
+    s.run("pg.addLayer", &json!({"table": again, "name": "Again"})).unwrap();
+    let block = |s: &Session| s.map().layers.iter().find(|l| l.name == "Again").unwrap().dataset.crs_block.clone();
+    assert_eq!(block(&s), CrsBlock::of_epsg(7415));
+    live.db
+        .batch_execute(&format!("ALTER TABLE {again} ALTER COLUMN geom TYPE geometry(PointZ, 28992) USING ST_SetSRID(geom, 28992)"))
+        .unwrap();
+    s.run("pg.discardEdits", &json!({"layer": "Again"})).unwrap();
+    assert_eq!(block(&s), Some(CrsBlock::unknown()));
 }
 
 /// A layer `name` of `rows` squares, each with a text value for `field`, added to `s`.
@@ -699,9 +884,11 @@ fn postgis_export_layer_filters_and_guards_mid_flight_loads_live() {
     let mut s = live.session();
     squares(&mut s, "Squares", "name", &["a", "b", "c"]);
     s.run("layer.definitionQuery", &json!({"layer": "Squares", "where": "n >= 10"})).unwrap();
-    // Each has heights, which the table has no place for: said of those exported.
+    // Each has heights, which the table keeps, but not their vertical system, which its SRID doesn't give.
     let id = s.map().layers.iter().find(|l| l.name == "Squares").unwrap().id;
-    let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+    let dataset = &mut s.map_mut().layer_mut(id).unwrap().dataset;
+    dataset.crs_block = rustgis_data::crs_block::CrsBlock::of_epsg(5709);
+    let features = &mut dataset.features;
     for row in 0..features.len() {
         let geometry = features.geometry(row).unwrap().clone();
         let zm = rustgis_data::Zm::new(Some(vec![5.0; geometry.coord_count()]), None).unwrap();
@@ -711,8 +898,12 @@ fn postgis_export_layer_filters_and_guards_mid_flight_loads_live() {
     let r = s.run("pg.exportLayer", &json!({"layer": "Squares", "table": table})).unwrap();
     assert_eq!(r["features"].as_u64(), Some(2), "{r}");
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("Z or M values")).map(|n| n.text.clone()).collect();
-    assert!(matches!(&said[..], [text] if text.contains("2 feature(s) of Squares")), "{said:?}");
+    assert!(said.is_empty(), "{said:?}");
+    let said: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedVerticalCrs)).collect();
+    assert!(matches!(&said[..], [note] if note.text.contains("'NAP height'")), "{said:?}");
     assert_eq!(live.count(&table), 2);
+    let tall = format!("SELECT count(*) FROM public.\"{table}\" WHERE ST_ZMin(geom) = 5 AND ST_ZMax(geom) = 5");
+    assert_eq!(live.db.query_one(tall.as_str(), &[]).unwrap().get::<_, i64>(0), 2);
 
     // Prepare a background `replace: true` export while no layer reads the table yet, then load
     // the target table into the session before running the worker: the worker re-checks active

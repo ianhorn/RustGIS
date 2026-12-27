@@ -36,9 +36,9 @@ A polygon ring was left out. Rings that could not be read, or that have no area,
 
 A layer's source said its polygons lie on the left of their rings, and the file written doesn't keep that. A ring that goes around a pole without being cut at 180 degrees is read back as its smaller side, which may not be the side meant.
 
-**Where you see it:** exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole; Merge where only some of its inputs say so; Copy, whose GeoJSON text doesn't say it; and Paste of features copied in this session into a layer that doesn't say what their source does (pasting GeoJSON text from elsewhere says nothing, as the text declares no side). Each counts only the rings that would be read as another side. A plugin tool given such a layer as GeoJSON, which doesn't say the side, and a plugin reading it with `host.features` are counted the same way.
+**Where you see it:** running a GeoLibre tool on a layer whose source says so, which is given GeoJSON; exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole; Merge where only some of its inputs say so; Copy, whose GeoJSON text doesn't say it; and Paste of features copied in this session into a layer that doesn't say what their source does (pasting GeoJSON text from elsewhere says nothing, as the text declares no side). Each counts only the rings that would be read as another side. A plugin tool given such a layer as GeoJSON, which doesn't say the side, and a plugin reading it with `host.features` are counted the same way.
 
-**What to do:** Cut such rings at 180 degrees and close them along the pole on the side meant before exporting, or save the project, which keeps it.
+**What to do:** Cut such rings at 180 degrees and close them along the pole on the side meant before exporting, or save the project, which keeps it. For a GeoLibre tool, cut them in the layer before running it: the tool is given GeoJSON, whatever the project keeps.
 
 ### `dropped.extra-attributes` { #dropped.extra-attributes }
 
@@ -140,7 +140,7 @@ Tiles of a raster mosaic overlap and hold different values there. The mosaic sho
 
 Cells of a raster were left without a value in a result because they lie outside another raster the result combines them with, so there was nothing to combine them with there.
 
-**Where you see it:** Change Detection (`raster.change`), for cells of the first raster (`before`) that lie outside the second (`after`), or whose centre has no longitude and latitude to place it on the second. The notice gives their count. Cells where the second raster has no value inside its own extent are not counted: they have no value to compare there.
+**Where you see it:** Change Detection (`raster.change`), for cells of the first raster (`before`) that lie outside the second (`after`), or whose centre has no longitude and latitude to place it on the second. The notice gives their count. Cells where the second raster has no value inside its own extent are not counted: they have no value to compare there. Band Math (`raster.function` and `raster.functionChain` with `bandMath`) counts the cells the result leaves without a value that lie outside a raster resampled onto `layer`'s grid, where `layer` has a value in every band the expression reads; the notice gives their count and names the resampled rasters. An expression can leave some of them empty for another reason too, such as dividing by zero.
 
 **What to do:** Use a second raster that covers the first one, or clip the first raster to the area both cover before running the command, so the empty cells are not mistaken for a result of no change.
 
@@ -156,9 +156,9 @@ A calculation gave no result for some rows, or for some points along a line over
 
 Z (height) or M (measure) values were not kept.
 
-**Where you see it:** reading KML, CSV, WKT or DXF, GeoJSON or TopoJSON positions with more numbers than a height, the irregular lines of LandXML, infinite values in a GeoPackage, FlatGeobuf or GeoParquet, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, FlatGeobuf or GeoParquet 2.0 holds both, GeoJSON and GeoParquet 1.1 heights only); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, Merge, Split, Explode, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
+**Where you see it:** reading KML, CSV, WKT or DXF, GeoJSON or TopoJSON positions with more numbers than a height, the irregular lines of LandXML, infinite values in a GeoPackage, FlatGeobuf, GeoParquet or PostGIS table, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, FlatGeobuf, GeoParquet 2.0 or PostGIS table holds both, GeoJSON and GeoParquet 1.1 heights only); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, Merge, Split, Explode, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
 
-**What to do:** Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf or GeoParquet 2.0, or GeoJSON or GeoParquet 1.1 for heights alone.
+**What to do:** Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone.
 
 ### `dropped.unreadable-z` { #dropped.unreadable-z }
 
@@ -180,11 +180,11 @@ A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: 
 
 ### `dropped.vertical-crs` { #dropped.vertical-crs }
 
-A coordinate system gives a vertical system for heights that RustGIS does not keep, so heights are read as they are, without it.
+A vertical system for heights is not kept: one a coordinate system gives, so heights are read as they are, without it, or a layer's own, which an exported file does not say.
 
-**Where you see it:** reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, without a compound system around the two, or a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), which is read as its horizontal part (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
+**Where you see it:** exporting a layer whose heights are in a known vertical system to GeoJSON, whose heights are above the WGS 84 ellipsoid, to a PostGIS table, whose SRID gives the horizontal system alone, or to a GeoPackage, FlatGeobuf or GeoParquet in a coordinate system it can't be written beside, such as a local one (otherwise these three are written with it, and GeoParquet refuses a horizontal system with no EPSG code); exporting heights to a coordinate system that names another vertical system than theirs, such as `EPSG:7415`, since they are written as they are, not converted; reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, or in a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), into a layer that keeps no heights, a raster, or when it is not one EPSG has (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
 
-**What to do:** Nothing changes in x and y. Where heights matter, note the vertical system the file names, and compare heights only with data in the same one.
+**What to do:** Nothing changes in x and y. Where heights matter, note the vertical system the message names, and compare heights only with data in the same one.
 
 ### `dropped.epoch` { #dropped.epoch }
 
@@ -569,11 +569,11 @@ hidden classes on the legend again.
 
 ### `dropped.legend-detail` { #dropped.legend-detail }
 
-A legend left out a code, title or text it gives a class (`classDetails`), or a `classLabels` text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code or a text a file gives a class is kept but not drawn, and a title takes the `classLabels` text's place.
+A legend left out a code, title or text it gives a class (`classDetails`), or a `classLabels` text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code is written only in a patch that is a box with room for it, a text a file gives a class is kept but not drawn, and a title takes the `classLabels` text's place.
 
-**Where you see it:** exporting or drawing a layout whose legend gives such classes a title, code, text or a `classLabels` text alongside a title, or opening one with a code or a text. The notice counts the classes, or the legends on opening.
+**Where you see it:** exporting or drawing a layout whose legend gives such classes a title, code, text or a `classLabels` text alongside a title, or opening one with a text. The notice counts the classes, or the legends on opening.
 
-**What to do:** List the sizes one under another (`sizes`: `rows`); clear the class's details (`null` or `{}`) before putting a code or shortened text (at most 200 characters) in its title; take off either the classLabels text or the title.
+**What to do:** List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; put a shortened text (at most 200 characters) in the class's title; take off either the classLabels text or the title.
 
 ### `dropped.label-move` { #dropped.label-move }
 
@@ -623,7 +623,7 @@ A label class's priority, which orders its labels where they compete, was remove
 
 Labels were locked while a labelled layer was still loading, had failed to read or was drawn as a sample, so features whose rows are drawn afterwards have no label while the lock holds.
 
-**Where you see it:** taking Labeling > Lock while a labelled layer read for the view is still loading, failed to read or is drawn as a sample.
+**Where you see it:** taking Labeling > Lock while a labelled layer read for the view is still loading, failed to read or is drawn as a sample, and opening a project with Lock on when such rows don't arrive in a few seconds.
 
 **What to do:** Turn Lock off and on once the layer is drawn in full: loaded, or zoomed in past a sample. A layer that couldn't be read needs the view moved or its source fixed first.
 
@@ -720,6 +720,14 @@ text that is read.
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
 
+### `dropped.time-zone` { #dropped.time-zone }
+
+The time zone set on a date-time field was left out of a file, copy or shared item, which holds the clock times as written: a program that reads them as UTC takes them for other moments.
+
+**Where you see it:** exporting, sharing or copying a layer or table whose field has a [time zone](analysis.md#time-zones) set, to anything but a PostGIS `timestamptz` column; Publish to Source; and saving edits to a GeoPackage or to a PostGIS `timestamp` column, which has no time zone.
+
+**What to do:** Tell whoever uses the file which time zone its times are in, or share a project, which keeps the setting. An export to PostGIS writes the moments themselves.
+
 ### `dropped.relief-tiles` { #dropped.relief-tiles }
 
 Elevation tiles of a hillshade or color-relief layer couldn't be read (a server error, a timeout or a tile that isn't heights), so the ground they cover was drawn flat, without shading or color.
@@ -762,9 +770,9 @@ Elevation tiles that were asked for couldn't be read or were not heights, or hel
 
 ### `dropped.display-filter` { #dropped.display-filter }
 
-Display filters that could not be read on a layer's reloaded fields were removed.
+Display filters that could not be read on a layer's reloaded fields were removed, or, after a cut-short answer, kept but not applied.
 
-**Where you see it:** refreshing a service layer (`service.refresh`), when one or more of a layer's display filters name a field the reloaded service no longer has or fail to parse. Readable display filters on the same layer are kept.
+**Where you see it:** refreshing a service layer (`service.refresh`), when one or more of a layer's display filters name a field the reloaded service no longer has or fail to parse. Readable display filters on the same layer are kept. When the service cut its answer short, the unreadable ones are kept and aren't applied, as their fields may be in what was left out.
 
 **What to do:** Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.
 
@@ -871,6 +879,14 @@ A number or time was rounded to what the format or the field holds.
 **Where you see it:** exporting to Shapefile or GeoPackage; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32; a tool or raster function that reads a raster file read in place again from its file, whose values were rounded to 32-bit floats as they were read.
 
 **What to do:** Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field).
+
+### `changed.date-type` { #changed.date-type }
+
+A date was changed to a date and time at midnight UTC, because the format it was sent in has no type for dates.
+
+**Where you see it:** publishing a layer with date fields to GeoLens as FlatGeobuf (Analyze and Publish).
+
+**What to do:** Use only the day of these values where the data is read, or make the field a date there.
 
 ### `changed.grid-step` { #changed.grid-step }
 
@@ -1340,7 +1356,7 @@ A DXF entity was placed using a fallback extrusion direction because the supplie
 
 ### `assumed.no-query` { #assumed.no-query }
 
-A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query; other operations ignore it for that operation.
+A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query, unless the service cut its answer short: the query is then kept, as its field may be in what was left out, and isn't applied. Other operations ignore it for that operation.
 
 **Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Polygons to Raster, Process (a raster clipped to a polygon layer), Validate Topology, Route, Neighborhood, Simulate Points, the AlphaEarth similarity's reference layer, refreshing a service layer (`service.refresh`) and discarding edits on a PostGIS layer (`pg.discardEdits`), when a layer's saved query names a field it no longer has or does not parse.
 
@@ -1353,6 +1369,14 @@ The computer's time zone could not be read, so `{date}` and `{time}` printed the
 **Where you see it:** a layout's texts and a map's graphics texts that hold `{date}` or `{time}`, when a layout or map is exported (PNG, PDF or SVG) or its page drawn: on Windows when the system can't give the time zone's rules, and on Linux when `TZ` names a zone the system doesn't have and none is set up (`/etc/localtime`), as in a bare container.
 
 **What to do:** Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again.
+
+### `assumed.clock-time` { #assumed.clock-time }
+
+A date-time field with a time zone set holds clock times that aren't one moment there: skipped when clocks go forward, taken as the later moment, or shown twice when they go back, taken as the earlier one. Or layers merged into one set different time zones on the same field, which then has none, so its clock times are taken as UTC.
+
+**Where you see it:** setting a field's time zone (`edit.fieldTimeZone`), saving edits or exporting a layer to a PostGIS `timestamptz` column, and the Merge tool.
+
+**What to do:** Check those times where the hour matters: write them with their offset from UTC (2026-11-01T01:30:00-06:00) so the intended moment is kept (PostGIS stores timestamptz values in UTC without keeping the original offset), or correct them. For merged layers whose values were recorded in the same zone, set that time zone on the field in each first; if the layers hold values from different local zones, write explicit UTC offsets before merging.
 
 ### `assumed.colour-depth` { #assumed.colour-depth }
 

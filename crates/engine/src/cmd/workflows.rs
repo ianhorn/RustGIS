@@ -77,6 +77,7 @@ pub fn commands() -> Vec<C> {
             let n = ps(p, "name").ok_or("name is required")?;
             let before = s.project.models.len();
             s.project.models.retain(|m| !m.name.eq_ignore_ascii_case(n));
+            s.project.model_revisions.retain(|(name, _)| !name.eq_ignore_ascii_case(n));
             s.trusted_models.remove(&n.to_ascii_lowercase());
             if s.project.models.len() == before { Err(format!("no model '{n}'")) } else { Ok(Value::Null) }
         }).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -1100,6 +1101,9 @@ struct Remaps {
     past_f32: Vec<(String, usize, bool)>,
     /// Each distinct raster resampled onto a primary grid in `bandMath`, grouped by source identity.
     resampled: Vec<ResampledEntry>,
+    /// Each `bandMath` that left cells without a value outside another raster it reads: the
+    /// primary raster's name, the others' and how many.
+    outside: Vec<(String, String, usize)>,
 }
 
 impl Remaps {
@@ -1175,6 +1179,15 @@ impl Remaps {
                 self.resampled.iter().map(|e| e.format(&target_label)).collect::<Vec<_>>().join("; ")
             )),
         };
+        let outside = self
+            .outside
+            .iter()
+            .map(|(primary, others, n)| {
+                let cells = if *n == 1 { "1 cell".to_string() } else { format!("{n} cells") };
+                format!("{primary}: {cells} outside {others} left without a value")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         Box::new(move |s, _| {
             for note in notes {
                 s.notify(note, false);
@@ -1188,6 +1201,9 @@ impl Remaps {
             }
             if let Some(note) = resampled {
                 s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResampled, note.into());
+            }
+            if !outside.is_empty() {
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedOutsideInput, outside.into());
             }
         })
     }
@@ -1971,6 +1987,7 @@ fn new_model(s: &mut Session, p: &Value) -> CmdResult {
     // Of the steps the model keeps.
     let unmade = unmade_at.iter().filter(|&&i| i < n).count();
     s.project.models.push(Model { name: name.clone(), steps, graph });
+    s.project.record_model_save(&name, &name);
     notify_graph_dropped(s, dropped);
     let kept = name.chars().count() - if i > 1 { format!(" {i}").chars().count() } else { 0 };
     // Said here, and in the result (`"cut"`), so a caller doesn't say it again.
@@ -2513,6 +2530,7 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
         Some(m) => *m = model,
         None => s.project.models.push(model),
     }
+    s.project.record_model_save(&name, &new_name);
     s.trusted_models.remove(&name.to_ascii_lowercase());
     notify_graph_dropped(s, dropped);
     Ok(json!({"model": new_name}))
@@ -2615,6 +2633,18 @@ fn run_step_list(s: &mut Session, model: &Model, ignored: &mut Vec<String>) -> C
     let mut ran = Vec::new();
     for (i, st) in model.steps.iter().enumerate() {
         let mut params = st.params.clone();
+        // Older steps can supply a single output reference as text. Its
+        // substituted layer name must stay one element even if it contains ';'.
+        if let Some(tool) = rustgis_analysis::resolve_published(&st.tool) {
+            for port in tool.spec().params {
+                if crate::model::port_kind(port.kind).is_some_and(|(_, many)| many)
+                    && let Some(value) = params.get_mut(port.name)
+                    && value.as_str().and_then(crate::model::step_reference).is_some()
+                {
+                    *value = Value::Array(vec![value.take()]);
+                }
+            }
+        }
         wire(&mut params, &outputs, i, 0)?;
         let before = s.project.gp_history.len();
         let r =
@@ -3029,7 +3059,32 @@ struct BandMathPlan {
 enum ExtraStorage {
     SameGrid { layer: String, read: Read, bands: Vec<usize> },
     SameGridStep { layer: String, raster: std::sync::Arc<Raster> },
-    Resampled { layer: String, bands: Vec<(usize, Vec<f32>)>, nodata: Option<f64> },
+    Resampled { layer: String, source: ExtraSource, bands: Vec<(usize, Vec<f32>)>, nodata: Option<f64> },
+}
+
+/// Records the cells `pixels`, a `bandMath` over `input`, leaves empty outside one of the rasters
+/// in `storage` that was resampled onto its grid (one on the same grid covers every cell).
+fn record_outside(
+    input: &Raster,
+    p: &Value,
+    pixels: &[f32],
+    plan: Option<&BandMathPlan>,
+    storage: &[ExtraStorage],
+    remaps: &mut Remaps,
+) -> Result<(), String> {
+    let (Some(plan), Some(expr)) = (plan, ps(p, "expression")) else { return Ok(()) };
+    let (mut names, mut others) = (Vec::<&str>::new(), Vec::<&Raster>::new());
+    for item in storage {
+        if let ExtraStorage::Resampled { layer, source, .. } = item {
+            names.push(layer);
+            others.push(source);
+        }
+    }
+    let n = rasterops::count_outside(input, expr, &collect_extra_bands(input, Some(plan), storage), pixels, &others)?;
+    if n > 0 {
+        remaps.outside.push((plan.primary_name.clone(), names.join(" or "), n));
+    }
+    Ok(())
 }
 
 /// Resolves a quoted `bandMath` raster name across raster layers only, refusing when two or more
@@ -3415,7 +3470,7 @@ fn load_band_math_extras(
         // source's no-data marker (one bilinear made) is a value.
         let nodata = None;
         remaps.record_resampled(source_id, layer_name.clone(), plan.primary_layer_id, &plan.primary_name, used.id());
-        storage.push(ExtraStorage::Resampled { layer: layer_name, bands: kept, nodata });
+        storage.push(ExtraStorage::Resampled { layer: layer_name, source, bands: kept, nodata });
     }
     Ok(storage)
 }
@@ -3443,7 +3498,7 @@ fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, stor
                     out.push(rasterops::ExtraBand { layer, band: 0, data: &band.data, nodata: raster.nodata });
                 }
             }
-            ExtraStorage::Resampled { layer, bands, nodata } => {
+            ExtraStorage::Resampled { layer, bands, nodata, .. } => {
                 for (b, data) in bands {
                     out.push(rasterops::ExtraBand { layer, band: *b, data, nodata: *nodata });
                 }
@@ -3555,6 +3610,7 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         };
         let extras = collect_extra_bands(&src_read, bm_plan.as_ref(), &storage);
         let pixels = apply_function(&src_read, &p, target_read.as_deref(), &extras, &mut remaps, None, None)?;
+        record_outside(&src_read, &p, &pixels, bm_plan.as_ref(), &storage, &mut remaps)?;
         // Only a resample takes another raster's grid.
         let raster = derive_function(target_read.as_deref().unwrap_or(&src_read), &name, &p, pixels)?;
         let made = made_then(raster, None, Some(remaps.then()))?;
@@ -3720,6 +3776,7 @@ impl BlockRemaps {
             emptied: self.emptied.flatten(),
             past_f32: self.past_f32,
             resampled: Vec::new(),
+            outside: Vec::new(),
         }
     }
 }
@@ -4348,6 +4405,8 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             };
             let extras = collect_extra_bands(input, st.bm_plan.as_ref(), &storage);
             let pixels = apply_function(input, &st.step, target.as_deref(), &extras, &mut remaps, None, None)
+                .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?;
+            record_outside(input, &st.step, &pixels, st.bm_plan.as_ref(), &storage, &mut remaps)
                 .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?;
             // Only a resample takes another raster's grid; otherwise the grid is the current one.
             let next = derive_function(target.as_deref().unwrap_or(input), &input.name, &st.step, pixels)?;
@@ -5535,14 +5594,20 @@ fn simulate_here(input: &SimulateInput) -> Result<Simulated, String> {
         if i & 1023 == 0 {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        match polygons.features.geometry(r) {
-            Some(g) => unusable += usize::from(matches!(g, Geometry::Polygon(_)) && !network::usable_polygon_extent(g.extent())),
-            None => unplaced += usize::from(l.dataset.features.geometry(r).is_some()),
+        match polygons.features.row(r).filter(|f| f.has_geometry()) {
+            Some(f) => {
+                unusable +=
+                    usize::from(f.kind() == Some(rustgis_data::GeometryType::Polygon) && !network::usable_polygon_extent(f.extent()))
+            }
+            None => unplaced += usize::from(l.dataset.features.has_geometry(r)),
         }
     }
     // Whether `random_points` makes points in row `r`: only in a polygon with an extent it can use.
     let takes_points = |r: usize| {
-        polygons.features.geometry(r).is_some_and(|g| matches!(g, Geometry::Polygon(_)) && network::usable_polygon_extent(g.extent()))
+        polygons
+            .features
+            .row(r)
+            .is_some_and(|f| f.kind() == Some(rustgis_data::GeometryType::Polygon) && network::usable_polygon_extent(f.extent()))
     };
     // Rows that points were asked for in and that hold no polygon, and polygons whose random tries
     // ran out, with the points made and tried for in them.
@@ -5560,7 +5625,7 @@ fn simulate_here(input: &SimulateInput) -> Result<Simulated, String> {
             // A point or line, which a layer of polygons can hold.
             Some(_) => no_polygon += 1,
             // No geometry of its own: a polygon left out for its place is counted above.
-            None => no_polygon += usize::from(l.dataset.features.geometry(r).is_none()),
+            None => no_polygon += usize::from(!l.dataset.features.has_geometry(r)),
         }
     };
     let pts: Vec<(usize, Coord)> = match input.field {

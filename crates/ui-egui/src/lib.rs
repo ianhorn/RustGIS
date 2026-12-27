@@ -19,6 +19,8 @@ mod assistantkeys;
 pub mod assistantmentions;
 mod assistantpane;
 mod assistantpictures;
+#[cfg(not(target_arch = "wasm32"))]
+mod assistantstart;
 mod autosave;
 mod backstage;
 mod bookmarkpane;
@@ -62,6 +64,8 @@ mod fill_editor;
 #[cfg(not(target_arch = "wasm32"))]
 mod fontloading;
 mod geocodeui;
+#[cfg(not(target_arch = "wasm32"))]
+mod geolensui;
 mod geolibreui;
 mod geometrycalc;
 mod georefcrs;
@@ -1494,6 +1498,8 @@ pub enum RightPane {
     WebData,
     /// A plugin's panel: the one `UiState::plugin_panel` names.
     Plugin,
+    /// Publish › Share As › Web Layer › To GeoLens: a layer published to a GeoLens server.
+    GeoLens,
 }
 
 /// A Unique Values field choice scoped to the layer and renderer that opened it.
@@ -1574,6 +1580,8 @@ pub struct UiState {
     pub start_with: StartWith,
     /// Whether a file holding several layers asks which to add (#934), or adds them all.
     pub ask_layers: bool,
+    /// Whether adding an ArcGIS package asks for the folder to unpack it in (#5086).
+    pub ask_packages_folder: bool,
     /// Whether datum grids a coordinate system needs are downloaded from PROJ's grid server
     /// (#2032 A4): off unless turned on, as it reaches a server.
     pub download_grids: bool,
@@ -1589,6 +1597,9 @@ pub struct UiState {
     pub forwarded_shortcuts: Vec<(egui::KeyboardShortcut, &'static str)>,
     /// Files whose layers are being listed or chosen, the first one shown.
     pub choosing: Vec<layerchooser::Chooser>,
+    /// Folders asked for to unpack a package in, until the system's dialog answers (#5086).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) folder_asks: Vec<layerchooser::FolderAsk>,
     /// The project last opened or saved on this computer, for Start With › Last Project.
     pub last_project: Option<String>,
     /// The projects last opened or saved on this computer, newest first, for the Project › Start
@@ -1842,6 +1853,9 @@ pub struct UiState {
     pub nav: navui::State,
     /// The Bookmarks pane: its filter and the bookmark being edited.
     pub bookmarks: bookmarkpane::State,
+    /// The To GeoLens pane: what is chosen in it and what its last runs said, kept while it is closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) geolens: geolensui::State,
     /// The plugin panel pane: whose panel it shows, and a slider being dragged.
     pub plugin_panel: pluginpanel::State,
     /// The plugin command dialog open, and each one's last values.
@@ -1991,11 +2005,14 @@ impl Default for UiState {
             worldview_fetch: None,
             start_with: StartWith::Sample,
             ask_layers: true,
+            ask_packages_folder: false,
             download_grids: false,
             sharp_tiles: true,
             reserved_shortcuts: Vec::new(),
             forwarded_shortcuts: Vec::new(),
             choosing: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            folder_asks: Vec::new(),
             last_project: None,
             recent_projects: Vec::new(),
             start_projection: String::new(),
@@ -2098,6 +2115,8 @@ impl Default for UiState {
             geocode: Default::default(),
             nav: Default::default(),
             bookmarks: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            geolens: Default::default(),
             plugin_panel: Default::default(),
             plugin_dialog: Default::default(),
             plugin_start: Default::default(),
@@ -2740,6 +2759,8 @@ impl RustGisApp {
         // A time slider move doesn't wait for a Zarr step to be read (#1291 step 3).
         s.zarr_off_frame = cfg!(not(target_arch = "wasm32"));
         s.vector_area_off_frame = true;
+        // It draws the map, so an export leaves the map's label lock alone (#5115).
+        s.live_view = true;
         // This front end has the Download Datum Grids setting, so a note about a missing grid can
         // point to it.
         s.offers_grid_downloads = true;
@@ -2947,6 +2968,8 @@ impl RustGisApp {
             .map(|v| backstage::projects_from_pref(&v))
             .unwrap_or_default();
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
+        self.ui.ask_packages_folder =
+            self.services.load_pref.as_ref().and_then(|load| load("ask_packages_folder")).is_some_and(|v| v == "on");
         self.ui.download_grids = self.services.load_pref.as_ref().and_then(|load| load("download_datum_grids")).is_some_and(|v| v == "on");
         rustgis_engine::grids::set_enabled(self.ui.download_grids);
         self.ui.sharp_tiles = self.services.load_pref.as_ref().and_then(|load| load("sharp_tiles")).is_none_or(|v| v != "off");
@@ -4692,6 +4715,7 @@ impl RustGisApp {
                 }
                 "last_project" => self.ui.last_project = load(self, key).filter(|p| !p.trim().is_empty()),
                 "ask_file_layers" => self.ui.ask_layers = load(self, key).is_none_or(|v| v != "off"),
+                "ask_packages_folder" => self.ui.ask_packages_folder = load(self, key).is_some_and(|v| v == "on"),
                 "download_datum_grids" => {
                     self.ui.download_grids = load(self, key).is_some_and(|v| v == "on");
                     self.datum_grids_changed();
@@ -5398,6 +5422,19 @@ impl RustGisApp {
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let started = self.holds.start();
         let out = panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params));
+        if id == "labels.lock" && out.is_ok() {
+            // Pressed by hand, Lock takes the view as it is: initialise a newly opened project's
+            // waits first so only this map's is forgotten, and keep its camera as pressed (#5115).
+            mapview::follow_opened(self);
+            let map = self.session.map();
+            let (map_id, camera, locked) = (map.instance_id(), map.camera, map.label_display.locked);
+            self.map.forget_lock_wait(map_id);
+            if locked {
+                self.map.note_lock_pressed(map_id, self.session.revision, camera);
+            } else {
+                self.map.clear_lock_pressed();
+            }
+        }
         if let Some(text) = self.holds.finish(started, || i18n::fmt_raw("command {id}", &[("id", id)])) {
             self.say_hold(&text);
         }
@@ -5580,6 +5617,10 @@ impl RustGisApp {
             {
                 return readjob::run(self, command, params);
             }
+            // Checking a field's clock times against its new time zone goes over every row.
+            if id == "edit.fieldTimeZone" {
+                return readjob::run(self, "edit.fieldTimeZone", params);
+            }
             // Calculate Geometry asked by the Assistant or an attached agent: on a thread of its own
             // as well (#4568). Its reply is theirs; only the user's run says the count, as before.
             if id == "edit.calculateGeometry" {
@@ -5659,6 +5700,17 @@ impl RustGisApp {
             if id == "select.byRadius" {
                 return readjob::run(self, "select.byRadius", params);
             }
+            // Attribute selection and filtered Select All / Switch Selection evaluate expressions
+            // per row: on a thread of their own when needed, inline when unfiltered or on a
+            // standalone table / invalid clause (#5847).
+            if let Some(command) = ["select.byAttributes", "select.all", "select.switch"].into_iter().find(|c| *c == id) {
+                if params.is_null() {
+                    params = json!({});
+                }
+                if rustgis_engine::cmd::select::reads_ahead(&self.session, command, &params) {
+                    return readjob::run(self, command, params);
+                }
+            }
             // Reading a style's file and its images' files: on a thread of its own, with Cancel.
             if id == "style.importQgis" {
                 return readjob::run(self, "style.importQgis", params);
@@ -5672,6 +5724,15 @@ impl RustGisApp {
             // with progress and Cancel; the project is put in place as it lands.
             if id == "project.open" {
                 return readjob::run(self, "project.open", params);
+            }
+            // Publishing to GeoLens exports the layer and talks to the server: on a thread of its
+            // own, with progress and Cancel, the connection's login opened first as the command
+            // opens it when it runs here.
+            if let Some(command) = ["share.analyzeGeoLens", "share.publishGeoLens"].into_iter().find(|c| *c == id) {
+                return self.dispatch_background_start(command, params, |app, command, params| {
+                    rustgis_engine::cmd::geolens::open_login(&mut app.session, &params)?;
+                    exportjob::start(app, command, params)
+                });
             }
             // The same writer the export dialogs use. Save offered to a download service and
             // conversion returning text need their inline answers. A map export waits inline
@@ -5687,7 +5748,6 @@ impl RustGisApp {
                     }
                     true
                 }
-                "share.analyzeGeoLens" | "share.publishGeoLens" => true,
                 _ => false,
             };
             if !export_inline && let Some((command, _)) = rustgis_engine::cmd::exports::runs_in_background(id) {
@@ -6986,6 +7046,13 @@ impl RustGisApp {
             "ui.pane.directions" => toggle_right(&mut self.ui, RightPane::Directions),
             "ui.pane.webData" => toggle_right(&mut self.ui, RightPane::WebData),
             "ui.pane.bookmarks" => toggle_right(&mut self.ui, RightPane::Bookmarks),
+            // Opened from Web Layer's menu (`"open": true`), toggled from View › Windows.
+            #[cfg(not(target_arch = "wasm32"))]
+            "ui.pane.geolens" if p.get("open").and_then(Value::as_bool) == Some(true) => self.ui.open_right(RightPane::GeoLens),
+            #[cfg(not(target_arch = "wasm32"))]
+            "ui.pane.geolens" => toggle_right(&mut self.ui, RightPane::GeoLens),
+            #[cfg(target_arch = "wasm32")]
+            "ui.pane.geolens" => return Err(tl!("Publishing to GeoLens runs in the desktop app.").into()),
             "ui.pane.format" => toggle_right(&mut self.ui, RightPane::Format),
             // The Georeference section on a raster layer, from its right-click menu; asks before dropping
             // the points of another.
@@ -7166,8 +7233,14 @@ impl RustGisApp {
             "ui.addFile" => {
                 let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).ok_or("path is required")?;
                 // The file `layer.addData` will read (#3390), so the layers listed are that file's.
+                // Data asked for while a project opens goes to that one, so its path is kept as
+                // given and resolved once it has (#5992).
                 let given = json!({"path": path});
-                let path = self.session.command_paths("layer.addData", &given)["path"].as_str().unwrap_or(path).to_string();
+                let path = if reading_a_project(self) && layerchooser::waits_for_the_open(path) {
+                    path.to_string()
+                } else {
+                    self.session.command_paths("layer.addData", &given)["path"].as_str().unwrap_or(path).to_string()
+                };
                 return layerchooser::add_file(self, &path);
             }
             // Whether a file holding several layers asks which to add.
@@ -7181,6 +7254,18 @@ impl RustGisApp {
                     save("ask_file_layers", if self.ui.ask_layers { "on" } else { "off" });
                 }
                 return Ok(json!({"on": self.ui.ask_layers}));
+            }
+            // Whether adding an ArcGIS package asks for the folder to unpack it in (#5086).
+            "ui.askPackagesFolder" => {
+                // Without `on` it toggles; a value that isn't true or false is refused.
+                self.ui.ask_packages_folder = match p.get("on") {
+                    None | Some(Value::Null) => !self.ui.ask_packages_folder,
+                    Some(v) => v.as_bool().ok_or("on must be true or false")?,
+                };
+                if let Some(save) = &self.services.save_pref {
+                    save("ask_packages_folder", if self.ui.ask_packages_folder { "on" } else { "off" });
+                }
+                return Ok(json!({"on": self.ui.ask_packages_folder}));
             }
             // Whether datum grids are downloaded from PROJ's grid server (#2032 A4).
             "ui.datumGrids" => {

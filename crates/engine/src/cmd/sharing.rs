@@ -515,6 +515,9 @@ fn share_bytes_inner(
         "webTool" => {
             let i = shared_model(s, p)?;
             let m = s.project.models.get_mut(i).ok_or("make a model first (Model Designer)")?;
+            if let Some(graph) = &m.graph {
+                crate::model::check_web_tool_inputs(graph)?;
+            }
             let name = m.name.clone();
             let (bytes, report) = crate::durable::output(m, None, |m| out.json_pretty(&crate::model::to_web_tool_file(&m.name, &m.steps)))?;
             crate::durable::notify(s, &report);
@@ -1568,7 +1571,7 @@ fn styled_features(
             if !(already_stepped && i == from) {
                 rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
             }
-            if rows.get(i) == Some(&true) && ft.geometry().is_some() {
+            if rows.get(i) == Some(&true) && ft.has_geometry() {
                 count += 1;
             }
         }

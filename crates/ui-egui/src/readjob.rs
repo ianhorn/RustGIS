@@ -30,7 +30,7 @@ pub struct Reads {
     /// Add Data asked for while a project is read to open, by its parameters and optional
     /// completion: asked for once the project opens, in it ([`follow_open`]), or said not added if
     /// it doesn't.
-    after_open: Vec<(String, Value, Option<Completion>)>,
+    after_open: Vec<(String, Value, Option<Completion>, Option<std::path::PathBuf>)>,
     /// The start-up view (a shell's projection and extent) for the start-up project being read:
     /// set once it opens, as the start sets it, and dropped without a word if it doesn't.
     start_view: Vec<(String, Value)>,
@@ -164,6 +164,7 @@ pub type Then = fn(&mut RustGisApp, Landed);
 #[derive(Clone)]
 enum Completion {
     Command(Then),
+    Designer(Then, Vec<(String, u64)>),
     Arrived(crate::Slot<Landed>),
     ShapeConversion(Option<u64>),
     WorkflowSimilar(u64),
@@ -188,7 +189,7 @@ enum Completion {
 impl Completion {
     fn deliver(self, app: &mut RustGisApp, result: Landed) {
         match self {
-            Self::Command(then) => then(app, result),
+            Self::Command(then) | Self::Designer(then, _) => then(app, result),
             Self::Arrived(slot) => {
                 *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             }
@@ -255,6 +256,11 @@ pub fn run(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Valu
 /// it never ran.
 pub fn run_then(app: &mut RustGisApp, command: &'static str, p: Value, then: Option<Then>) -> Result<Value, String> {
     run_presented(app, command, p, then.map(Completion::Command), None, None)
+}
+
+/// Keep renamed inputs with this request even if the canvas changes while it waits.
+pub(crate) fn run_designer(app: &mut RustGisApp, p: Value, then: Then, inputs: Vec<(String, u64)>) -> Result<Value, String> {
+    run_presented(app, "model.run", p, Some(Completion::Designer(then, inputs)), None, None)
 }
 
 /// The caller keeps its input until this one-use completion slot receives the real result.
@@ -372,7 +378,7 @@ fn run_presented(
     }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
-    if matches!(command, "edit.convertField" | "edit.addField")
+    if matches!(command, "edit.convertField" | "edit.addField" | "edit.fieldTimeZone")
         && ["layer", "table"].iter().all(|k| p.get(*k).is_none_or(Value::is_null))
         && let Ok(id) = app.session.layer_id(&p)
     {
@@ -423,8 +429,11 @@ fn run_presented(
                 | "style.importQgis"
                 | "raster.georeference"
                 | "edit.calculateGeometry"
+                | "select.all"
+                | "select.switch"
         )
-        || (matches!(command, "edit.convertField" | "edit.addField") && p.get("table").is_none_or(Value::is_null)))
+        || (matches!(command, "edit.convertField" | "edit.addField" | "edit.fieldTimeZone" | "select.byAttributes")
+            && p.get("table").is_none_or(Value::is_null)))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
     .flatten();
     let notice_mark = app.session.notice_mark();
@@ -712,6 +721,9 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
         (true, "select.byRadius") => tl_raw!("Select by Radius"),
+        (true, "select.byAttributes") => tl_raw!("Select By Attributes"),
+        (true, "select.all") => tl_raw!("Select All"),
+        (true, "select.switch") => tl_raw!("Switch Selection"),
         (true, "style.apply") => tl_raw!("Apply Style"),
         (true, "layer.pasteSymbology") => tl_raw!("Paste Symbology"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
@@ -756,6 +768,7 @@ enum Gone {
     /// The project it would replace was changed, unsaved, while it was read.
     Edited,
     Map,
+    ModelInput,
     Layer,
     Archive,
     Source,
@@ -770,6 +783,7 @@ impl std::fmt::Display for Gone {
             Gone::Superseded => tl_raw!("another project was asked for"),
             Gone::Edited => tl_raw!("the open project changed after the open was asked for; open it again to save those changes first"),
             Gone::Map => tl_raw!("the map it was asked for isn't open"),
+            Gone::ModelInput => tl_raw!("a model input changed; check the layer and run again"),
             Gone::Layer => tl_raw!("its layer was removed"),
             Gone::Archive => tl_raw!("its tile archive changed or was removed"),
             Gone::Source => tl_raw!("its data source changed"),
@@ -793,6 +807,11 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
         && app.session.map().instance_id() != asked.map
     {
         return Err(Gone::Map);
+    }
+    if let Some(Completion::Designer(_, inputs)) = &asked.then
+        && inputs.iter().any(|(name, id)| crate::modeldesigner::selected_layer(app, name) != Some((asked.map, *id)))
+    {
+        return Err(Gone::ModelInput);
     }
     if let Some((i, original)) = &asked.archive
         && app.session.map().tiles.get(*i) != Some(original)
@@ -1169,7 +1188,9 @@ pub fn land(app: &mut RustGisApp) -> bool {
         }
     }
     // Those left, one notice for each reason, with a count, naming the first.
-    for why in [Gone::Project, Gone::Superseded, Gone::Edited, Gone::Map, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data] {
+    for why in
+        [Gone::Project, Gone::Superseded, Gone::Edited, Gone::Map, Gone::ModelInput, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data]
+    {
         let of: Vec<&String> = left.iter().filter(|(_, w)| *w == why).map(|(what, _)| what).collect();
         let reason = why.to_string();
         match of.as_slice() {
@@ -1311,10 +1332,15 @@ fn follow_open(app: &mut RustGisApp, was: u64) {
         }
         app.session.clear_history();
     }
-    for (command, p, then) in std::mem::take(&mut app.reads.after_open) {
+    for (command, p, then, folder) in std::mem::take(&mut app.reads.after_open) {
         // Asked for as it was, now in the opened project: Add Data read on its thread, as the
         // interface asks for it, the others by the route `run` gives them. A refusal says why itself.
-        let _ = if command == "layer.addData" { run_presented(app, "layer.addData", p, then, None, None) } else { app.run(&command, p) };
+        let _ = if command == "layer.addData" {
+            let path = p["path"].as_str().unwrap_or_default().to_string();
+            crate::layerchooser::unpacking_in(app, &path, folder, |app| run_presented(app, "layer.addData", p, then, None, None))
+        } else {
+            app.run(&command, p)
+        };
     }
 }
 
@@ -1325,7 +1351,12 @@ pub(crate) fn hold_for_open(app: &mut RustGisApp, command: &str, p: Value) -> Re
 }
 
 fn hold_for_open_with(app: &mut RustGisApp, command: &str, p: Value, then: Option<Completion>) -> Result<Value, String> {
-    app.reads.after_open.push((command.to_string(), p, then));
+    // A package keeps the folder chosen for this request while it waits (#5086).
+    #[cfg(not(target_arch = "wasm32"))]
+    let folder = p["path"].as_str().and_then(|path| app.session.package_folder_chosen(path));
+    #[cfg(target_arch = "wasm32")]
+    let folder = None;
+    app.reads.after_open.push((command.to_string(), p, then, folder));
     Ok(json!({"waiting": app.reads.after_open.len(), "afterOpen": true}))
 }
 
@@ -1360,7 +1391,7 @@ fn drop_after_open(app: &mut RustGisApp) {
         )
     };
     app.session.notify(text.clone(), false);
-    for (_, _, then) in dropped {
+    for (_, _, then, _) in dropped {
         not_run(app, then, text.clone());
     }
 }
@@ -3089,8 +3120,7 @@ mod tests {
 
         // These commands have no direct desktop route. An ID call can still hold the window
         // (#5705), even if a pane or dialog has a worker for the same command.
-        const EXCEPTIONS: &[(&str, &str)] =
-            &[("share.analyzeGeoLens", "Runs inline by ID (#5705)"), ("share.publishGeoLens", "Runs inline by ID (#5705)")];
+        const EXCEPTIONS: &[(&str, &str)] = &[];
 
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         let mut sites = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
@@ -3153,6 +3183,8 @@ mod tests {
                     json!({"layer": dem_id, "points": [[0.5, 0.5], [1.5, 1.5]]})
                 }
                 "raster.spectral" => json!({"layer": dem_id}),
+                "select.all" | "select.switch" => json!({"layer": 1}),
+                "select.byAttributes" => json!({"layer": 1, "where": "site = 1"}),
                 "style.apply" => json!({"layer": polygon_id, "name": "Areas"}),
                 _ => json!({}),
             };
@@ -5310,5 +5342,53 @@ mod tests {
         landed(&mut app, 60);
         let done = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap();
         assert_eq!(done["recording"], false);
+    }
+
+    /// Selections that prepare no worker work (unfiltered `select.all` / `select.switch`,
+    /// standalone-table `select.byAttributes`, and invalid SQL) still execute inline immediately
+    /// even while another background read is running.
+    #[test]
+    fn inline_selections_do_not_queue_behind_busy_readjob() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let cities = app.session.map().layer_by_name("Cities").unwrap().id;
+        app.session.active_layer = Some(cities);
+        let mut tbl = rustgis_engine::data::Dataset::new(
+            "stats",
+            rustgis_engine::data::GeometryType::None,
+            vec![rustgis_engine::data::Field::new("n", rustgis_engine::data::FieldType::Integer)],
+        );
+        tbl.push(None, vec![rustgis_engine::data::Value::Int(1)]);
+        app.session.project.add_table(tbl);
+
+        // Start an unrelated background read so the read queue is busy.
+        assert_eq!(
+            run(&mut app, "table.statistics", json!({"layer": "Countries", "field": "name"})).unwrap()["started"],
+            "Column Statistics"
+        );
+        assert!(app.reads.waiting.is_empty());
+
+        // Unfiltered Select All completes immediately without queueing.
+        assert_eq!(app.run("select.all", json!({})).unwrap(), Value::Null);
+        assert!(app.reads.waiting.is_empty());
+        assert!(!app.session.map().layer(cities).unwrap().selection.is_empty());
+
+        // Unfiltered Switch Selection completes immediately without queueing.
+        assert_eq!(app.run("select.switch", json!({})).unwrap(), Value::Null);
+        assert!(app.reads.waiting.is_empty());
+        assert!(app.session.map().layer(cities).unwrap().selection.is_empty());
+
+        // Standalone-table Select By Attributes completes immediately without queueing.
+        assert_eq!(
+            app.run("select.byAttributes", json!({"table": "stats", "where": "n = 1"})).unwrap(),
+            json!({"selected": 1, "matched": 1})
+        );
+        assert!(app.reads.waiting.is_empty());
+
+        // Invalid SQL fails synchronously without queueing.
+        assert!(app.run("select.byAttributes", json!({"layer": "Cities", "where": "missing > 1"})).is_err());
+        assert!(app.reads.waiting.is_empty());
+
+        landed(&mut app, 60);
     }
 }

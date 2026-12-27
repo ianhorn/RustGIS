@@ -118,6 +118,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-wrap",
     "layout-text-block",
     "layout-text-justify",
+    "layout-text-markup",
+    "layout-curved-lines",
     "layout-chart-data",
     "layout-chart-look",
     "layout-chart-classes",
@@ -193,6 +195,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-one-row",
     "layout-picture-source",
     DBF_ENCODING,
+    FIELD_TIME_ZONE,
     LIDAR_CRS_OVERRIDE,
     PARQUET_COLUMNS,
     PARQUET_CRS_OVERRIDE,
@@ -202,6 +205,7 @@ pub const CAPABILITIES: &[&str] = &[
     "label-weight",
     PROJECT_CRS,
     "dggs-system",
+    "model-layer-lists",
     "label-clearance",
     "svg-markers",
     "label-duplicates",
@@ -352,6 +356,9 @@ pub(crate) const DISPLACEMENT_CENTRE_OUTLINE: &str = "displacement-centre-outlin
 pub(crate) const SHARED_ITEM_REMOTE: &str = "shared-item-remote";
 /// A layer or table keeping the explicit encoding used to read its dBASE text.
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
+/// A date-time field with a time zone set (`Field::zone`, #1994): an older reader would compare its
+/// clock times as UTC and save the project without the zone.
+pub(crate) const FIELD_TIME_ZONE: &str = "field-time-zone";
 /// A source using an explicit CRS for LAS/LAZ coordinates.
 pub(crate) const LIDAR_CRS_OVERRIDE: &str = "lidar-crs-override";
 /// A GeoParquet layer reading nested columns as fields (`SourceLayer::columns`, #3889): an older
@@ -704,7 +711,7 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
-    /// Legends a read found with a class's code or text ([`CLASS_TEXTS_UNDRAWN`]), consumed by
+    /// Legends a read found with a class's text ([`CLASS_TEXTS_UNDRAWN`]), consumed by
     /// the session with `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) class_texts_undrawn: usize,
@@ -772,6 +779,10 @@ pub struct Project {
     /// Models: chains of tools, each step able to use an earlier step's output.
     #[serde(default)]
     pub models: Vec<Model>,
+    /// Graph replacements since opening this project. Layer renames edit a
+    /// graph in place, and project Undo restores its previous revision.
+    #[serde(skip)]
+    pub(crate) model_revisions: Vec<(String, u64)>,
     /// Ortho and reality mapping workspaces.
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<crate::schema::Open>"))]
@@ -1813,6 +1824,19 @@ fn requires_known(requires: &Requires, kind: &str, open: &str) -> Result<(), Str
 }
 
 impl Project {
+    /// Identifies the saved graph across layer renames. Models loaded from
+    /// disk start at zero. A new save, including one after Undo, gets a fresh id.
+    pub fn model_revision(&self, name: &str) -> u64 {
+        self.model_revisions.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or(0, |(_, revision)| *revision)
+    }
+
+    pub(crate) fn record_model_save(&mut self, old: &str, name: &str) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.model_revisions.retain(|(n, _)| !n.eq_ignore_ascii_case(old));
+        self.model_revisions.push((name.to_owned(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    }
+
     fn file_paths_mut(&mut self) -> Vec<(&mut String, bool)> {
         let mut paths = Vec::new();
         for map in &mut self.maps {
@@ -1863,6 +1887,7 @@ impl Project {
             tasks: Vec::new(),
             gp_env: GpEnvironment::default(),
             models: Vec::new(),
+            model_revisions: Vec::new(),
             workspaces: Vec::new(),
             link_views: false,
             thumbnail: None,
@@ -4317,9 +4342,9 @@ pub(crate) fn shared_files_lost<'a>(maps: impl Iterator<Item = &'a mut Map>) -> 
 pub(crate) const STYLES_UNREAD: &str =
     "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
 
-/// The loss said for legends a read found with a class's code or text (#5196), counted.
+/// The loss said for legends a read found with a class's text (#5196), counted.
 pub(crate) const CLASS_TEXTS_UNDRAWN: &str =
-    "{n} legend(s) give classes a code or a text (classDetails), which are kept but not drawn: a legend draws their titles alone";
+    "{n} legend(s) give classes a text (classDetails), which is kept but not drawn: a legend draws their codes and titles alone";
 
 /// The loss said for layout elements whose halo a read couldn't take in full (#3722): how many,
 /// and in which of `layouts`, each given with its count. `None` when there are none.
@@ -4386,7 +4411,7 @@ pub(crate) fn layout_notices(
     );
     say(
         LossCode::ChangedCut,
-        "{name}: {n} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
+        "{name}: {n} layout element(s) with a name, text, polygon or curve points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
         |r| r.elements_cut,
     );
     say(LossCode::DroppedOverLimit, "{name}: {n} layout element(s) beyond the 500 a layout holds removed {when} (in {places})", |r| {
@@ -4480,6 +4505,7 @@ impl Durable for Project {
             tasks,
             gp_env: _,
             models,
+            model_revisions: _,
             workspaces: _,
             link_views: _,
             thumbnail: _,

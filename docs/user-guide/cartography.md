@@ -1277,7 +1277,14 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   next redraw while it holds; a change of projection places the labels afresh); **Pause** stops
   drawing labels for faster navigation; **View Unplaced** draws the labels that didn't fit in red.
   They apply to the whole map, so they are on the ribbon (Labeling › Map Labeling), not in the
-  pane.
+  pane. Lock keeps what a map at rest shows: pressed, it keeps the labels of the view then on
+  screen (where that view's frame was drawn on the GPU, or some of its line or polygon labels try
+  other places, those of the first frame once the map rests), and no frame drawn while the map
+  moves takes it. A project saved with Lock on opens with it on and takes the lock once the rows
+  of its labelled layers are in, waiting a few seconds at most; labels left out are named in a
+  notice. Pressing Lock waits for nothing. Where no window shows the map (the command line, a
+  Python session, a headless server), the first Export Map with Lock on keeps its labels for the
+  exports that follow; in the app an export leaves the map's lock alone.
 - **Convert** (Labeling › Map Labeling, or Layers › right-click › **Convert To Annotation**) turns a
   layer's labels into an annotation layer: one point per label, carrying its
   text in a `TEXT` field, which you can then edit, move or delete like any other features.
@@ -1432,7 +1439,8 @@ ribbon and the layer's right-click menu. A tab per topic shows one part at a tim
 - **Time**, for a feature layer: **Bound to the time slider**, and the **Date field** it is bound
   by (the list shows the fields whose values read as dates, with the share that does). Only the
   features whose date falls in the slider's window draw; the slider's span, step and playback are
-  on [View › Time](workspace.md). Each change undoes on its own.
+  on [View › Time](workspace.md). For each date-time field, its [time zone](analysis.md#time-zones)
+  is set here too. Each change undoes on its own.
 
 Open it with Layers › right-click › **Properties…** or **View › Windows › Layer Properties**;
 **Data › Definition Query** opens it on the Query tab, and **View › Windows › Details** (for a

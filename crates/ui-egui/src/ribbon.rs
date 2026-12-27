@@ -589,6 +589,16 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
                         let _ = app.run("ui.askLayers", json!({"on": ask}));
                     }
                 }
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                {
+                    let mut ask = app.ui.ask_packages_folder;
+                    let resp = ui.checkbox(&mut ask, tl!("Ask Where to Unpack Packages")).on_hover_text(tl!(
+                        "Choose a folder each time you add an ArcGIS package, instead of unpacking it to the packages folder. RUSTGIS_PACKAGES_DIR, when set, is used without asking."
+                    ));
+                    if resp.clicked() {
+                        let _ = app.run("ui.askPackagesFolder", json!({"on": ask}));
+                    }
+                }
                 ui.separator();
                 sample_data_gallery(ui, app);
             },
@@ -2645,6 +2655,17 @@ fn view_tab(app: &mut RustGisApp, ui: &mut Ui) {
                 Value::Null,
                 app.ui.right == Some(RightPane::Annotation),
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            small(
+                ui,
+                app,
+                "web_map",
+                "To GeoLens",
+                "Show or hide the To GeoLens pane: publish a layer to a GeoLens server.",
+                "ui.pane.geolens",
+                Value::Null,
+                app.ui.right == Some(RightPane::GeoLens),
+            );
         });
         big(
             ui,
@@ -3489,6 +3510,22 @@ fn share_groups(app: &mut RustGisApp, ui: &mut Ui) {
             false,
         );
         col(ui, |ui| {
+            // To a file at a click, the everyday case; to a GeoLens server from the arrow, where the
+            // desktop app can write the file it uploads.
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::widgets::small_split_menu(
+                ui,
+                app,
+                "export_layer",
+                "Web Layer",
+                "Share the selected layer as an OGC API Features collection with its style.",
+                "ui.share",
+                json!({"kind": "webLayer"}),
+                "Web Layer options",
+                "Share the layer somewhere other than a file.",
+                |ui, app| menu_item(ui, app, "web_map", "To GeoLens…", "ui.pane.geolens", json!({"open": true})),
+            );
+            #[cfg(target_arch = "wasm32")]
             small(
                 ui,
                 app,

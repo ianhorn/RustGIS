@@ -298,7 +298,7 @@ impl Pace {
         if self.0 == 0 {
             crate::progress::check()?;
         }
-        let places = f.geometry().map_or(0, crate::Geometry::coord_count);
+        let places = f.coord_count();
         let zm = f.zm().map_or(0, crate::Zm::vertices);
         let work = places.saturating_add(zm).saturating_add(f.values().len()).saturating_add(1);
         self.0 = self.0.saturating_add(work);
@@ -396,6 +396,7 @@ fn hashes(
     threads: usize,
 ) -> crate::Result<(Option<u64>, Option<u64>)> {
     // Whole Shapefile/GeoJSON reads record fields with no aliases. Clear display-only aliases
+    // and time zones, which only the project holds,
     // when comparing a layer, keeping the serialized form and existing saved digests unchanged.
     let mut fields: Vec<crate::Field> = match order {
         Some(order) => order.iter().filter_map(|&i| ds.fields.get(i).cloned()).collect(),
@@ -403,6 +404,7 @@ fn hashes(
     };
     for field in &mut fields {
         field.alias = None;
+        field.zone = None;
     }
     let (mut a, mut b) = (Fnv(0xcbf2_9ce4_8422_2325), Fnv(0xcbf2_9ce4_8422_2325));
     put(&mut a, &(&fields, &ds.crs));
@@ -611,7 +613,7 @@ impl Pass<'_> {
     /// write to the digests, read from neither its places nor its values: what a piece is planned
     /// by.
     fn shape_bytes(&self, f: crate::RowRef<'_>) -> usize {
-        let shape = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(48));
+        let shape = f.coord_count().saturating_mul(48);
         let zm = f.zm().map_or(0, |zm| zm.vertices().saturating_mul(32));
         shape
             .saturating_add(zm)

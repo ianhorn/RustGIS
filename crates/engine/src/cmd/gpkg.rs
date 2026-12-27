@@ -125,6 +125,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         let read = editable.versions.iter().copied().collect();
         let versions = versions_of(editable.features.iter().map(rustgis_data::Feature::as_row), &Default::default(), &read);
         ds.features = editable.features.into();
+        ds.record_vertical(info.crs_block.clone());
         for note in &info.notes {
             s.say(note.clone().prefixed(&name));
         }
@@ -325,6 +326,9 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         };
         let saved = saved_rows.changes;
         let utc_dates = saved_rows.utc_dates;
+        // The fields whose zone the save left out, as a table without rows for the note.
+        let left_out = fields.iter().zip(&saved_rows.zone_left_out).filter(|(_, n)| **n > 0).map(|(f, _)| f.clone()).collect();
+        let without_zones = rustgis_data::Dataset::new(&name, rustgis_data::GeometryType::None, left_out);
         let fine_dates = saved_rows.fine_dates;
         let rounded_dates = saved_rows.rounded_dates;
         let not_utf8 = saved_rows.not_utf8;
@@ -479,6 +483,9 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(note) = rustgis_data::io::utc_dates_note(&fields, &utc_dates, &super::saved_target(&name, table)) {
             s.say(note);
         }
+        if let Some(note) = rustgis_data::zones_left_out_note([&without_zones], &super::saved_target(&name, table)) {
+            s.say(note);
+        }
         s.retain_written_notices(written);
         Ok(json!({"saved": true, "inserted": saved.inserted.len(), "updated": saved.updated, "deleted": saved.deleted,
             "unchanged": saved.unchanged, "keys": saved.inserted.iter().map(|(_, k)| k.cast_signed()).collect::<Vec<_>>(), "skippedFields": saved.skipped_fields}))
@@ -509,6 +516,7 @@ pub(super) fn read_candidate(name: &str, edit: &rustgis_map::source::GpkgEdit) -
     ds.source = Some(edit.path.clone());
     ds.zm_dropped = info.zm_dropped;
     ds.features = editable.features.into();
+    ds.record_vertical(info.crs_block.clone());
     let read = editable.versions.iter().copied().collect();
     let (geometry_type, z, m) = src.declaration();
     let baseline = rustgis_map::source::GpkgEdit {
@@ -581,9 +589,8 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
             l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(dataset.geometry_type, id));
         }
         notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
-        l.keep_aliases(&mut dataset.fields);
-        // The project's record of the layer, not the file's rows: discarding edits keeps it.
-        dataset.crs_block = l.dataset.crs_block.clone();
+        l.keep_field_settings(&mut dataset.fields);
+        dataset.crs_block = rustgis_data::crs_block::CrsBlock::read_again(l.dataset.crs_block.as_ref(), dataset.crs_block.take());
         l.dataset = dataset;
         l.gpkg = Some(baseline);
         l.selection.clear();

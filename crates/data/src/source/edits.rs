@@ -51,6 +51,15 @@ pub(crate) fn parts_refused(what: &str) -> String {
     )
 }
 
+/// A row a save wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedRow {
+    /// The first with this feature id, one that was loaded.
+    Updated(u64),
+    /// By its place among [`Edits::inserts`]: a copy of a loaded row still has that row's id.
+    Inserted(usize),
+}
+
 /// What saving edits did.
 #[derive(Debug, Default)]
 pub struct Saved {
@@ -73,4 +82,32 @@ pub struct Saved {
     /// For each of the layer's fields, the date-times without a zone written to a column that
     /// holds instants: taken as UTC.
     pub assumed_utc: Vec<usize>,
+    /// For each of the layer's fields, the date-times without a zone written to such a column in
+    /// the field's own ([`crate::Field::zone`]), and those of them that aren't one moment there.
+    pub in_zone: Vec<usize>,
+    pub unclear: Vec<crate::zone::Unclear>,
+    /// For each of the layer's fields, the date-times without a zone of a field that has one set,
+    /// written to a column without a time zone: the clock time is kept, the field's zone isn't.
+    pub zone_left_out: Vec<usize>,
+    /// The date-times without a zone that became moments, as the column now holds them: the row,
+    /// the field and the moment, in UTC. The layer holds them from then on, as a reload would, so
+    /// that a zone set later doesn't move what is saved.
+    pub moments: Vec<(SavedRow, usize, crate::date::DateTime)>,
+    /// Features saved without some of their heights or measures, which the table has no place for.
+    pub zm_left_out: usize,
+    /// Features without heights or measures whose stored shape has some, which it keeps.
+    pub zm_kept: usize,
+    /// Whether the table has a place for heights, and for measures. Both when it takes either, but
+    /// not the two in one row.
+    pub zm_held: (bool, bool),
+}
+
+/// Whether `kept` lacks the heights `given`, and the measures, a missing one (NaN) not counted.
+/// `None` when it lacks neither.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn left_out(given: Option<&crate::Zm>, kept: Option<&crate::Zm>) -> Option<(bool, bool)> {
+    use crate::Zm;
+    let lost = |given: Option<&[f64]>, kept: Option<&[f64]>| kept.is_none() && given.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+    let kinds = (lost(given.and_then(Zm::z), kept.and_then(Zm::z)), lost(given.and_then(Zm::m), kept.and_then(Zm::m)));
+    (kinds != (false, false)).then_some(kinds)
 }

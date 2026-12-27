@@ -129,6 +129,7 @@ mod cube_web;
 #[path = "tests/plugin_summaries.rs"]
 mod plugin_summaries;
 
+mod field_time_zone;
 mod frame_export_limits;
 #[path = "tests/heat_map.rs"]
 mod heat_map;
@@ -7295,9 +7296,9 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "scaleBar", "element": 1, "unitLabelPosition": "", "decimals": "x", "textSize": "NaN", "fit": {"x": 1}}),
         json!({"kind": "scaleBar", "element": 1, "subdivisions": 1e308, "divisionsBeforeZero": -1e308, "decimals": f64::MAX, "textSize": -1e308, "unitLabel": null}),
         json!({"kind": "scaleBar", "element": 1, "unitLabel": "x".repeat(5000), "fit": "adjustWidth", "labelPosition": "below", "unitLabelPosition": "afterBar"}),
-        json!({"kind": "text", "element": 1, "valign": {}, "lineSpacing": [null], "case": 7}),
+        json!({"kind": "text", "element": 1, "valign": {}, "lineSpacing": [null], "case": 7, "markup": [1]}),
         json!({"kind": "dynamicText", "element": 1, "valign": "", "lineSpacing": f64::MAX, "case": "x".repeat(5000)}),
-        json!({"kind": "scaleBar", "element": 1, "valign": "middle", "lineSpacing": "1e309", "case": null}),
+        json!({"kind": "scaleBar", "element": 1, "valign": "middle", "lineSpacing": "1e309", "case": null, "markup": "x"}),
         json!({"kind": "legend", "element": 1, "decimals": 2, "textSize": f64::INFINITY, "fit": "adjustDivision", "unitLabel": "m"}),
         // A legend's fit and layer names: of the wrong kind, too long, or given to another kind.
         json!({"kind": "legend", "element": 1, "fit": {}, "showLayerNames": [null], "columns": f64::MAX}),
@@ -15718,6 +15719,10 @@ fn plugin_settings_are_erased_by_uninstalling_the_plugin() {
 #[test]
 fn plugin_tool_layer_inputs_take_a_crs() {
     use crate::cmd::gp::plugin_start;
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::tests::isolate_process_test("tests::plugin_tool_layer_inputs_take_a_crs") {
+        return;
+    }
     let mut s = world();
     let mut m: Value = serde_json::from_str(&rustgis_plugins::testing::manifest("eng-tool-crs", &[])).unwrap();
     m["tools"][0]["params"][0]["crs"] = json!("layer");
@@ -24178,6 +24183,26 @@ fn geopackage_scaled_notice_depends_on_raster_or_vector_layers() {
     s.run("layer.addData", &json!({"path": tiles_and_coverage_gpkg, "layer": "r_scaled", "scaled": false, "qgisStyle": false})).unwrap();
     let said = scaled_notices(&s, mark);
     assert!(said.len() == 1 && said[0].text == SCALED_GPKG, "{said:?}");
+
+    // 7. A raster table that can't be read: its own notice says so, and nothing says the file has
+    // no raster bands.
+    let unreadable_gpkg = dir.join("unreadable.gpkg");
+    writer.run("share.exportLayer", &json!({"layer": "Cities", "path": unreadable_gpkg, "tableName": "cities"})).unwrap();
+    rusqlite::Connection::open(&unreadable_gpkg)
+        .unwrap()
+        .execute_batch("INSERT INTO gpkg_contents (table_name, data_type) VALUES ('broken', 'tiles');")
+        .unwrap();
+    let unreadable_b64 = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&unreadable_gpkg).unwrap());
+    for (command, params) in [
+        ("layer.addData", json!({"path": unreadable_gpkg, "scaled": false, "qgisStyle": false})),
+        ("layer.addDataBytes", json!({"fileName": "unreadable.gpkg", "data": unreadable_b64, "scaled": true})),
+    ] {
+        let mark = s.notice_mark();
+        s.run(command, &params).unwrap();
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 raster table(s) not added: 'broken'")), "{command}");
+        let said = scaled_notices(&s, mark);
+        assert!(said.is_empty(), "{command}: {said:?}");
+    }
 }
 
 fn area_review_fixture() -> (Session, u32) {
@@ -33754,6 +33779,40 @@ fn remove_shp(p: &std::path::Path) {
     }
 }
 
+/// Copied (`"stream": false`) past the whole reader's cap, a Shapefile with more rows than the
+/// whole-read budget holds is refused before its spatial index is built, both when Add Data opens
+/// it as it runs and when the desktop app opens it ahead: no index goes in the cache for a read
+/// refused anyway (`refuse_whole_read_before_open`).
+#[test]
+fn a_shapefile_copied_over_the_read_budget_is_refused_before_its_index_is_built() {
+    let p = line_of_points_shp("over-budget-shp", 200);
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-{}-over-budget-index", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let held = || std::fs::read_dir(&dir).map_or(0, Iterator::count);
+    let rows = 200 * std::mem::size_of::<rustgis_data::Feature>() as u64;
+    let args = json!({"path": p.display().to_string(), "stream": false});
+    rustgis_data::io::with_max_bytes(64, || {
+        rustgis_data::source::shp::with_index_dir(dir.clone(), || {
+            rustgis_data::source::read_budget::with_bytes_for_test(rows - 1, || {
+                // As it runs (the command line, Python, MCP).
+                let mut s = Session::new(Project::default());
+                let e = s.run("layer.addData", &args).unwrap_err();
+                assert!(e.contains("whole-read budget"), "{e}");
+                assert_eq!(held(), 0, "no index built as it runs");
+                // Ahead, as the desktop app reads it.
+                let mut s = Session::new(Project::default());
+                let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &args).unwrap();
+                let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+                let e = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+                assert!(e.contains("whole-read budget"), "{e}");
+                assert_eq!(held(), 0, "no index built ahead");
+            })
+        })
+    });
+    remove_shp(&p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_shapefile_copied_past_the_whole_readers_cap_says_a_record_it_skips() {
     // A record longer than the in-place reader reads is skipped (#1055); copied, the layer says
@@ -34392,6 +34451,388 @@ fn removal_counts_literal_graph_ports_without_connections() {
 }
 
 #[test]
+fn layer_rename_follows_only_effective_graph_inputs() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Buffered","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":" Cities "},
+                {"id":"b","kind":"tool","x":240,"y":0,"tool":"buffer","params":{"input":"Cities","distance":10}},
+                {"id":"o","kind":"output","x":480,"y":0,"name":"Buffered","layer":"Cities"}
+            ],
+            "edges":[{"from":"i","fromPort":"out","to":"b","toPort":"input"},{"from":"b","fromPort":"out","to":"o","toPort":"in"}]
+        }}),
+    )
+    .unwrap();
+    let before = renamed_project_state(&s);
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let nodes = &s.project.models.last().unwrap().graph.as_ref().unwrap().nodes;
+    assert_eq!(nodes[0].layer.as_deref(), Some("Towns"));
+    assert_eq!(nodes[1].params["input"], "Cities");
+    assert_eq!(nodes[2].layer.as_deref(), Some("Cities"));
+    assert!(s.notices_since(mark).is_empty());
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(renamed_project_state(&s), before);
+    s.run("edit.redo", &Value::Null).unwrap();
+    s.run("model.run", &json!({"name":"Buffered"})).unwrap();
+    assert!(s.map().layer_by_name("Buffered").is_some());
+}
+
+#[test]
+fn layer_rename_keeps_a_semicolon_name_literal_on_a_many_port() {
+    let mut s = world();
+    let count = s.map().layer_by_name("Cities").unwrap().dataset.features.len();
+    for name in ["First", "Second", "Third"] {
+        let mut data = rustgis_data::Dataset::new(name, rustgis_data::GeometryType::Point, vec![]);
+        data.push_next(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![]);
+        s.map_mut().add_dataset(data);
+    }
+    s.run(
+        "model.new",
+        &json!({"name":"Combine","graph":{
+            "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":" Cities "},
+                     {"id":"j","kind":"input","x":0,"y":100,"layer":"Third"},
+                     {"id":"m","kind":"tool","x":240,"y":0,"tool":"merge"},
+                     {"id":"o","kind":"output","x":480,"y":0,"name":"Combined"}],
+            "edges":[{"from":"i","fromPort":"out","to":"m","toPort":"inputs"},
+                     {"from":"j","fromPort":"out","to":"m","toPort":"inputs"},
+                     {"from":"m","fromPort":"out","to":"o","toPort":"in"}]
+        }}),
+    )
+    .unwrap();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"First;Second"})).unwrap();
+    let graph = s.project.models.last().unwrap().graph.clone().unwrap();
+    s.run("model.run", &json!({"graph":graph})).unwrap();
+    assert_eq!(s.map().layer_by_name("Combined").unwrap().dataset.features.len(), count + 1);
+}
+
+#[test]
+fn a_step_output_with_a_semicolon_is_one_merge_input() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Combine","steps":[
+            {"tool":"buffer","params":{"input":"Cities","distance":10,"output":"First;Second"}},
+            {"tool":"merge","params":{"inputs":"%1","output":"Combined"}}
+        ]}),
+    )
+    .unwrap();
+    s.run("model.run", &json!({"name":"Combine"})).unwrap();
+    let source = s.map().layer_by_name("First;Second").unwrap();
+    assert_eq!(s.map().layer_by_name("Combined").unwrap().dataset.features.len(), source.dataset.features.len());
+}
+
+#[test]
+fn model_conversion_distinguishes_literal_layer_names_from_step_outputs() {
+    let convert = |inputs: Value| {
+        let steps = [
+            crate::project::ModelStep { tool: "buffer".into(), params: json!({"input":"Cities","distance":10}) },
+            crate::project::ModelStep { tool: "merge".into(), params: json!({"inputs":inputs}) },
+        ];
+        crate::model::checked_steps_to_graph(&steps)
+    };
+    for literal in [json!([" %1 "]), json!("%1;Countries")] {
+        let graph = convert(literal.clone()).unwrap();
+        let merge = graph.nodes.iter().find(|n| n.tool.as_deref() == Some("merge")).unwrap();
+        assert_eq!(merge.params["inputs"], literal);
+        assert!(!graph.edges.iter().any(|e| e.to == merge.id));
+    }
+    assert!(convert(json!([" %1 ", "%1"])).unwrap_err().contains("cannot be wired"));
+    let graph = convert(json!(["%1", "Countries"])).unwrap();
+    let steps = crate::model::graph_to_steps(&graph);
+    assert_eq!(steps[1].params["inputs"], json!(["%1", "Countries"]));
+    let mut s = world();
+    let web = crate::model::to_web_tool_file("Combined", &steps);
+    s.run("model.import", &json!({"text":web.to_string()})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().steps, steps);
+    // Imported Merge is subject to the file-access policy. Exercise step
+    // substitution separately with a model built from our own test data.
+    s.run("model.new", &json!({"name":"Local","steps":steps})).unwrap();
+    let result = s.run("model.run", &json!({"name":"Local"})).unwrap();
+    assert_eq!(result["ran"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn web_tool_refuses_a_renamed_input_that_would_become_a_step_output() {
+    let mut s = world();
+    let graph = json!({
+        "nodes":[{"id":"i","kind":"input","layer":"Cities"},{"id":"b","kind":"tool","tool":"buffer","params":{"distance":10}}],
+        "edges":[{"from":"i","fromPort":"out","to":"b","toPort":"input"}]
+    });
+    s.run("model.new", &json!({"name":"Zones","graph":graph})).unwrap();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"%1"})).unwrap();
+    let error = s.run("share.webTool", &json!({"model":"Zones"})).unwrap_err();
+    assert!(error.contains("step output"), "{error}");
+}
+
+#[test]
+fn web_tool_exports_renamed_graph_inputs_and_checks_tool_ports() {
+    let mut s = world();
+    let graph = json!({
+        "nodes":[{"id":"i","kind":"input","layer":"Cities"},{"id":"b","kind":"tool","tool":"buffer","params":{"distance":10}}],
+        "edges":[{"from":"i","fromPort":"out","to":"b","toPort":"input"}]
+    });
+    s.run("model.new", &json!({"name":"Zones","graph":graph})).unwrap();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let out = std::env::temp_dir().join(format!("rustgis_web_tool_rename_{}.rgistool", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    s.run("share.webTool", &json!({"model":"Zones","path":out.to_string_lossy()})).unwrap();
+    let exported: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(exported["steps"][0]["params"]["input"], "Towns");
+
+    // An unwired bare "%1" on a tool layer port is refused before exporting.
+    let unwired = json!({
+        "nodes":[{"id":"b","kind":"tool","tool":"buffer","params":{"input":"%1","distance":10}}],
+        "edges":[]
+    });
+    s.run("model.new", &json!({"name":"UnwiredRef","graph":unwired})).unwrap();
+    let error = s.run("share.webTool", &json!({"model":"UnwiredRef"})).unwrap_err();
+    assert!(error.contains("step output"), "{error}");
+}
+
+#[test]
+fn layer_rename_many_port_round_trips_literal_names_in_steps_and_files() {
+    let mut s = world();
+    let graph = json!({
+        "nodes":[{"id":"i","kind":"input","layer":"First;Second"},
+                 {"id":"m","kind":"tool","tool":"merge"}],
+        "edges":[{"from":"i","fromPort":"out","to":"m","toPort":"inputs"}]
+    });
+    s.run("model.new", &json!({"name":"Combine","graph":graph})).unwrap();
+    let steps = &s.project.models.last().unwrap().steps;
+    assert_eq!(steps[0].params["inputs"], json!(["First;Second"]));
+    let web = crate::model::to_web_tool_file("Combine", steps);
+    assert_eq!(web["requires"], json!(["model-layer-lists"]));
+    s.run("model.import", &json!({"text":web.to_string()})).unwrap();
+    let restored = crate::model::checked_steps_to_graph(&s.project.models.last().unwrap().steps).unwrap();
+    assert_eq!(restored.edges.len(), 1);
+    assert!(restored.nodes.iter().any(|n| n.layer.as_deref() == Some("First;Second")));
+    let file = s.run("model.export", &json!({"name":"Combine"})).unwrap();
+    s.run("model.import", &json!({"text":file["text"]})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().steps[0].params["inputs"], json!(["First;Second"]));
+}
+
+#[test]
+fn model_revision_tracks_saves_and_undo_without_changing_project_files() {
+    let mut s = world();
+    let graph = json!({"nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":"Cities"}],"edges":[]});
+    s.run("model.new", &json!({"name":"Places","graph":graph})).unwrap();
+    let first = s.project.model_revision("places");
+    assert_ne!(first, 0);
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    assert_eq!(s.project.model_revision("Places"), first);
+    s.run("model.save", &json!({"name":"Places","rename":"Other","graph":graph})).unwrap();
+    assert_eq!(s.project.model_revision("Places"), 0);
+    let second = s.project.model_revision("Other");
+    assert_ne!(second, first);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project.model_revision("Places"), first);
+    s.run("model.save", &json!({"name":"Places","graph":graph})).unwrap();
+    assert_ne!(s.project.model_revision("Places"), first);
+    assert_ne!(s.project.model_revision("Places"), second);
+    assert!(serde_json::to_value(&s.project).unwrap().get("model_revisions").is_none());
+    s.run("model.remove", &json!({"name":"Places"})).unwrap();
+    assert_eq!(s.project.model_revision("Places"), 0);
+}
+
+#[test]
+fn layer_rename_preserves_ambiguous_model_input_spelling() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Shared","graph":{
+            "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":" Cities "}],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    let mut second = s.map().clone();
+    second.name = "Second".into();
+    s.project.maps.push(second);
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 project reference(s)")));
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" Cities "));
+
+    let table = rustgis_data::Dataset::new("People", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some(" Towns ".into());
+    let destination = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Towns","name":"9001"})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" Towns "));
+    assert!(s.notices_since(destination).iter().any(|n| n.text.contains("standalone table")));
+    s.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some(" 9001 ".into());
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"9001","name":"Places"})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" 9001 "));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
+}
+
+#[test]
+fn layer_rename_preserves_a_temporarily_shadowed_table_id_on_one_map() {
+    let mut s = world();
+    let table = rustgis_data::Dataset::new("People", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run(
+        "model.new",
+        &json!({"name":"People model","graph":{
+            "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":" 9001 "}],"edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"9001"})).unwrap();
+    let after = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"9001","name":"Towns"})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" 9001 "));
+    assert_eq!(s.notices_since(mark).iter().filter(|n| n.text.contains("standalone table")).count(), 2);
+    assert!(s.notices_since(after).iter().any(|n| n.text.contains("9001")));
+}
+
+#[test]
+fn layer_rename_warns_when_saved_tools_would_read_a_layer_instead_of_a_table() {
+    let mut s = world();
+    let table = rustgis_data::Dataset::new("Towns", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run(
+        "model.new",
+        &json!({"name":"Steps","steps":[
+            {"tool":"summaryStatistics","params":{"input":"Towns","field":"population"}}
+        ]}),
+    )
+    .unwrap();
+    s.run(
+        "model.new",
+        &json!({"name":"Graph","graph":{
+            "nodes":[
+                {"id":"t","x":0,"y":0,"kind":"tool","tool":"summaryStatistics","params":{"input":"Towns","field":"population"}},
+                {"id":"r","x":0,"y":100,"kind":"tool","tool":"lidarGrid","params":{"grid":"Towns"}}
+            ],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Rivers","name":"Streams"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("2 saved model input") && notices[0].text.contains("standalone table"));
+}
+
+#[test]
+fn layer_rename_reports_a_shared_raster_destination_even_with_a_namesake_table() {
+    let mut s = with_raster();
+    let table = rustgis_data::Dataset::new("Towns", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    let mut second = s.map().clone();
+    second.name = "Second".into();
+    let raster = second.layers.iter_mut().find(|l| l.is_raster()).unwrap();
+    let old = std::mem::replace(&mut raster.name, "Towns".into());
+    s.project.maps.push(second);
+    s.run(
+        "model.new",
+        &json!({"name":"Grid","graph":{
+            "nodes":[{"id":"r","x":0,"y":0,"kind":"tool","tool":"lidarGrid","params":{"grid":"Towns"}}],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    s.run("model.new", &json!({"name":"Stats","steps":[{"tool":"summaryStatistics","params":{"input":"Towns","field":"population"}}]}))
+        .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":old,"name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("1 layer or project reference(s) already name 'Towns'")));
+    assert!(notices.iter().any(|n| n.text.contains("1 saved model input") && n.text.contains("standalone table")));
+}
+
+#[test]
+fn layer_rename_reports_a_duplicate_when_the_destination_already_hides_a_table() {
+    let mut s = world();
+    let table = rustgis_data::Dataset::new("Countries", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run(
+        "model.new",
+        &json!({"name":"Graph","graph":{
+            "nodes":[{"id":"i","x":0,"y":0,"kind":"input","layer":"Countries"}],"edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Countries"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("already name 'Countries'")));
+    assert!(notices.iter().all(|n| !n.text.contains("standalone table")));
+}
+
+#[test]
+fn layer_rename_warns_when_a_saved_tool_cannot_be_checked() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Offline","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":"Countries"},
+                {"id":"t","kind":"tool","x":200,"y":0,"tool":"unavailable_tool","params":{"source":" Cities ","wired":"Rivers"}}
+            ],
+            "edges":[{"from":"i","fromPort":"out","to":"t","toPort":"wired"}]
+        }}),
+    )
+    .unwrap();
+    // Steps can outlive a provider that was present when the model was made.
+    s.project.models.push(crate::project::Model {
+        name: "Offline steps".into(),
+        graph: None,
+        steps: vec![crate::project::ModelStep { tool: "unavailable_tool".into(), params: json!({"layers":["Cities","Lakes"]}) }],
+    });
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Rivers","name":"Streams"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("2 saved tool parameters"));
+    assert!(notices[0].text.contains("unavailable"));
+}
+
+#[test]
+fn layer_rename_reports_saved_tool_inputs_without_rewriting_them() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Joined","steps":[
+            {"tool":"joinField","params":{"input":"Cities","source":"Countries","targetField":"name","output":"Rivers"}}
+        ]}),
+    )
+    .unwrap();
+    s.run(
+        "model.new",
+        &json!({"name":"Merged","graph":{
+            "nodes":[{"id":"m","kind":"tool","x":0,"y":0,"tool":"merge","params":{"inputs":["Cities","Lakes"]}}],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    let models = serde_json::to_value(&s.project.models).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Rivers","name":"Streams"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("2 layer inputs in saved tool parameters still name 'Cities'"));
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Countries","name":"Nations"})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 layer input in saved tool parameters still names 'Countries'")));
+    assert_eq!(serde_json::to_value(&s.project.models).unwrap(), models);
+}
+
+#[test]
 fn removal_ignores_a_layer_field_on_a_model_output() {
     let mut s = world();
     s.run(
@@ -34561,12 +35002,25 @@ fn layer_rename_keeps_case_sensitive_selectors_current() {
     }
     s.project.layouts.push(other_layout);
     s.map_mut().editing.settings.elevation = Elevation::Surface("Countries".into());
+    s.run(
+        "model.new",
+        &json!({"name":"Case","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":"Countries"},
+                {"id":"b","kind":"tool","x":240,"y":0,"tool":"buffer","params":{"distance":10}}
+            ],"edges":[{"from":"i","fromPort":"out","to":"b","toPort":"input"}]
+        }}),
+    )
+    .unwrap();
     let before = renamed_project_state(&s);
     let mark = s.notice_mark();
     s.run("layer.rename", &json!({"layer": "Countries", "name": "countries"})).unwrap();
     assert_eq!(s.map().editing.settings.elevation, Elevation::Surface("countries".into()));
     assert_eq!(s.project.layouts[0].series.as_ref().unwrap().layer, "countries");
     assert_eq!(s.project.layouts[1].series.as_ref().unwrap().layer, "Countries");
+    let graph = s.project.models.last().unwrap().graph.as_ref().unwrap();
+    assert_eq!(graph.nodes[0].layer.as_deref(), Some("Countries"));
+    assert!(crate::model::validate(&s, graph).is_empty());
     assert!(s.notices_since(mark).is_empty());
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(renamed_project_state(&s), before);
@@ -34582,14 +35036,21 @@ fn layer_rename_reports_references_already_using_a_duplicate_destination() {
             second.name = "Second".into();
             second.layers.iter_mut().find(|l| l.name == "Countries").unwrap().name = "Nations".into();
             s.project.maps.push(second);
-            ("Countries", "Nations", 1)
+            ("Countries", "Nations", 2)
         } else {
             s.run("layer.mask", &json!({"layer": "Rivers", "mask": "Countries"})).unwrap();
             s.run("layout.new", &json!({"page": "a4"})).unwrap();
             s.run("layout.addElement", &json!({"kind": "table", "layer": "Countries"})).unwrap();
-            ("Cities", "Countries", 3)
+            ("Cities", "Countries", 4)
         };
         s.run("report.new", &json!({"layer": new, "name": "Report", "fields": ["name"]})).unwrap();
+        s.run(
+            "model.new",
+            &json!({"name":"Buffers","steps":[
+                {"tool":"buffer","params":{"input":new,"distance":10}}
+            ]}),
+        )
+        .unwrap();
         let before = renamed_project_state(&s);
         let mark = s.notice_mark();
         s.run("layer.rename", &json!({"layer": layer, "name": new})).unwrap();
@@ -44121,6 +44582,42 @@ fn background_runs_follow_renamed_streamed_layers_and_moved_maps() {
     let _ = (std::fs::remove_file(path), std::fs::remove_file(other));
 }
 
+/// Select By Location's Add and Remove on a streamed layer whose view moved while they ran say the
+/// features gone from the view are left as they were, not that they aren't selected (#5183).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_moved_window_leaves_add_and_remove_selections_as_they_were() {
+    use crate::cmd::gp::{tool_complete, tool_start};
+    use rustgis_analysis::control::Control;
+    let path = grid_fgb("bgkept", 50);
+    for mode in ["add", "remove"] {
+        let mut s = Session::new(Project::default());
+        let ring = [(0.0, 0.0), (90.0, 0.0), (90.0, 80.0), (0.0, 80.0), (0.0, 0.0)].map(|(x, y)| rustgis_data::Coord::new(x, y)).to_vec();
+        let mut area = rustgis_data::Dataset::new("Area", rustgis_data::GeometryType::Polygon, Vec::new());
+        area.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), Vec::new());
+        s.map_mut().add_dataset(area);
+        s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "Points"})).unwrap();
+        let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+        let id = s.map().layer_by_name("Points").unwrap().id;
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.selection = (0..l.dataset.features.len()).collect();
+        let params = json!({"input": "Points", "select": "Area", "relationship": "Intersects", "mode": mode});
+        let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+        // The view moved: the window, read again, holds part of what it did.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.dataset.features = l.dataset.features.iter().filter(|f| f.id % 3 != 0).cloned().collect();
+        l.selection.clear();
+        let (run_id, done) = (run.id, run.run(&Control::new()));
+        tool_complete(&mut s, run_id, done).unwrap();
+        s.run("gp.finish", &json!({"id": run_id})).unwrap();
+        let said = &s.project.gp_history.last().unwrap().messages;
+        assert!(said.iter().any(|m| m.contains("no longer there") && m.ends_with("so they are left as they were")), "{mode}: {said:?}");
+        assert!(said.iter().all(|m| !m.contains("aren't selected")), "{mode}: {said:?}");
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 /// A background run's result lands on its map renamed while it ran; its selection of a streamed
 /// layer whose window was read again meanwhile selects the same features, saying how many left
 /// it; and its update of a streamed layer loaded whole and edited meanwhile is refused.
@@ -49620,6 +50117,7 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
         case: Default::default(),
         halo: Default::default(),
         outline: None,
+        markup: false,
         fill: Default::default(),
     };
     let card = || ElementKind::Rectangle {

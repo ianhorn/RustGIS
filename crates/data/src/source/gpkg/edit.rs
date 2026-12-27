@@ -65,6 +65,9 @@ pub struct SavedRows {
     /// Per supplied field, date-times written in UTC that had another offset
     /// ([`crate::io::offset_dates`]): only values the save wrote.
     pub utc_dates: Vec<usize>,
+    /// For each of the layer's fields with a time zone set, the date-times without one of their own
+    /// that were written: the clock time is kept, the field's zone isn't.
+    pub zone_left_out: Vec<usize>,
     /// Per supplied field, date-times written rounded to the millisecond
     /// ([`crate::io::fine_dates`]): only values the save wrote.
     pub fine_dates: Vec<usize>,
@@ -347,11 +350,12 @@ impl EditTable {
         let pk = quote(self.key());
         let mut spatial_changed = !edits.inserts.is_empty() || !edits.deletes.is_empty();
         let mut utc_dates = vec![0usize; fields.len()];
+        let mut zone_left_out = vec![0usize; fields.len()];
         let mut fine_dates = vec![0usize; fields.len()];
         let (mut unread_dates, mut rounded_dates, mut not_utf8) = (Vec::new(), Vec::new(), Vec::new());
         // The geometry, hashed, the save wrote in each row it gave one, or none to a new row.
         let mut own_geometry = HashMap::with_capacity(edits.inserts.len());
-        // Heights a trigger gave a row before the save wrote over them.
+        // The heights a trigger gave a row that the save's own write replaced.
         let mut written_over: HashMap<i64, Zm> = HashMap::new();
         let mut zm_left_out = HashMap::new();
         for (f, _) in &edits.updates {
@@ -370,6 +374,7 @@ impl EditTable {
                     sets.push(format!("{} = ?", quote(columns.get(c).ok_or_else(|| self.shape_error())?)));
                     args.push(sql_value(attr.view(), field.ty));
                     count_utc(&mut utc_dates, &mut fine_dates, i, attr, field.ty);
+                    count_unzoned(&mut zone_left_out, i, attr, field);
                 }
             }
             let old = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
@@ -382,9 +387,10 @@ impl EditTable {
             // as they are while its places do.
             let geometry_changed = stored != f.geometry || zm.is_some() && zm.as_deref() != held.as_ref();
             spatial_changed |= geometry_changed;
-            if let Some(kinds) = left_out(given, zm.as_deref()) {
+            if let Some(kinds) = crate::source::edits::left_out(given, zm.as_deref()) {
                 zm_left_out.insert(f.id, kinds);
             }
+            let mut over = None;
             if geometry_changed {
                 // Both checks are of the row as it was before the save: a trigger lifts neither.
                 let blob = self.geometry_blob(f.geometry.as_ref(), zm.as_deref(), Some((f.id, held.as_ref(), part)), how)?;
@@ -395,9 +401,8 @@ impl EditTable {
                     && let Ok((Some(now), ..)) = self.geometry(ValueRef::from(&now), how)
                     && let Some(now) = now.into_parts().1
                     && Some(&now) != held.as_ref()
-                    && now.lost_in(zm.as_deref())
                 {
-                    written_over.insert(f.id.cast_signed(), now);
+                    over = now.replaced_by(zm.as_deref());
                 }
                 own_geometry.insert(f.id.cast_signed(), fingerprint(std::iter::once(ValueRef::from(&blob))));
                 // Of one the load said a loss of, whether a trigger puts it back matters.
@@ -412,8 +417,15 @@ impl EditTable {
                 continue;
             }
             args.push(Sql::Integer(f.id.cast_signed()));
-            direct_changes +=
-                tx.execute(&format!("UPDATE {table} SET {} WHERE {pk} = ?", sets.join(", ")), params_from_iter(args)).map_err(err)? as u64;
+            let wrote =
+                tx.execute(&format!("UPDATE {table} SET {} WHERE {pk} = ?", sets.join(", ")), params_from_iter(args)).map_err(err)?;
+            // An update a trigger had ignored wrote over nothing.
+            if wrote > 0
+                && let Some(over) = over
+            {
+                written_over.insert(f.id.cast_signed(), over);
+            }
+            direct_changes += wrote as u64;
             saved.updated += 1;
         }
         // What the updated rows held before the save, to tell a value the save changed from one the
@@ -482,7 +494,7 @@ impl EditTable {
             if let Some(g) = &f.geometry {
                 let given = f.as_row().zm();
                 let zm = self.storable(given, None)?;
-                if let Some(kinds) = left_out(given, zm.as_deref()) {
+                if let Some(kinds) = crate::source::edits::left_out(given, zm.as_deref()) {
                     zm_left_out.insert(new_key.cast_unsigned(), kinds);
                 }
                 let blob = self.geometry_blob(Some(g), zm.as_deref(), None, how)?;
@@ -498,6 +510,7 @@ impl EditTable {
                     names.push(quote(columns.get(c).ok_or_else(|| self.shape_error())?));
                     args.push(sql_value(attr.view(), field.ty));
                     count_utc(&mut utc_dates, &mut fine_dates, i, attr, field.ty);
+                    count_unzoned(&mut zone_left_out, i, attr, field);
                 }
             }
             feature_writes.expect_insert(new_key)?;
@@ -662,6 +675,7 @@ impl EditTable {
             unstored_fields,
             revision,
             utc_dates,
+            zone_left_out,
             fine_dates,
             unread_dates,
             rounded_dates,
@@ -904,14 +918,6 @@ impl EditTable {
     }
 }
 
-/// Whether `kept` lacks the heights `given`, and the measures, a missing one (NaN) not counted.
-/// `None` when it lacks neither.
-fn left_out(given: Option<&Zm>, kept: Option<&Zm>) -> Option<(bool, bool)> {
-    let lost = |given: Option<&[f64]>, kept: Option<&[f64]>| kept.is_none() && given.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
-    let kinds = (lost(given.and_then(Zm::z), kept.and_then(Zm::z)), lost(given.and_then(Zm::m), kept.and_then(Zm::m)));
-    (kinds != (false, false)).then_some(kinds)
-}
-
 #[derive(Clone, Copy, Default)]
 struct ResidentWrite {
     /// A key the save gives a new row, not written yet: its first insert replaces nothing.
@@ -1002,6 +1008,16 @@ fn count_utc(counts: &mut [usize], fine: &mut [usize], i: usize, attr: &Value, t
     // Text in a date field that reads as a date is written as that date.
     let text = matches!(attr, Value::Text(t) if ty.is_temporal() && offset(&Value::parse_stored_counted(t, ty).0));
     if (offset(attr) || text)
+        && let Some(n) = counts.get_mut(i)
+    {
+        *n += 1;
+    }
+}
+
+/// Counts `attr` in field `i` when it is a date-time without a zone and the field has one set.
+fn count_unzoned(counts: &mut [usize], i: usize, attr: &Value, field: &crate::Field) {
+    if field.zone.is_some()
+        && matches!(attr, Value::DateTime(t) if t.offset().is_none())
         && let Some(n) = counts.get_mut(i)
     {
         *n += 1;

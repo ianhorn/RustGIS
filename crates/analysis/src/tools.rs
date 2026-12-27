@@ -5018,7 +5018,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             }
             let Some(li) = cand_buf.get(position).copied() else { continue };
             if located.get(li).is_some_and(|(r, e)| {
-                ds.features.geometry(*r).is_some() && (e.intersects(ext) || (point(*r) && meet_at_a_pole(poles(e), reached)))
+                ds.features.has_geometry(*r) && (e.intersects(ext) || (point(*r) && meet_at_a_pole(poles(e), reached)))
             }) {
                 if let Some(slot) = cand_buf.get_mut(kept) {
                     *slot = li;
@@ -5237,17 +5237,19 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     // their counts and statistics, and counted.
     let mut not_polygons = 0usize;
     let input_rows = each_once(rows(inp, p, "input", ds));
+    let dissolved = |r: &usize| ds.features.geometry(*r).is_some_and(has_polygon);
+    let zone = fi.and_then(|fi| ds.mixed_zone(fi, input_rows.iter().copied().filter(dissolved)));
     crate::control::begin(input_rows.len());
     for (done, r) in input_rows.into_iter().enumerate() {
         crate::control::check()?;
         crate::control::reached(done);
-        if !ds.features.geometry(r).is_some_and(has_polygon) {
+        if !dissolved(&r) {
             not_polygons += 1;
             continue;
         }
         let value = fi.map_or(ValueRef::Null, |fi| ds.value(r, fi));
         // A NaN equals no value, so each one stays a group of its own; −0 is 0, as it compares.
-        let part = crate::stats::equal_key(value);
+        let part = crate::stats::equal_key(value, zone);
         match part.as_ref().and_then(|k| index.get(k)).and_then(|&g| groups.get_mut(g)) {
             Some(g) => g.1.push(r),
             None => {
@@ -5528,7 +5530,7 @@ fn convex_hull(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     }
     // The layer's type follows its hulls: points or lines when every hull is one (so a tool
     // taking points takes them), polygons otherwise, holding any points and lines among them.
-    let kinds: Vec<GeometryType> = out.features.rows().filter_map(|f| f.geometry().map(Geometry::kind)).collect();
+    let kinds: Vec<GeometryType> = out.features.rows().filter_map(rustgis_data::RowRef::kind).collect();
     if let Some(&first) = kinds.first()
         && first != GeometryType::Polygon
         && kinds.iter().all(|k| *k == first)
@@ -9515,6 +9517,9 @@ enum SummaryKind {
 
 /// One prepared zone polygon for Summarize Within.
 struct SummarizeZone {
+    /// Position in the active zone sequence, indexing per-zone accumulators.
+    slot: usize,
+    /// Zero-based row in the input polygon layer (kept for `zone_row` in group tables).
     row: usize,
     mask: MultiPolygon<f64>,
     ext: Extent,
@@ -9634,9 +9639,16 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     let (mut zones_unsplit, mut feats_unsplit, mut zones_polar, mut feats_polar) = (0usize, 0usize, 0usize, 0usize);
     let detect = !own_plane && kind != SummaryKind::Points;
 
-    // Prepare each polygon zone: row index, oriented/valid mask, plane extent, and pole flags.
+    // Prepare each polygon zone: slot in the active zone list (the environment's extent when one
+    // restricts it, else every row), input row index, oriented/valid mask, plane extent, and pole
+    // flags.
+    let extent_polys = inp.extent_rows(s(p, "polygons"));
+    let restricted_polys = !extent_polys.is_empty();
+    let poly_rows = || selected_rows(extent_polys, polys.features.len());
+    let mut zone_count = 0usize;
     let mut zones: Vec<SummarizeZone> = Vec::new();
-    for row in 0..polys.features.len() {
+    for (slot, row) in poly_rows().enumerate() {
+        zone_count += 1;
         if kind != SummaryKind::Points {
             crate::control::check()?;
         }
@@ -9647,13 +9659,11 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         let Some(mp) = to_multipolygon(g) else { continue };
         let mask = if kind == SummaryKind::Points { mp } else { zone_of(mp) };
         let ext = merc_extent(&mask);
-        zones.push(SummarizeZone { row, mask, ext, at_poles: poles(&g.extent()) });
+        zones.push(SummarizeZone { slot, row, mask, ext, at_poles: poles(&g.extent()) });
     }
-    let no_polygon = polys.features.len() - zones.len();
+    let no_polygon = zone_count - zones.len();
     let index = ExtentIndex::with_checks(zones.iter().map(|z| z.ext), crate::control::check)?;
     let at_poles = AtPoles::new(zones.iter().map(|z| z.at_poles));
-
-    let zone_count = polys.features.len();
     let mut held_bytes: usize = 0;
     let charge = |held: &mut usize, add: usize| -> Result<(), String> {
         *held = held.saturating_add(add);
@@ -9829,17 +9839,18 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                 let group_idx = row_to_group.get(&r).copied();
                 for (zi, measure_m, share) in fm.met {
                     let Some(z) = zones.get(zi) else { continue };
+                    let slot = z.slot;
                     let row = z.row;
-                    if let Some(c) = counts.get_mut(row) {
+                    if let Some(c) = counts.get_mut(slot) {
                         *c += 1;
                     }
                     let measure_ok = measure_m.is_finite();
                     if kind != SummaryKind::Points {
                         if !measure_ok {
-                            if let Some(u) = zone_unplaced.get_mut(row) {
+                            if let Some(u) = zone_unplaced.get_mut(slot) {
                                 *u = true;
                             }
-                        } else if let Some(m) = measures.get_mut(row) {
+                        } else if let Some(m) = measures.get_mut(slot) {
                             *m += measure_m;
                         }
                     }
@@ -9871,21 +9882,21 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                             let value = pts.value(r, req.field);
                             // A whole number a decimal can't hold exactly (compared widened, as i64::MAX rounds up).
                             let past_2_53 = matches!(value, ValueRef::Int(i) if (i as f64) as i128 != i128::from(i));
-                            if let Some(slot) = weighted_sum_slots.get(req_i).and_then(|s| *s) {
+                            if let Some(w_slot) = weighted_sum_slots.get(req_i).and_then(|s| *s) {
                                 // A part that couldn't be measured is left out, as the loss says.
                                 if measure_ok
                                     && let Some(v) = value.as_f64()
-                                    && let Some(cell) = w_sums.get_mut(row).and_then(|r| r.get_mut(slot))
+                                    && let Some(cell) = w_sums.get_mut(slot).and_then(|r| r.get_mut(w_slot))
                                 {
                                     cell.0 += v * share;
                                     cell.1 = true;
                                     cell.2 |= past_2_53;
                                 }
-                            } else if let Some(slot) = weighted_mean_slots.get(req_i).and_then(|s| *s)
+                            } else if let Some(w_slot) = weighted_mean_slots.get(req_i).and_then(|s| *s)
                                 && measure_ok
                                 && measure_m > 0.0
                                 && let Some(v) = value.as_f64()
-                                && let Some(cell) = w_means.get_mut(row).and_then(|r| r.get_mut(slot))
+                                && let Some(cell) = w_means.get_mut(slot).and_then(|r| r.get_mut(w_slot))
                             {
                                 // Each term scaled before they are added: no difference of two values,
                                 // nor product of a value and its weight, that could overflow.
@@ -9896,7 +9907,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                             }
                         }
                     }
-                    if let Some(m) = members.get_mut(row) {
+                    if let Some(m) = members.get_mut(slot) {
                         charge(&mut held_bytes, std::mem::size_of::<usize>())?;
                         m.try_reserve(1).map_err(|e| {
                             format!("Summarize Within: not enough memory to keep each polygon's features for its statistics: {e}")
@@ -9948,7 +9959,10 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     // The zones some feature met, of those said above.
     let zones_met = counts.iter().filter(|&&c| c > 0).count();
     if detect {
-        for row in (0..zone_count).filter(|&r| counts.get(r).is_some_and(|&c| c > 0)) {
+        for (slot, row) in poly_rows().enumerate() {
+            if !counts.get(slot).is_some_and(|&c| c > 0) {
+                continue;
+            }
             let Some(g) = polys.features.geometry(row) else { continue };
             zones_unsplit += usize::from(polygon_unsplit(g));
             if kind == SummaryKind::Polygons {
@@ -9958,7 +9972,8 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     }
 
     // Build the output vector dataset.
-    let mut out = if keep_all {
+    let copy_whole = keep_all && !restricted_polys;
+    let mut out = if copy_whole {
         let mut out = polys.clone();
         out.name = out_layer_name;
         out.source = None;
@@ -9973,6 +9988,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         out.crs_incomplete = polys.crs_incomplete;
         out.zm_dropped = polys.zm_dropped;
         out.held_in = polys.held_in;
+        out.polygon_on_left = polys.polygon_on_left;
         out.fields.push(Field::new(count_field_name.clone(), FieldType::Integer));
         if kind != SummaryKind::Points {
             out.fields.push(Field::new(measure_field_name.clone(), FieldType::Double));
@@ -10055,7 +10071,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         Ok(stat_vals)
     };
 
-    if keep_all {
+    if copy_whole {
         for row in 0..zone_count {
             if (row + 1) % CHECK_EVERY == 0 {
                 crate::control::check()?;
@@ -10082,12 +10098,12 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         }
     } else {
         let base_fields = polys.fields.len();
-        for row in 0..zone_count {
-            if (row + 1) % CHECK_EVERY == 0 {
+        for (slot, row) in poly_rows().enumerate() {
+            if (slot + 1) % CHECK_EVERY == 0 {
                 crate::control::check()?;
             }
-            let c = counts.get(row).copied().unwrap_or(0);
-            if c == 0 {
+            let c = counts.get(slot).copied().unwrap_or(0);
+            if !keep_all && c == 0 {
                 continue;
             }
             let Some(f) = polys.features.row(row) else { continue };
@@ -10095,25 +10111,25 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
             attrs.try_reserve_exact(width).map_err(|e| format!("Summarize Within: not enough memory for output rows: {e}"))?;
             attrs.extend(f.values().map(|v| v.to_value()));
             attrs.resize(base_fields.max(width), Value::Null);
-            if let Some(slot) = attrs.get_mut(count_field_idx) {
-                *slot = Value::Int(c);
+            if let Some(slot_val) = attrs.get_mut(count_field_idx) {
+                *slot_val = Value::Int(c);
             }
             if let Some(mfi) = measure_field_idx
-                && let Some(slot) = attrs.get_mut(mfi)
+                && let Some(slot_val) = attrs.get_mut(mfi)
             {
-                *slot = if zone_unplaced.get(row).copied().unwrap_or(false) {
+                *slot_val = if zone_unplaced.get(slot).copied().unwrap_or(false) {
                     Value::Null
                 } else {
-                    Value::Float(measures.get(row).copied().unwrap_or(0.0) / divisor)
+                    Value::Float(measures.get(slot).copied().unwrap_or(0.0) / divisor)
                 };
             }
             if !requests.is_empty() {
-                let mut records = members.get_mut(row).map(std::mem::take).unwrap_or_default();
+                let mut records = members.get_mut(slot).map(std::mem::take).unwrap_or_default();
                 let stat_vals =
-                    compute_zone_stats(row, &mut records, &mut unweighted_rounded, &mut weighted_rounded, &mut weighted_unrepresentable)?;
+                    compute_zone_stats(slot, &mut records, &mut unweighted_rounded, &mut weighted_rounded, &mut weighted_unrepresentable)?;
                 for (i, v) in stat_vals.into_iter().enumerate() {
-                    if let Some(slot) = attrs.get_mut(first_stat + i) {
-                        *slot = v;
+                    if let Some(slot_val) = attrs.get_mut(first_stat + i) {
+                        *slot_val = v;
                     }
                 }
             }
@@ -11141,7 +11157,11 @@ fn statistic_fields(ds: &Dataset, requests: &[crate::stats::Request], as_numbers
     let mut out: Vec<Field> = Vec::with_capacity(requests.len());
     for r in requests {
         let (name, ty) = ds.fields.get(r.field).map(|f| (f.name.as_str(), f.ty)).unwrap_or(("", FieldType::Text));
-        let field = Field::new(format!("{}_{name}", r.stat.name()), r.stat.output_type(ty, as_numbers));
+        let mut field = Field::new(format!("{}_{name}", r.stat.name()), r.stat.output_type(ty, as_numbers));
+        // Its earliest or latest is one of its own date-times, in the same zone.
+        if field.ty == FieldType::DateTime {
+            field.zone = ds.zone_of(r.field);
+        }
         if taken.iter().chain(&out).any(|f| f.name.eq_ignore_ascii_case(&field.name)) {
             return Err(format!("the output would have two fields named '{}'", field.name));
         }
@@ -11422,6 +11442,12 @@ pub fn fields_read(tool: &str, param: &str, schema: &Dataset, params: &Json) -> 
     (!keep.is_empty()).then_some(FieldsRead::Selected(keep))
 }
 
+/// A field `name` of type `ty` for values of `source`: date-times keep their field's time zone, as
+/// their clock times are still in it.
+fn date_field_of(source: &Field, name: String, ty: FieldType) -> Field {
+    Field { zone: source.zone.filter(|_| ty == FieldType::DateTime && source.ty == ty), ..Field::new(name, ty) }
+}
+
 /// Pivot Table: a row for each combination of the row fields' values (one row without them), then
 /// a field for each value of the pivot field, sorted by value, holding the value field's values in
 /// that row. Without a statistic, a row and column can hold one record at most, and its value is
@@ -11490,7 +11516,8 @@ fn pivot_table(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let values = columns.iter().map(|c| c.key.first().unwrap_or(&Value::Null));
     let names = pivot_field_names(field_name(pivot), values, &fields);
     let first_pivot_field = fields.len();
-    fields.extend(names.into_iter().map(|name| Field::new(name, ty)));
+    let of = ds.fields.get(value);
+    fields.extend(names.into_iter().map(|name| of.map_or_else(|| Field::new(name.clone(), ty), |of| date_field_of(of, name.clone(), ty))));
     // Cells rounded from whole numbers past 2^53, counted for each pivot field, and the whole
     // numbers written as text past the i64 range that a statistic read as decimals, each once.
     let mut rounded = Rounded::new(columns.len());
@@ -11770,7 +11797,13 @@ fn tabulate_intersection_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, 
             && !polygon_not_finite(g)
     };
     let shapeless = |ds: &Dataset, rs: &[usize]| rs.iter().filter(|&&r| ds.features.geometry(r).is_none_or(|g| !has_shape(g))).count();
-    let zone_rows = sorted_rows("zones", zones);
+    // Cut to the environment's extent where the same layer is the classes too, which stay whole.
+    let extent_zones = inp.extent_rows(s(p, "zones"));
+    let zone_rows = if extent_zones.is_empty() {
+        sorted_rows("zones", zones)
+    } else {
+        each_once(selected_rows(extent_zones, zones.features.len()).collect())
+    };
     let class_rows = sorted_rows("classes", classes);
     for (dataset, rows) in [(zones, &zone_rows), (classes, &class_rows)] {
         if let Some(message) =
@@ -12947,7 +12980,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         let raw = if prefix.is_empty() { jf.name.clone() } else { format!("{prefix}{}", jf.name) };
         let name = unique_field(&out, &raw);
         let ty = merges.iter().find(|m| m.field == orig_idx).map_or(jf.ty, |m| m.field_type(jf.ty));
-        out.fields.push(Field::new(name, ty));
+        out.fields.push(date_field_of(jf, name, ty));
         join_field_indices.push(orig_idx);
     }
     if !distance_field.is_empty() {
@@ -16611,7 +16644,7 @@ mod tests {
     #[test]
     fn feature_vertices_to_points_keeps_same_named_fields() {
         let c = Coord::new;
-        let old = Field { name: "VERTEX_PART_INDEX".into(), ty: FieldType::Text, alias: Some("Old".into()) };
+        let old = Field { name: "VERTEX_PART_INDEX".into(), ty: FieldType::Text, alias: Some("Old".into()), zone: None };
         let mut clash = Dataset::new("clash", GeometryType::Polyline, vec![old.clone(), Field::new("vertex_part", FieldType::Integer)]);
         clash.push(Some(Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0)]])), vec![Value::Text("old".into()), Value::Int(9)]);
         let m = Map(HashMap::from([("clash".to_string(), clash)]));
@@ -27686,6 +27719,64 @@ mod tests {
         let empty = Map(HashMap::from([("long".to_string(), Dataset::new("long", GeometryType::None, out.fields.clone()))]));
         let p = serde_json::json!({"input": "long", "pivot": "A", "value": "B"});
         assert_eq!(layer(crate::run("pivotTable", &empty, &p).unwrap()).features.len(), 0);
+    }
+
+    /// A feature Dissolve leaves out doesn't change how the others' date-times group: 02:00, which
+    /// clocks skip that day, is 03:00 only where values with an offset are grouped too.
+    #[test]
+    fn a_feature_dissolve_leaves_out_does_not_merge_the_others() {
+        let seen = Field { zone: rustgis_data::Zone::find("America/Chicago"), ..Field::new("seen", FieldType::DateTime) };
+        let line = |x: f64| Geometry::Line(vec![vec![Coord::new(x, 0.0), Coord::new(x + 1.0, 0.0)]]);
+        for (kind, shapes) in [(GeometryType::Polygon, [0.0, 5.0].map(|x| sq(x, 0.0, 1.0))), (GeometryType::Polyline, [0.0, 5.0].map(line))]
+        {
+            let mut ds = Dataset::new("log", kind, vec![seen.clone()]);
+            let rows = shapes.into_iter().map(Some).chain([None]);
+            for (g, t) in rows.zip(["2026-03-08T02:00:00", "2026-03-08T03:00:00", "2026-03-09T00:00:00Z"]) {
+                ds.push(g, vec![Value::parse(t, FieldType::DateTime)]);
+            }
+            let m = Map(HashMap::from([("log".to_string(), ds)]));
+            let out = layer(crate::run("dissolve", &m, &serde_json::json!({"input": "log", "field": "seen"})).unwrap());
+            assert_eq!(out.features.len(), 2, "{kind:?}");
+            // Nor does one that is dissolved with them.
+            let mut mixed = m.0["log"].clone();
+            mixed.push(mixed.features.geometry(0).cloned(), vec![Value::parse("2026-03-09T00:00:00Z", FieldType::DateTime)]);
+            let m = Map(HashMap::from([("log".to_string(), mixed)]));
+            let out = layer(crate::run("dissolve", &m, &serde_json::json!({"input": "log", "field": "seen"})).unwrap());
+            assert_eq!(out.features.len(), 3, "{kind:?}, mixed");
+        }
+    }
+
+    /// Spatial Join and Pivot Table keep the time zone of the date-times they copy, as Join Field
+    /// does (#1994), and give none to a field of another type.
+    #[test]
+    fn joined_and_pivoted_date_times_keep_their_time_zone() {
+        let zone = rustgis_data::Zone::find("America/Chicago");
+        assert!(zone.is_some());
+        let mut areas = Dataset::new("areas", GeometryType::Polygon, vec![Field::new("d", FieldType::Text)]);
+        areas.push(Some(sq(0.0, 0.0, 1.0)), vec![Value::Text("north".into())]);
+        let seen = Field { zone, ..Field::new("seen", FieldType::DateTime) };
+        let mut log = Dataset::new("log", GeometryType::Point, vec![Field::new("kind", FieldType::Text), seen]);
+        for kind in ["a", "b"] {
+            let at = Value::parse("2026-03-05T14:30:00", FieldType::DateTime);
+            log.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![Value::Text(kind.into()), at]);
+        }
+        let m = Map(HashMap::from([("areas".to_string(), areas), ("log".to_string(), log)]));
+        let held = |tool: &str, p: serde_json::Value| -> Vec<_> {
+            let out = layer(crate::run(tool, &m, &p).unwrap_or_else(|e| panic!("{tool} {p}: {e}")));
+            out.fields.iter().map(|f| (f.name.clone(), f.ty, f.zone)).collect()
+        };
+        let join = |merge: serde_json::Value| {
+            let fields = held("spatialJoin", serde_json::json!({"target": "areas", "join": "log", "merge": merge}));
+            fields.into_iter().find(|f| f.0 == "join_seen").map(|f| (f.1, f.2))
+        };
+        assert_eq!(join(serde_json::json!([])), Some((FieldType::DateTime, zone)));
+        assert_eq!(join(serde_json::json!([{"field": "seen", "rule": "count"}])), Some((FieldType::Integer, None)));
+        let pivot = |statistic: &str| {
+            let fields = held("pivotTable", serde_json::json!({"input": "log", "pivot": "kind", "value": "seen", "statistic": statistic}));
+            fields.into_iter().map(|f| (f.1, f.2)).collect::<Vec<_>>()
+        };
+        assert_eq!(pivot(""), [(FieldType::DateTime, zone); 2]);
+        assert_eq!(pivot("count"), [(FieldType::Integer, None); 2]);
     }
 
     /// Two records for one cell are refused without a statistic, naming the cell; a statistic
