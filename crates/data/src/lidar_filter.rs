@@ -223,6 +223,15 @@ impl PointFilter {
         }
     }
 
+    /// Whether the point described by `p` is left out only because its return numbers can't be: a
+    /// choice of returns can't be asked of it, so no choice but every return keeps it.
+    pub fn cant_tell_return(&self, p: PointFacts) -> bool {
+        self.returns != ReturnGroups::ALL
+            && ReturnGroups::of_return(p.return_number, p.returns).is_none()
+            && self.classes & class_bit(p.class) != 0
+            && !(self.exclude_overlap && p.overlap)
+    }
+
     /// The filter in words, for the notice that says how many points it kept.
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
@@ -301,7 +310,15 @@ mod tests {
         let first = PointFilter::new(0..=OTHER_CLASS, ReturnGroups::FIRST, false);
         for facts in [p(2, 0, 3), p(2, 4, 3), p(2, 1, 0), p(2, 0, 0)] {
             assert!(!first.keeps(facts), "{facts:?}");
+            assert!(first.cant_tell_return(facts), "{facts:?}");
+            // Every return kept, there is nothing to ask of them.
+            assert!(!PointFilter::classes([2]).cant_tell_return(facts), "{facts:?}");
         }
+        // Left out for its return, its class or as overlap: the filter's own choice.
+        assert!(!first.cant_tell_return(p(2, 2, 2)) && !first.cant_tell_return(p(2, 1, 2)));
+        assert!(!PointFilter::new([6], ReturnGroups::FIRST, false).cant_tell_return(p(2, 0, 0)));
+        let no_overlap = PointFilter::new(0..=OTHER_CLASS, ReturnGroups::FIRST, true);
+        assert!(!no_overlap.cant_tell_return(PointFacts { overlap: true, ..p(2, 0, 0) }));
     }
 
     #[test]

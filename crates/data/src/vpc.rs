@@ -1049,7 +1049,7 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, limits: Limits) -> Res
     }
     // The tiles left out count too, so a partial cloud is never taken as read whole.
     let count = left.iter().fold(counted, |sum, l| sum.saturating_add(l.points));
-    Ok(Cloud { ds, report, count, places })
+    Ok(Cloud { ds, report, count, unread: 0, places })
 }
 
 #[cfg(test)]
