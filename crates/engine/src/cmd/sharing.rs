@@ -72,7 +72,41 @@ pub struct SharedItem {
     pub remote: Option<RemoteItem>,
 }
 
-/// A shared item's dataset on a server. It never holds a key or a token.
+impl SharedItem {
+    /// Whether it was shared: an item of a server holds its keys from the Analyze before its first
+    /// publish.
+    pub fn published(&self) -> bool {
+        self.remote.as_ref().is_none_or(|r| !r.project.is_empty() || r.dataset_id.is_some())
+    }
+
+    /// Whether `other` is this item, in another state of the project.
+    pub(crate) fn is_same(&self, other: &SharedItem) -> bool {
+        let key = |i: &SharedItem| i.remote.as_ref().map(|r| r.dataset_key.clone());
+        self.id == other.id && key(self) == key(other)
+    }
+
+    /// Takes what the server has from `last`, a later state of this item, and keeps its name, map
+    /// and layer.
+    pub(crate) fn keep_published(&mut self, last: &SharedItem) {
+        let was = std::mem::replace(self, last.clone());
+        (self.name, self.source) = (was.name, was.source);
+        if let Some((r, was)) = self.remote.as_mut().zip(was.remote) {
+            (r.map, r.layer_id) = (was.map, was.layer_id);
+        }
+    }
+
+    /// Binds a published map's item to the map named `map`; empty: to none, keeping its name.
+    pub(crate) fn bind_map(&mut self, map: &str) {
+        if let Some(r) = self.remote.as_mut() {
+            r.map = map.to_string();
+        }
+        if !map.is_empty() {
+            (self.source, self.name) = (map.to_string(), map.to_string());
+        }
+    }
+}
+
+/// A shared item's dataset, or a map, on a server. It never holds a key or a token.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteItem {
     /// The server's address, without credentials.
@@ -93,12 +127,48 @@ pub struct RemoteItem {
     pub map: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_id: Option<u32>,
+    /// A map's datasets: the key each uploaded layer is sent to, set by Analyze, those a later
+    /// publish left off the map included, as they stay on the server. A layer read from the server
+    /// has no key, only its dataset's id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datasets: Vec<MapDataset>,
+    /// A digest of the layers, fields and definition queries a map's last Analyze listed: Publish
+    /// sends only what was listed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub analyzed: String,
 }
 
-/// Error returned when the project already holds `MAX_ITEMS` shared items and all are remote.
+/// One layer's dataset a map's publish sent ([`RemoteItem::datasets`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MapDataset {
+    pub key: String,
+    /// Set once the server has said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The layer's id in the map.
+    pub layer_id: u32,
+    /// What it reads (its kind and file), which a rename leaves alone: another layer that takes
+    /// the same id has another.
+    pub reads: String,
+    /// The layer's name when it was last sent, or listed for its first publish.
+    pub layer: String,
+    /// Whether the server may hold it: a publish got as far as sending its manifest.
+    #[serde(default)]
+    pub sent: bool,
+    /// The project that sent this dataset, when different from the map's last publish.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    /// Whether the last map published shows it.
+    #[serde(default)]
+    pub shown: bool,
+}
+
+/// Error returned when the project already holds `MAX_ITEMS` shared items and all are remote. An
+/// analyzed one counts: its key may be on the server, sent by a copy of the project or before the
+/// project was closed without saving.
 fn shared_room_error() -> String {
     format!(
-        "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
+        "the project already lists {MAX_ITEMS} shared items, each published to a server or analyzed for one; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem. share.jobs lists them all with their ids, also those not published yet (\"published\": false), which the Shared Items pane doesn't show"
     )
 }
 
@@ -295,7 +365,19 @@ pub fn commands() -> Vec<C> {
         share_as("share.webScene", "Web Scene", web_scene, r#"{"map"?: name, "path"?: "*.gltf" (polygons extruded by their layer's extrusion)}"#),
         share_as("share.linkChart", "Web Link Chart", web_link_chart, r#"{"relationship"?: name (default: every relationship), "path"?: "*.html"}"#),
         C::new("share.jobs", "Jobs", "Publish › Share As", |s, _| {
-            let items: Vec<Value> = s.project.shared.iter().rev().map(|i| serde_json::to_value(i).unwrap_or(Value::Null)).collect();
+            let items: Vec<Value> = s
+                .project
+                .shared
+                .iter()
+                .rev()
+                .map(|i| {
+                    let mut v = serde_json::to_value(i).unwrap_or(Value::Null);
+                    if i.remote.is_some() {
+                        v["published"] = json!(i.published());
+                    }
+                    v
+                })
+                .collect();
             Ok(json!({"items": items, "stores": s.project.data_stores}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
@@ -305,7 +387,7 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .when(need_items)
-            .params(r#"{"item": id} → takes the item out of the project's list. Its file, or its dataset on a server, stays; a layer published to GeoLens again makes a new dataset"#),
+            .params(r#"{"item": id} → takes the item out of the project's list. Its file, or its dataset on a server, stays; a layer published to GeoLens again makes a new dataset, or goes on with the one its map was published with (share.analyzeGeoLens with "asNew": true makes a new one)"#),
         C::new("share.dataStore", "Data Stores", "Publish › Manage", data_store).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"name"?, "path"?: folder, "remove"?: name (no parameters: list them)}"#),
         upload_cmd,
         save_web_scene,
@@ -410,6 +492,16 @@ impl Unplaced {
     }
 }
 
+/// Says which of `layers` `what` (a web item) draws without the blend mode set on the map.
+pub(super) fn say_unblended<'a>(s: &mut Session, what: &str, layers: impl IntoIterator<Item = &'a Layer>) {
+    let blended = |l: &&Layer| l.blend != rustgis_map::effects::Blend::Normal;
+    let names: Vec<&str> = layers.into_iter().filter(blended).map(|l| l.name.as_str()).collect();
+    if !names.is_empty() {
+        let text = format!("{}: drawn in {what} without the blend mode set on the map", names.join(", "));
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedWebBlend, text.into());
+    }
+}
+
 /// Build the saved payload for each share kind; web tools carry capabilities of their steps.
 fn share_bytes_inner(
     s: &mut Session,
@@ -440,6 +532,7 @@ fn share_bytes_inner(
                 let text = format!("{}: drawn or toned whole in the web map, which takes no masks", names.join(", "));
                 s.notify_loss(LossCode::DroppedMask, text.into());
             }
+            say_unblended(s, "the web map", m.layers.iter().filter(|l| l.visible));
             if let Some(note) = renames.geojson_note("The web map") {
                 s.say(note);
             }
@@ -458,6 +551,7 @@ fn share_bytes_inner(
             let mut limited = 0usize;
             let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out, feature_limit)?;
             unplaced.say(s, "The web layer");
+            say_unblended(s, "the web layer", [&l]);
             if let Some(note) = rustgis_data::io::geojson_names_note(&l.dataset, &l.name) {
                 s.say(note);
             }
@@ -473,6 +567,7 @@ fn share_bytes_inner(
         "webStyle" => {
             let l = layer_of(s, p)?;
             let style = web_style(&l);
+            say_unblended(s, "the web style", [&l]);
             Ok((l.name.clone(), out.json_pretty(&style)?, l.name.clone()))
         }
         "locator" => {
@@ -530,6 +625,7 @@ fn share_bytes_inner(
             for note in scene.notes() {
                 s.say(note);
             }
+            say_unblended(s, "the web scene", m.layers.iter().filter(|l| shared_layer("webScene", l)));
             Ok((m.name.clone(), scene.bytes, m.name.clone()))
         }
         "linkChart" => {
@@ -1382,8 +1478,8 @@ fn remove_item(s: &mut Session, p: &Value) -> CmdResult {
     let n = v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).ok_or("item must be a shared item's id")?;
     let at = s.project.shared.iter().position(|i| u64::from(i.id) == n).ok_or_else(|| format!("no shared item {n}"))?;
     let item = s.project.shared.remove(at);
-    if let Some(r) = &item.remote {
-        s.project.removed_shared_keys.push(r.dataset_key.clone());
+    if item.remote.is_some() {
+        s.project.removed_shared.push(item.clone());
     }
     Ok(json!({"removed": item.id, "name": item.name, "kind": item.kind, "server": item.remote.as_ref().map(|r| r.server.clone())}))
 }
@@ -1598,7 +1694,7 @@ fn styled_features(
             continue;
         }
         let Some(g) = ft.geometry() else { continue };
-        let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, g) else {
+        let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, &g) else {
             unplaced.add(&l.name, 1);
             continue;
         };
@@ -1658,7 +1754,10 @@ const L=["#,
             let mut only = Map::new("raster");
             only.basemap = rustgis_map::Basemap::Blank;
             only.graticule = false;
-            only.layers = vec![l.clone()];
+            // Of its own colours: a blend would mix them with the blank map's white.
+            let mut own = l.clone();
+            own.blend = rustgis_map::effects::Blend::Normal;
+            only.layers = vec![own];
             let (a, b) = (
                 rustgis_geom::lonlat_to_merc(Coord::new(e.min_x, e.min_y.max(-85.0))),
                 rustgis_geom::lonlat_to_merc(Coord::new(e.max_x, e.max_y.min(85.0))),
@@ -2234,7 +2333,7 @@ fn locator(
                 if i > row {
                     rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
                 }
-                let kept = ft.geometry().is_some_and(|g| match place(g) {
+                let kept = ft.geometry().is_some_and(|g| match place(&g) {
                     Place::At(_) => true,
                     // Counted as unplaced, as it is before the limit.
                     Place::Unconverted => {
@@ -2258,7 +2357,7 @@ fn locator(
             break;
         }
         let Some(g) = ft.geometry() else { continue };
-        let c = match place(g) {
+        let c = match place(&g) {
             Place::None => continue,
             Place::Unconverted => {
                 unplaced.add(&l.name, 1);
@@ -2287,6 +2386,7 @@ fn find(s: &mut Session, p: &Value) -> CmdResult {
     let text = ps(p, "text").map(str::trim).filter(|t| !t.is_empty()).ok_or("text is required")?.to_lowercase();
     let path = locator_path(s, p)?;
     let body = super::items::read_text(&json!({"path": path}))?;
+    crate::project::check_format(&body, "locator")?;
     let loc: Locator = serde_json::from_str(&body).map_err(|e| format!("not a RustGIS locator: {e}"))?;
     let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 100) as usize;
     // Exact, then prefix, then word prefix, then anywhere.
@@ -2457,7 +2557,7 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
             }
             // Placed from longitude/latitude, whatever system the layer holds its coordinates in; a
             // feature with a place that can't be given there is left out, and said, as one too far.
-            let Some(lonlat) = to_lonlat.as_ref().and_then(|to| rustgis_data::Dataset::converted_to_lonlat(to, g)) else {
+            let Some(lonlat) = to_lonlat.as_ref().and_then(|to| rustgis_data::Dataset::converted_to_lonlat(to, &g)) else {
                 scene.unplaced += 1;
                 continue;
             };
@@ -3414,6 +3514,8 @@ mod tests {
                     project: String::new(),
                     map: String::new(),
                     layer_id: None,
+                    datasets: Vec::new(),
+                    analyzed: String::new(),
                 }),
             })
             .collect();

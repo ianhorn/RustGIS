@@ -487,6 +487,8 @@ impl MapLook {
             camera,
             // Not compared (see `same`), so not kept.
             bookmarks: _,
+            // Nothing drawn.
+            themes: _,
             graticule,
             graticule_type,
             graticule_crs,
@@ -509,6 +511,7 @@ impl MapLook {
             // What a dialog tells groups apart by; nothing drawn.
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = map;
         MapLook {
             map: Map {
@@ -522,6 +525,7 @@ impl MapLook {
                 tiles: tiles.clone(),
                 camera: *camera,
                 bookmarks: Vec::new(),
+                themes: Vec::new(),
                 graticule: *graticule,
                 graticule_type: *graticule_type,
                 graticule_crs: graticule_crs.clone(),
@@ -543,6 +547,7 @@ impl MapLook {
                 instance_id: *instance_id,
                 group_instances: Default::default(),
                 reads_left: false,
+                drawn_as: None,
             },
         }
     }
@@ -564,6 +569,7 @@ impl MapLook {
             tiles,
             camera,
             bookmarks: _,
+            themes: _,
             graticule,
             graticule_type,
             graticule_crs,
@@ -586,6 +592,7 @@ impl MapLook {
             instance_id,
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = &self.map;
         *name == map.name
             && groups.len() == map.groups.len()

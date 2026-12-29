@@ -43,6 +43,11 @@ const RECIPES: &[Recipe] = &[
         let lossy = changed(&clean, "a.dbf", |dbf| replace(dbf, b"1.500000000000000", b"nan              "))?;
         Ok(Files("a.shp", shp.clone(), shp, [clean, lossy]))
     }),
+    ("Shapefile: text in a number field that isn't a number", DroppedValue, "isn't a number", |dir| {
+        let (shp, clean) = shapefile(dir, "clean", "id,x,WKT\n1,1.5,\"POINT(1 2)\"\n", &[])?;
+        let lossy = changed(&clean, "a.dbf", |dbf| replace(dbf, b"1.500000000000000", b"            12,50"))?;
+        Ok(Files("a.shp", shp.clone(), shp, [clean, lossy]))
+    }),
     ("Shapefile: text written as Null", AssumedNullMarker, "written as Null", |dir| {
         let (shp, clean) = shapefile(dir, "clean", "id,name,WKT\n1,Main,\"POINT(1 2)\"\n", &[])?;
         let (_, lossy) = shapefile(dir, "lossy", "id,name,WKT\n1,<Null>,\"POINT(1 2)\"\n", &[])?;
@@ -76,6 +81,13 @@ const RECIPES: &[Recipe] = &[
         lossy.splice(112..120, f64::NAN.to_le_bytes());
         Ok(Files("a.shp", shp, lossy, [beside.clone(), beside]))
     }),
+    ("Shapefile: an infinite height", DroppedZm, "infinite Z or M values", |dir| {
+        let (shp, beside) = shapefile(dir, "clean", "id,WKT\n1,\"POINT Z(1 2 3)\"\n", &[])?;
+        // The point's height, after its x and y.
+        let mut lossy = shp.clone();
+        lossy.splice(128..136, f64::INFINITY.to_le_bytes());
+        Ok(Files("a.shp", shp, lossy, [beside.clone(), beside]))
+    }),
     ("Shapefile: projected coordinates without a .prj", AssumedCrs, "not longitude/latitude", |dir| {
         let (shp, clean) = shapefile(dir, "clean", "id,WKT\n1,\"POINT(500000 4649776)\"\n", &[UTM])?;
         let lossy = clean.iter().filter(|(name, _)| *name != "a.prj").cloned().collect();
@@ -90,6 +102,11 @@ const RECIPES: &[Recipe] = &[
         let args = ["-nlt=MULTICURVE"];
         let clean = filegdb(dir, "clean", "id,WKT\n1,\"LINESTRING(0 0,1 1,2 0)\"\n", &args)?;
         Ok(Files("a.gdb", clean, filegdb(dir, "lossy", "id,WKT\n1,\"CIRCULARSTRING(0 0,1 1,2 0)\"\n", &args)?, Default::default()))
+    }),
+    ("FileGDB: a ring with no area", DroppedRing, "no area", |dir| {
+        let polygon = |hole: &str| format!("id,WKT\n1,\"POLYGON((0 0,9 0,0 9,0 0),({hole}))\"\n");
+        let clean = filegdb(dir, "clean", &polygon("1 1,2 1,1 2,1 1"), &["-nlt=POLYGON"])?;
+        Ok(Files("a.gdb", clean, filegdb(dir, "lossy", &polygon("1 1,2 2,3 3,1 1"), &["-nlt=POLYGON"])?, Default::default()))
     }),
     ("FileGDB: a multipatch", ApproximatedMultipatch, "multipatches", |dir| {
         let clean = filegdb(dir, "clean", "id,WKT\n1,\"POLYGON((0 0,1 0,0 1,0 0))\"\n", &["-nlt=POLYGON"])?;

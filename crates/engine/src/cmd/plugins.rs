@@ -39,6 +39,7 @@ pub fn commands() -> Vec<C> {
             r#"{"id": plugin id, "values"?: {widget id: true/false, a whole number, [low, high] (a range), a tree node's or a dropdown option's id, a date "YYYY-MM-DD", or a pick's place: {"lon", "lat"} or {"bbox": [west, south, east, north]} in degrees (null for none)}, "refresh"?: bool (run the panel's state command)}"#,
         ),
         C::new("plugin.prepare", "Prepare Plugin Environment", "Plugins › Manage", prepare).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved))
+            .read_ahead(PREPARING, true, |_, p, _| Ok(prepare_ahead(p).into()))
             .view()
             .params(r#"{"id": plugin id (a process plugin that declares "python": downloads its Python and packages)}"#),
     ]
@@ -208,15 +209,38 @@ fn same_value(a: &Value, b: &Value) -> bool {
 }
 
 /// Makes a Python plugin's environment (it can take minutes: downloads).
-fn prepare(_: &mut Session, p: &Value) -> CmdResult {
+/// What preparing an environment is called while it runs.
+const PREPARING: &str = "Prepare Plugin Environment";
+
+/// Downloads the environment's Python and packages on the thread that runs the read, minutes the
+/// first time. A plugin that isn't installed is the command's to refuse.
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_ahead(p: &Value) -> Option<super::reads::ReadWork> {
+    let id = ps(p, "id").filter(|id| rustgis_plugins::get(id).is_some())?.to_string();
+    Some(super::reads::ahead(PREPARING, format!("plugin.prepare:{id}"), move || make_env(&id)))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prepare_ahead(_: &Value) -> Option<super::reads::ReadWork> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn make_env(id: &str) -> Result<std::path::PathBuf, String> {
+    rustgis_plugins::pyenv::prepare(id, &mut |line| log::info!("plugin {id}: {line}"))
+}
+
+fn prepare(s: &mut Session, p: &Value) -> CmdResult {
     let id = ps(p, "id").ok_or("id is required")?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let python = rustgis_plugins::pyenv::prepare(id, &mut |line| log::info!("plugin {id}: {line}"))?;
+        let made = super::reads::take::<Result<std::path::PathBuf, String>>(s, &format!("plugin.prepare:{id}"));
+        let python = made.unwrap_or_else(|| make_env(id))?;
         Ok(json!({"id": id, "python": python.display().to_string()}))
     }
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = s;
         Err(format!("{id}: Python environments need the desktop app or rustgis-cli"))
     }
 }
@@ -476,6 +500,7 @@ fn layers_of(s: &Session) -> Value {
             .layers
             .iter()
             .map(|l| {
+                let (heights, measures) = super::project::heights_and_measures(l);
                 json!({
                     "id": l.id, "name": l.name, "raster": l.is_raster(), "visible": l.visible,
                     "geometry": format!("{:?}", l.dataset.geometry_type), "features": l.feature_count(),
@@ -485,6 +510,8 @@ fn layers_of(s: &Session) -> Value {
                     "extent": (layer_crs(l) != Some(rustgis_data::raster::Crs::Engineering)).then(|| super::project::bbox(l.extent())),
                     "transparency": super::project::percent(l.transparency),
                     "crs": layer_crs(l).map(crs_name),
+                    "verticalCrs": (!l.is_raster()).then(|| rustgis_data::exchange::vertical_of(&l.dataset)).flatten(),
+                    "heights": heights, "measures": measures,
                     "group": s.map().group_of(l.id).map(|g| g.name.as_str()),
                     "fields": l.dataset.fields.iter().map(|f| json!({"name": f.name, "type": format!("{:?}", f.ty)})).collect::<Vec<_>>(),
                 })
@@ -617,6 +644,9 @@ impl<'a> Bridge<'a> {
         let slice = rows.get(..limit.min(rows.len())).unwrap_or(&[]);
         let (ds, member) = rustgis_data::asked_crs::features_in(&l.dataset, slice, target)?;
         let mut gj = rustgis_data::io::to_geojson(&ds);
+        let asked = rustgis_data::exchange::Asked { measures: b(p, "measures") == Some(true), vertical: b(p, "verticalCrs") == Some(true) };
+        let given = target.unwrap_or(rustgis_data::raster::Crs::LonLat);
+        rustgis_data::exchange::add(&mut gj, &ds, &l.dataset, given, asked);
         if let (Some(m), Some(o)) = (member, gj.as_object_mut()) {
             o.insert("crs".into(), m);
         }
@@ -678,7 +708,7 @@ impl<'a> Bridge<'a> {
         self.need(Permission::Edit, "add layers")?;
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&self.plugin.manifest.name).to_string();
         let gj = p.get("geojson").ok_or("geojson is required")?;
-        let (ds, report) = rustgis_data::io::read_geojson(&gj.to_string(), &name).map_err(|e| e.to_string())?;
+        let (ds, report) = rustgis_data::exchange::read(gj, &name).map_err(|e| e.to_string())?;
         // Not a command: counted as the commands it runs are ([`Session::shared_step`]).
         self.s.shared_steps.edited = true;
         let id = super::layer::add_dataset(self.s, ds);
@@ -1460,6 +1490,94 @@ mod tests {
         assert_ne!(edited.layers, undone.layers);
     }
 
+    /// The round trip of #1969: a plugin changes one height of a GeoPackage's line and gives back its
+    /// measures and vertical system; saved and opened again, all are there. Without heights none are
+    /// made up, and without a stated system the heights are in an unknown one. Unasked, a plugin is
+    /// given neither.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn measures_and_the_vertical_system_go_through_a_plugin() {
+        use rustgis_data::crs_block::CrsBlock;
+        use rustgis_data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm, ZmDrops};
+        let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-measures", &["edit"])).unwrap();
+        rustgis_plugins::load(pkg, "test").unwrap();
+        let plugin = rustgis_plugins::get("eng-measures").unwrap();
+        let dir = std::env::temp_dir().join(format!("rustgis-plugin-measures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| dir.join(name).display().to_string();
+        let mut s = Session::new(crate::Project::default());
+        for (name, z) in [("zm", Some(vec![0.0, 105.0])), ("m", None)] {
+            let mut ds = Dataset::new(name, GeometryType::Polyline, Vec::new());
+            let line = Geometry::Line(vec![vec![Coord::new(3.0, 55.0), Coord::new(3.1, 55.0)]]);
+            ds.push(Some(line.clone()), Vec::new());
+            let zm = Zm::new(z, Some(vec![1200.0, 1215.0])).unwrap();
+            ds.features.set_shape(0, Some(Shape::with_zm(line, zm).unwrap()), &mut ZmDrops::default());
+            ds.record_vertical(CrsBlock::of_epsg(5773));
+            rustgis_data::io::write_path(&ds, std::path::Path::new(&file(&format!("{name}.gpkg")))).unwrap();
+            s.run("layer.addData", &json!({"path": file(&format!("{name}.gpkg")), "stream": false})).unwrap();
+        }
+        let layers = layers_of(&s);
+        let of = |name: &str| layers.as_array().unwrap().iter().find(|l| l["name"] == name).unwrap()["verticalCrs"].clone();
+        assert_eq!((&of("zm")["code"], &of("zm")["unitToMetre"], of("m")), (&json!("EPSG:5773"), &json!(1.0), Value::Null));
+
+        let held = |name: &str| {
+            layers.as_array().unwrap().iter().find(|l| l["name"] == name).map(|l| (l["heights"].clone(), l["measures"].clone()))
+        };
+        assert_eq!(held("zm"), Some((json!("all"), json!("all"))));
+        assert_eq!(held("m"), Some((json!("none"), json!("all"))));
+        // Read in place, of the features loaded: unknown while there are none.
+        let rows = s.map().layers.iter().find(|l| l.name == "zm").unwrap().dataset.features.clone();
+        s.run("layer.addData", &json!({"path": file("zm.gpkg"), "stream": true})).unwrap();
+        for (loaded, said) in [(rustgis_data::Features::default(), Value::Null), (rows, json!("all"))] {
+            s.map_mut().layers.iter_mut().find(|l| l.is_streamed()).unwrap().dataset.features = loaded;
+            let layer = layers_of(&s).as_array().unwrap().iter().find(|l| l["streamed"] == true).unwrap().clone();
+            assert_eq!((&layer["heights"], &layer["measures"]), (&said, &said));
+            // What the Assistant is given of a layer named in a request says it too.
+            let layer = s.map().layers.iter().find(|l| l.is_streamed()).unwrap();
+            let described = crate::cmd::project::layer_description(layer, false);
+            assert_eq!((&described["heights"], &described["streamed"]), (&said, &json!(true)));
+            assert_eq!(described["loaded"], layer.dataset.features.len());
+        }
+        s.map_mut().layers.retain(|l| !l.is_streamed());
+
+        let mut bridge = Bridge::new(&mut s, plugin, fetch::Calls::for_plugin("eng-measures"));
+        let plain = bridge.call("host.features", &json!({"layer": "zm"})).unwrap();
+        assert!(plain.get("verticalCrs").is_none() && plain["features"][0].get("measures").is_none());
+        let asked = |name: &str| json!({"layer": name, "measures": true, "verticalCrs": true, "crs": "layer"});
+        let mut got = bridge.call("host.features", &asked("zm")).unwrap();
+        got["features"][0]["geometry"]["coordinates"][1][2] = json!(106);
+        bridge.call("host.addLayer", &json!({"name": "raised", "geojson": got})).unwrap();
+        // The code of the layer's own system is that of a compound one, which says it too.
+        got.as_object_mut().unwrap().remove("verticalCrs");
+        bridge.call("host.addLayer", &json!({"name": "by-crs", "geojson": got})).unwrap();
+        got.as_object_mut().unwrap().remove("crs").unwrap();
+        bridge.call("host.addLayer", &json!({"name": "unstated", "geojson": got})).unwrap();
+        let measured = bridge.call("host.features", &asked("m")).unwrap();
+        bridge.call("host.addLayer", &json!({"name": "measured", "geojson": measured})).unwrap();
+        got["features"][0]["measures"] = json!([1200]);
+        let e = bridge.call("host.addLayer", &json!({"name": "short", "geojson": got})).unwrap_err();
+        assert!(e.contains("feature 1 has 1 measures for 2 vertices"), "{e}");
+
+        for (name, z, vertical) in [
+            ("raised", Some([0.0, 106.0]), CrsBlock::of_epsg(5773)),
+            ("by-crs", Some([0.0, 106.0]), CrsBlock::of_epsg(5773)),
+            ("unstated", Some([0.0, 106.0]), Some(CrsBlock::unknown())),
+            ("measured", None, None),
+        ] {
+            let path = file(&format!("{name}-out.gpkg"));
+            // In a named system: a layer without its own is written in the project's, here a compound one.
+            s.run("share.exportLayer", &json!({"layer": name, "path": path, "crs": "EPSG:4326"})).unwrap();
+            let (back, _) = rustgis_data::io::read_path(std::path::Path::new(&path)).unwrap();
+            let zm = back.features.zm(0).unwrap();
+            assert_eq!(zm.z(), z.as_ref().map(<[f64; 2]>::as_slice), "{name}");
+            assert_eq!(zm.m(), Some([1200.0, 1215.0].as_slice()), "{name}");
+            assert_eq!(back.crs_block, vertical, "{name}");
+            assert_eq!(s.map().layer_by_name(name).unwrap().dataset.crs_block, vertical, "{name}");
+        }
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Heights reach a plugin as the third number of each position, and a layer it adds from them
     /// has them: a height of 0, and vertices at the same x and y with heights of their own (#726).
     /// A number past the height is said dropped.
@@ -1470,7 +1588,9 @@ mod tests {
         let plugin = rustgis_plugins::get("eng-heights").unwrap();
         let mut s = Session::new(crate::Project::default());
         let fc = |ring: Value| json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[ring]}}]});
-        let z = |s: &Session, layer: usize| s.map().layers[layer].dataset.features.zm(0).and_then(rustgis_data::Zm::z).map(<[f64]>::to_vec);
+        let z = |s: &Session, layer: usize| {
+            s.map().layers[layer].dataset.features.zm(0).as_deref().and_then(rustgis_data::Zm::z).map(<[f64]>::to_vec)
+        };
         let lost = |s: &Session, mark| {
             let coded = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedZm);
             s.notices_since(mark).iter().filter(coded).map(|n| n.text.clone()).collect::<Vec<_>>()
@@ -1523,7 +1643,7 @@ mod tests {
             opened.run("share.exportLayer", &json!({"layer": through, "path": out})).unwrap();
             assert_eq!(lost(&opened, 0), Vec::<String>::new());
             let back = rustgis_data::io::read_path(&out).unwrap().0;
-            assert_eq!(back.features.zm(0).and_then(rustgis_data::Zm::z), Some(heights.as_slice()), "{name}");
+            assert_eq!(back.features.zm(0).as_deref().and_then(rustgis_data::Zm::z), Some(heights.as_slice()), "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(lost(&s, mark), Vec::<String>::new());

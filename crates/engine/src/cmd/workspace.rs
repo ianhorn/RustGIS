@@ -332,7 +332,7 @@ pub fn commands() -> Vec<C> {
             }
             super::layout::say_map_texts(s, &named);
             if let Some(gone) = gone {
-                super::navigate::detach_published_layers(s, &gone);
+                super::navigate::detach_published(s, &gone);
                 super::presentation::say_pages_without_their_map(s, super::presentation::PagesOf::Map(&gone));
             }
             Ok(Value::Null)
@@ -455,9 +455,10 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"name": offline area}"#),
         // Feature cache.
         C::new("cache.fill", "Fill Cache", "Data › Feature Cache", |s, _| {
-            let n = fill_cache(s);
+            let n = land_fill(s)?;
             Ok(json!({"cached": n}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
+        .read_ahead(FILLING, false, |s, _, _| Ok(fill_ahead(s).into()))
         .view(),
         C::new("cache.empty", "Empty Cache", "Data › Feature Cache", |s, _| {
             let mut n = 0;
@@ -473,26 +474,117 @@ pub fn commands() -> Vec<C> {
         // The Shapefile index cache on disk, shared by every project (#1259). Command search,
         // scripts and the CLI run it; it has no ribbon button.
         C::new("cache.emptyIndexes", "Empty Index Cache", "Data › Shapefile Index Cache", empty_indexes).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view(),
-        // A fill runs to the end in one go (it's quick); cancelling stops the automatic fills
-        // that follow projection changes.
+        // Stops the automatic fills that follow projection changes; a fill under way has a Cancel of
+        // its own in the status bar.
         C::new("cache.cancel", "Cancel Caching", "Data › Feature Cache", |s, _| {
             s.auto_cache = false;
+            s.auto_cache_offs += 1;
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
         C::new("cache.auto", "Auto Cache", "Data › Feature Cache", |s, p| {
-            s.auto_cache = b(p, "on").unwrap_or(!s.auto_cache);
-            if s.auto_cache {
-                fill_cache(s);
+            let on = b(p, "on").unwrap_or(!s.auto_cache);
+            if on {
+                land_fill(s)?;
+            } else {
+                s.auto_cache_offs += 1;
             }
+            s.auto_cache = on;
             Ok(json!({"autoCache": s.auto_cache}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
+        .read_ahead(FILLING, false, |s, p, _| {
+            let on = b(p, "on").unwrap_or(!s.auto_cache);
+            Ok(on.then(|| fill_ahead(s)).flatten().into())
+        })
         .view()
         .params(r#"{"on"?: bool}"#),
     ]
 }
 
-/// Fills every layer's projected geometry cache.
+/// What a fill is called while it runs.
+const FILLING: &str = "Fill Cache";
+
+/// The layers [`fill_ahead`] projected: copies of the session's, which share their rows. A layer
+/// with the same geometry takes the copy one of them holds, so they are kept until the fill lands.
+pub(crate) struct Filled {
+    pub(crate) layers: Vec<rustgis_map::Layer>,
+    /// Counts the rows the copies read as held, for Undo's memory.
+    _retained: crate::undo_memory::ReadRows,
+}
+
+/// Projects the layers a fill would, on the thread that runs the read: `None` when every layer is
+/// ready. It looks at Cancel between layers, each projected in one go, as drawing it does.
+#[cfg(not(target_arch = "wasm32"))]
+fn fill_ahead(s: &Session) -> Option<super::reads::ReadWork> {
+    let mut maps = Vec::new();
+    let mut pieces = Vec::new();
+    for m in &s.project.maps {
+        let key = m.projection.code();
+        let layers: Vec<_> = m.layers.iter().filter(|l| !l.is_raster() && !l.is_cached(&key)).cloned().collect();
+        pieces.extend(layers.iter().flat_map(|l| l.dataset.features.pieces()));
+        if !layers.is_empty() {
+            maps.push((m.flat(), key, layers));
+        }
+    }
+    if maps.is_empty() {
+        return None;
+    }
+    let retained = s.undo_memory.readers().retain(pieces);
+    Some(super::reads::ahead(FILLING, FILLING.into(), move || {
+        rustgis_data::progress::begin(maps.iter().map(|(.., layers)| layers.len()).sum());
+        let mut filled = Filled { layers: Vec::new(), _retained: retained };
+        for (flat, key, layers) in maps {
+            for mut layer in layers {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                layer.projected_in(&flat, &key);
+                filled.layers.push(layer);
+                rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok::<_, String>(filled)
+    }))
+}
+
+/// The browser has no thread for it: the command fills.
+#[cfg(target_arch = "wasm32")]
+fn fill_ahead(_: &Session) -> Option<super::reads::ReadWork> {
+    None
+}
+
+/// [`fill_cache`], with what [`fill_ahead`] projected when the app ran it first. A layer whose
+/// geometry or projection changed meanwhile is projected here, on this thread and without Cancel,
+/// as drawing the next frame would; its old copy goes first, so the two are never held together. A
+/// datum grid that arrived meanwhile makes held layers' copies again the same way, and is the one
+/// case where both copies are held until the fill is done.
+fn land_fill(s: &mut Session) -> Result<usize, String> {
+    let mut filled = super::reads::take::<Result<Filled, String>>(s, FILLING).transpose()?;
+    let mut n = 0;
+    if let Some(filled) = &mut filled {
+        filled.layers.retain(|copy| {
+            s.project.maps.iter().any(|m| {
+                copy.is_cached(&m.projection.code())
+                    && m.layers.iter().any(|l| {
+                        !l.is_raster()
+                            && l.dataset.coord_crs() == copy.dataset.coord_crs()
+                            && l.dataset.features.shares_geometry(&copy.dataset.features)
+                    })
+            })
+        });
+        for m in &mut s.project.maps {
+            let key = m.projection.code();
+            for l in m.layers.iter_mut().filter(|l| !l.is_raster()) {
+                n += usize::from(filled.layers.iter().any(|copy| l.take_own_extents(copy, &key)));
+            }
+        }
+    }
+    n += fill_cache(s);
+    // Held until the layers have taken its copies.
+    drop(filled);
+    Ok(n)
+}
+
+/// Fills every layer's projected geometry cache. After a change of projection it runs with the
+/// command: drawing the next frame projects the same layers on the same thread.
 pub(crate) fn fill_cache(s: &mut Session) -> usize {
     let mut n = 0;
     for m in &mut s.project.maps {
@@ -584,6 +676,87 @@ fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Ra
     super::raster::pixels_of(l.raster.as_ref(), &l.name, "profile sampling reads full source cells or reports the overview", || {
         format!("no raster layer '{}'", l.name)
     })
+}
+
+/// Whether two longitude/latitude places are one, ±180° being the same meridian.
+pub(crate) fn same_place(a: &Coord, b: &Coord) -> bool {
+    rustgis_geom::fold_lon(b.x - a.x).abs() <= 1e-9 && (b.y - a.y).abs() <= 1e-9
+}
+
+/// The vertices of line `geometry` of layer `name`, in longitude/latitude by `to`, as the run a
+/// path section holds (#5194). `Err` says, of `what`, why it can't hold them.
+pub(crate) fn section_run(
+    to: &rustgis_data::raster::Reprojection,
+    geometry: &rustgis_data::Geometry,
+    name: &str,
+    what: &str,
+) -> Result<Vec<Coord>, String> {
+    let most = rustgis_map::layout::MAX_SECTION_VERTICES;
+    let not_a_line = || format!("{what} isn't a line");
+    // (Counted before the vertices are converted and copied.)
+    let Geometry::Line(parts) = geometry else { return Err(not_a_line()) };
+    let vertices: usize = parts.iter().map(Vec::len).sum();
+    if vertices > most {
+        return Err(too_many_vertices(what, vertices));
+    }
+    let lonlat =
+        rustgis_data::Dataset::converted_to_lonlat(to, geometry).ok_or_else(|| format!("{what} can't be given in longitude/latitude"))?;
+    let Geometry::Line(parts) = &*lonlat else { return Err(not_a_line()) };
+    // (Before parts are joined, which leaves out a vertex given twice.)
+    if parts.iter().flatten().any(|c| !c.is_finite() || c.x.abs() > 540.0 || c.y.abs() > 90.0) {
+        return Err(format!("{what}'s vertices aren't all longitude/latitude: check the coordinate system of {name}"));
+    }
+    joined_parts(parts).ok_or_else(|| format!("{what}'s parts don't join end to end in order, so it isn't one line: split it first"))
+}
+
+fn too_many_vertices(what: &str, n: usize) -> String {
+    let most = rustgis_map::layout::MAX_SECTION_VERTICES;
+    format!("{what} has {n} vertices, more than the {most} a path section holds: simplify it first (tool simplify)")
+}
+
+/// A line's parts as one run of vertices, each part starting where the last ended (±180° being one
+/// meridian); `None` when one doesn't.
+fn joined_parts(parts: &[Vec<Coord>]) -> Option<Vec<Coord>> {
+    let mut path: Vec<Coord> = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for part in parts.iter().filter(|part| !part.is_empty()) {
+        let skip = match (path.last(), part.first()) {
+            (Some(a), Some(b)) if !same_place(a, b) => return None,
+            (Some(_), Some(_)) => 1,
+            _ => 0,
+        };
+        path.extend(part.iter().skip(skip).copied());
+    }
+    Some(path)
+}
+
+/// The vertices, in longitude/latitude, of the line profile `command` reads with `p` (#5194), for a
+/// path section to take: the points given, the line made of them, or the feature `row` of the line
+/// layer `lines`. `Err` says why a path section can't hold it.
+pub fn profiled_path(s: &Session, command: &str, p: &Value) -> Result<Vec<Coord>, String> {
+    let most = rustgis_map::layout::MAX_SECTION_VERTICES;
+    let path = match command {
+        "profile.create" => points(p)?,
+        "profile.autoComplete" => auto_complete_path(s, p)?.to_vec(),
+        "profile.crossSection" => cross_section_path(p)?.to_vec(),
+        "profile.alongLine" | "profile.alongSelected" => {
+            let name = profile_lines(p)?;
+            let l = s
+                .map()
+                .layer_by_name(name)
+                .filter(|l| l.geometry_type() == GeometryType::Polyline)
+                .ok_or_else(|| format!("no line layer '{name}'"))?;
+            let row = p.get("row").and_then(Value::as_u64).and_then(|r| usize::try_from(r).ok()).ok_or("no line was noted")?;
+            let feature = l.dataset.features.row(row);
+            let geometry = feature.as_ref().and_then(|f| f.geometry()).ok_or("the line profiled is gone")?;
+            let to = l.dataset.lonlat_conversion().map_err(|e| format!("{name}: {e}"))?;
+            section_run(&to, &geometry, name, "that line")?
+        }
+        _ => return Err(format!("{command} has no line to put on a layout")),
+    };
+    if path.len() > most {
+        return Err(too_many_vertices("that line", path.len()));
+    }
+    Ok(path)
 }
 
 /// `profile.autoComplete`'s line: from its first point through its second on to the raster's edge.
@@ -703,12 +876,17 @@ pub fn profile_reads_ahead(s: &Session, command: &str, p: &Value) -> bool {
 /// The elevation raster `layer` names under `paths`, as [`super::workflows::ground_along`] reads it
 /// for `command`: for a layer read in place from a file, the part of its file under them (#4597).
 pub(super) fn ground(s: &mut Session, p: &Value, paths: &[&[Coord]], command: &str) -> Result<super::workflows::Read, String> {
+    let input = ground_input(s, p, paths)?;
+    super::workflows::ground_along(s, &input, &super::workflows::Along::of(paths), command)
+}
+
+/// The elevation raster [`ground`] reads.
+pub(super) fn ground_input(s: &Session, p: &Value, paths: &[&[Coord]]) -> Result<super::workflows::Input, String> {
     if paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
         return Err("a coordinate is not a number".into());
     }
     let layer = super::given_layer(s.map(), p, "layer").ok_or("layer (an elevation raster) is required")??;
-    let input = super::workflows::Input::of_layer(layer)?;
-    super::workflows::ground_along(s, &input, &super::workflows::Along::of(paths), command)
+    super::workflows::Input::of_layer(layer)
 }
 
 /// Sample count for `profile.*`: a whole number from 2 to `MAX_PROFILE_SAMPLES` (default 200);
@@ -838,8 +1016,8 @@ fn count_remaining_lines(
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
             }
             let Some(f) = features.row(*r) else { continue };
-            let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
-            let Some(g) = rustgis_data::Dataset::converted_to_lonlat(to, g) else {
+            let Some(g) = f.geometry().filter(|g| matches!(**g, Geometry::Line(_))) else { continue };
+            let Some(g) = rustgis_data::Dataset::converted_to_lonlat(to, &g) else {
                 unplaced += 1;
                 continue;
             };
@@ -895,8 +1073,8 @@ fn selected_lines(s: &Session, p: &Value, all: bool, cap: usize, stop_at_cap: bo
         #[cfg(target_arch = "wasm32")]
         let _ = idx;
         let Some(f) = l.dataset.features.row(*r) else { continue };
-        let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
-        let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, g) else {
+        let Some(g) = f.geometry().filter(|g| matches!(**g, Geometry::Line(_))) else { continue };
+        let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, &g) else {
             unplaced += 1;
             continue;
         };

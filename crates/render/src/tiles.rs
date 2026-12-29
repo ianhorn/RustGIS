@@ -181,10 +181,10 @@ fn fade(mut l: PlacedLabel, opacity: f32) -> PlacedLabel {
     l
 }
 
-/// The address `t` is fetched from: wrapped for an anonymous read when `t.anonymous` is set,
+/// The address `t` is fetched from: wrapped for an anonymous read when the layer or the date shown takes one,
 /// while keeping `t.url` itself clean for display and saving.
 fn fetch_url(t: &TileLayer) -> String {
-    if t.anonymous { rustgis_tiles::s3::anonymous_once(&t.url) } else { t.url.clone() }
+    if t.reads_anonymously(&t.url) { rustgis_tiles::s3::anonymous_once(&t.url) } else { t.url.clone() }
 }
 
 /// How the tiles crate sees a tile layer.
@@ -216,6 +216,7 @@ pub fn spec(t: &TileLayer) -> Spec {
 /// order, as [`source_layers::of_metadata`](rustgis_data::source_layers::of_metadata) keeps
 /// them. `None` for other tile layers, and while the archive's header is on its way.
 pub fn source_layers(t: &TileLayer) -> Option<Vec<String>> {
+    let _guard = t.open_guard.enter();
     let kind = match t.kind {
         TileKind::PmTiles => Kind::PmTiles,
         TileKind::MbTiles => Kind::MbTiles,
@@ -239,6 +240,7 @@ pub(crate) fn known_attributions(t: &TileLayer) -> rustgis_tiles::source::KnownA
 /// raster tiles and a cloud-optimised GeoTIFF do, vector tiles and a style don't, and an archive
 /// is known once its header is read (`None` until then; its error when it can't be).
 pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
+    let _guard = t.open_guard.enter();
     let archive = |kind| rustgis_tiles::source::archive_holds_vectors(kind, &fetch_url(t)).map(|v| v.map(|vectors| !vectors));
     match t.kind {
         TileKind::Raster | TileKind::Cog => Ok(Some(true)),
@@ -292,6 +294,7 @@ pub fn labelled_tile_layers(map: &Map, camera: &Camera) -> Vec<(u64, String)> {
 /// Where a MapLibre style layer's root properties place the map; `Ok(None)` while the style is
 /// still loading (asking starts loading it). Other tile layers have no view of their own.
 pub fn style_view(t: &TileLayer) -> Result<Option<rustgis_tiles::style::StyleView>, String> {
+    let _guard = t.open_guard.enter();
     if t.kind != TileKind::Style {
         return Ok(Some(Default::default()));
     }
@@ -2674,12 +2677,10 @@ pub(crate) mod tests {
             DrawCmd::Image { .. } => false,
             _ => true,
         }));
-        // Blended, or a style that draws more than raster tiles: still a picture.
+        // Blended, the frame is the CPU's; a style that draws more than raster tiles is a picture.
         m.tiles[0].opacity = 1.0;
         m.tiles[0].blend = rustgis_map::effects::Blend::Multiply;
-        let Some(RenderOutput::Gpu(scene)) = crate::render_backend(&mut m, &view, Backend::Gpu) else { panic!("a gpu scene") };
-        assert!(scene.cmds.iter().any(|c| matches!(c, DrawCmd::Image { .. })));
-        assert!(!scene.cmds.iter().any(|c| matches!(c, DrawCmd::Tiles { .. })));
+        assert!(matches!(crate::render_backend(&mut m, &view, Backend::Gpu), Some(RenderOutput::Cpu(_))));
         m.tiles[0].blend = rustgis_map::effects::Blend::Normal;
         m.tiles.insert(0, TileLayer::new("Blue", TileKind::Style, "https://tiles.test/style.json"));
         crate::render_complete(&mut m, &view).unwrap();
@@ -2755,11 +2756,39 @@ pub(crate) mod tests {
         m.tiles[0].blend = rustgis_map::effects::Blend::Screen;
         let p = pixel(&mut m);
         assert!(p[0] > 220 && p[1] > 80 && p[2] > 0xE0, "{p:?}");
+        // Added: the red alone and the blue alone, summed.
+        m.tiles[0].blend = rustgis_map::effects::Blend::Normal;
+        let blue = pixel(&mut m);
+        let over = m.tiles.remove(0);
+        let red = pixel(&mut m);
+        m.tiles.insert(0, over);
+        m.tiles[0].blend = rustgis_map::effects::Blend::Add;
+        let p = pixel(&mut m);
+        assert!((0..3).all(|c| p[c].abs_diff(red[c].saturating_add(blue[c])) <= 1) && p != blue, "{red:?} + {blue:?}: {p:?}");
         // And in the mosaic warped onto another projection (the globe shades it a little).
         m.tiles[0].blend = rustgis_map::effects::Blend::Multiply;
         m.projection = Projection::Globe;
         let p = pixel(&mut m);
         assert!(p[0] < 60 && p[1] < 40 && p[2] < 60, "{p:?}");
+    }
+
+    /// With no other tile layer beneath it, one blends with the basemap (#2521): added to a white
+    /// one it leaves it white, on the globe and in another projection too, where it is warped.
+    #[test]
+    fn a_blended_tile_layer_alone_blends_with_the_basemap() {
+        serve();
+        for projection in [Projection::WebMercator, Projection::Globe, Projection::Custom("EPSG:3035".into())] {
+            let mut m = Map::new("Map");
+            (m.graticule, m.basemap) = (false, rustgis_map::Basemap::Blank);
+            m.set_projection(projection.clone());
+            let paper = pixel(&mut m);
+            m.tiles.push(TileLayer::new("Blue", TileKind::Style, "https://tiles.test/style.json"));
+            let blue = pixel(&mut m);
+            assert!(blue[0] < 100, "{projection:?}: {blue:?}");
+            m.tiles[0].blend = rustgis_map::effects::Blend::Add;
+            let p = pixel(&mut m);
+            assert!((0..4).all(|c| p[c] >= paper[c]), "{projection:?}: {p:?} on {paper:?}");
+        }
     }
 
     /// A layout page drawn while a map frame's tiles are still on their way says so, for the
@@ -2801,6 +2830,7 @@ pub(crate) mod tests {
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 hide_graticule: false,
+                theme: None,
                 border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                 border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2855,6 +2885,43 @@ pub(crate) mod tests {
             Some("every tile in view failed: http status: 400 (1 tile)"),
             "margin-only Ready tile must not hide all-failed on-screen tiles"
         );
+    }
+
+    #[test]
+    fn tile_metadata_uses_the_layers_kept_guard() {
+        use rustgis_data::open_guard::{Guard, Kept, with_guard};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (name, kind, prime_sources) in [
+            ("style.json", TileKind::Style, false),
+            ("pictures.mbtiles", TileKind::MbTiles, false),
+            ("sources.mbtiles", TileKind::MbTiles, true),
+            ("pictures.pmtiles", TileKind::PmTiles, false),
+            ("sources.pmtiles", TileKind::PmTiles, true),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"{}").unwrap();
+            let guard = Guard::new(vec![root.clone()], std::slice::from_ref(&path), "guarded metadata");
+            let mut t = TileLayer::new(name, kind, path.to_string_lossy());
+            t.open_guard = with_guard(Some(guard), Kept::now);
+            if prime_sources {
+                super::source_layers(&t);
+            }
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: bound the background file read
+            loop {
+                let result = if kind == TileKind::Style {
+                    super::style_view(&t).map(|v| v.is_some())
+                } else {
+                    super::draws_pictures(&t).map(|v| v.is_some())
+                };
+                if result != Ok(false) {
+                    assert!(matches!(&result, Err(e) if e.contains("guarded metadata")), "{name}: {result:?}");
+                    break;
+                }
+                assert!(std::time::Instant::now() < end);
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// #4607: a style draws labels of its own only when it has a shown symbol layer: one of

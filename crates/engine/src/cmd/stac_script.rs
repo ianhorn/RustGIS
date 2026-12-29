@@ -36,6 +36,8 @@ pub fn commands() -> Vec<C> {
             .effects(crate::policy::Effects::NONE)
             .null_path_in_memory()
             .view()
+            .scoped_read(crate::ScopedRead::SearchArea)
+            .read_ahead("Make Search Area", true, super::stac_area::ahead)
             .params(
                 r#"{"as"?: "python" (default, pystac-client)|"notebook" (.ipynb)|"bash" (curl)|"cmd" (Windows, curl)|"r" (httr2)|"rust" (ureq), "path"?: ".py, .ipynb, .sh, .cmd or .bat, .r, .rs file to write the script to as well, as its kind says (replaced when it is there)", "url"?: the API's address (as stac.search takes it), "collections"?: ids, "bbox"?: [west, south, east, north]|"view", "intersects"?: "selection"|a GeoJSON geometry, "layer"?, "buffer"?, "unit"?, "datetime"?, "limit"?, "maxCloud"?, "sortby"?, "connection"?: refused, a script holds no login, "anonymous"?: bool (the search sends no saved login, so none is refused)} → {fileName, text, kind, url: the address the script searches, path?: the file written}. The script holds the search stac.search describes and always asks with a POST of its body (the pane GETs a search with no area). It holds no login: a connection or an address with a password or a token is refused, and so is a static catalog, which has no search to ask."#,
             ),
@@ -123,8 +125,8 @@ struct Request {
 }
 
 /// Writes the search the STAC pane describes as a script. It runs on the calling thread: building
-/// the body is a few lines of JSON, and a selection area reads at most `area::MAX_FEATURES` features'
-/// geometries, the same bounded read `stac.area` makes on the calling thread.
+/// the body is a few lines of JSON, a selection area reads at most `area::MAX_FEATURES` features'
+/// geometries, and an area that is widened is made ahead (`stac_area::ahead`).
 fn export(s: &mut Session, p: &Value) -> CmdResult {
     // `ps` reads a key that isn't text as absent, which would write another kind, search another
     // API or drop the date: refused, as `bbox` of a wrong type is.
@@ -243,6 +245,9 @@ fn unknown_field(body: &Value) -> Option<&str> {
     body.as_object()?.keys().map(String::as_str).find(|k| !KNOWN.contains(k))
 }
 
+/// Where the Python script and notebook can fail when the pane's search works (#5960), said in both.
+const NEEDS_ITEM_SEARCH: &str = "pystac-client stops with DoesNotConformTo, before it searches, on an API that doesn't advertise Item Search.\nIf yours does that, export the search as bash, cmd, R or Rust instead: those post to /search directly.";
+
 /// The Python of the search, as `pystac-client` asks it.
 fn python_code(r: &Request) -> Result<String, String> {
     if let Some(k) = unknown_field(&r.body) {
@@ -262,7 +267,12 @@ fn python_code(r: &Request) -> Result<String, String> {
 }
 
 fn python(r: &Request) -> Result<String, String> {
-    Ok(format!("# A STAC search, from RustGIS ({}).\n# Needs: pip install pystac-client\n\n{}", comment_text(&r.api), python_code(r)?))
+    let note = NEEDS_ITEM_SEARCH.replace('\n', "\n# ");
+    Ok(format!(
+        "# A STAC search, from RustGIS ({}).\n# Needs: pip install pystac-client\n# {note}\n\n{}",
+        comment_text(&r.api),
+        python_code(r)?
+    ))
 }
 
 /// The search as a Jupyter notebook (nbformat 4.5): what it is, the install, the search.
@@ -277,8 +287,9 @@ fn notebook(r: &Request) -> Result<String, String> {
         c
     };
     let intro = format!(
-        "# A STAC search\n\nMade by RustGIS from the search in its STAC pane. It asks `{}`.\n",
-        comment_text(&r.api).replace('`', "'")
+        "# A STAC search\n\nMade by RustGIS from the search in its STAC pane. It asks `{}`.\n\n{}\n",
+        comment_text(&r.api).replace('`', "'"),
+        NEEDS_ITEM_SEARCH
     );
     let doc = json!({
         "nbformat": 4,
@@ -616,6 +627,20 @@ mod tests {
         r.body["filter"] = json!({"op": "="});
         assert!(python(&r).unwrap_err().contains("filter"));
         assert!(notebook(&r).is_err());
+    }
+
+    /// pystac-client refuses to search an API that doesn't advertise Item Search, so both its
+    /// scripts say so and name the ones that post anyway (#5960).
+    #[test]
+    fn the_pystac_scripts_say_what_they_need_of_the_api() {
+        let r = request(&["x"]);
+        let text = python(&r).unwrap();
+        let header: Vec<&str> = text.lines().take_while(|l| !l.is_empty()).collect();
+        assert!(header.iter().all(|l| l.starts_with("# ")), "{text}");
+        assert!(header.iter().any(|l| l.contains("DoesNotConformTo")), "{text}");
+        let nb: Value = serde_json::from_str(&notebook(&r).unwrap()).unwrap();
+        assert!(nb["cells"][0]["source"].to_string().contains("DoesNotConformTo"));
+        assert!(!bash(&r).unwrap().contains("DoesNotConformTo"));
     }
 
     #[test]

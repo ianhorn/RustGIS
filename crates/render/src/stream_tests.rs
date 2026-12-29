@@ -832,6 +832,7 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -868,6 +869,8 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,
@@ -1673,6 +1676,7 @@ fn layout_export_rejects_unopened_local_shapefiles_and_required_masks() {
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 hide_graticule: false,
+                theme: None,
                 border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                 border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2874,13 +2878,13 @@ fn a_selection_keeps_the_sample_and_draws_its_own_pass() {
     let background = plain.pixmap.pixel(2, 2).unwrap();
     let held = &linked.layers[0].dataset.features;
     let (row, c) = (0..held.len())
-        .filter_map(|r| match held.geometry(r) {
+        .filter_map(|r| match held.geometry(r).as_deref() {
             Some(Geometry::Point(c)) => Some((r, *c)),
             _ => None,
         })
         .find(|(_, c)| plain.pixmap.pixel(px(*c).0, px(*c).1) == Some(background))
         .expect("a held point the sample left out");
-    let same = resident.layers[0].dataset.features.rows().position(|f| f.geometry() == Some(&Geometry::Point(c))).unwrap();
+    let same = resident.layers[0].dataset.features.rows().position(|f| f.geometry().as_deref() == Some(&Geometry::Point(c))).unwrap();
     let (x, y) = px(c);
     linked.layers[0].selection = vec![row];
     resident.layers[0].selection = vec![same];

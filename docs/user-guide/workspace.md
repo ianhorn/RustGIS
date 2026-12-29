@@ -324,7 +324,7 @@ A QGIS project (`.qgs`, or a `.qgz` archive) opens as a new map of the current p
 on the desktop, or **Project › New › QGIS Project…** (`project.importQgis={"path": "…/towns.qgs"}`).
 The QGIS Project picker filters for `.qgs` and `.qgz` files on both desktop and web.
 Its layers come in the layer tree's order, each from its file (GeoPackage, Shapefile, GeoJSON,
-GeoTIFF and the other formats RustGIS reads, a SpatiaLite table, a GPX file's waypoints, routes
+GeoTIFF and the other formats RustGIS reads, a GPX file's waypoints, routes
 or tracks), a CSV of points or WKT geometry, XYZ tiles (raster or vector, from their address),
 an MBTiles file on this computer (raster or vector), a PMTiles archive (raster or vector, a file
 or a web address) or a web service, unchecked layers and groups hidden. A web service's layer
@@ -356,7 +356,9 @@ layer comes in empty with its fields, as QGIS opens it (QGIS doesn't save its fe
 virtual layer that selects every column of one file's layer (`SELECT * FROM t`, with or without
 a `WHERE` clause, its fields named with or without the table, or no query) comes in as that
 layer, the clause its filter; another query, or one on a layer that isn't a file's (a memory,
-CSV, database or web layer), is noted. Vector tiles are drawn in RustGIS's colours, noted: QGIS's own vector tile style (and a
+CSV, database or web layer), is noted. A file or CSV layer without geometry (such as a GeoPackage attribute table or a
+CSV without coordinates) comes in as a standalone table, noted; its filter and other layer
+settings aren't applied. Vector tiles are drawn in RustGIS's colours, noted: QGIS's own vector tile style (and a
 MapLibre style it was made from) isn't read. A PostGIS or SQL Server table isn't connected to on
 import. On the desktop, the notes name a saved connection to its database to log in to and add
 the table from: one already saved, else one made from the project's (without its password, at
@@ -1038,6 +1040,11 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       **Delete**. A recorded tool's step is named after the tool.
     - In the Browser pane, a click on a task opens its steps; **Run All Steps** is in its context
       menu.
+    - On the desktop, a run's tools, routes, simulations and queries are worked out in the
+      background first, as a script's are: the status bar shows **Run Task** and **Cancel**, and a
+      cancelled run adds nothing. From the first step of any other kind, the rest holds the window
+      until it finishes, except the task's SQL query steps before any step that reaches outside the
+      project, which still run in the background.
     - A task from a file (`.rgistask`, or inside a project or a package) can't read or write files,
       use the network, run other software or perform actions reserved to the user. Its built-in analysis tools may still name their output layers with a plain
       name: one with `/`, `\`, `.` or `:` (a folder, an extension or a drive) makes the task count
@@ -1135,7 +1142,10 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   version that lost each time, by area, until it is dismissed. **Package for the Field**
   and **Bring Back** carry an area to a phone and its edits back (see [Field Work](field-work.md)).
   **Feature Cache** prepares
-  every layer's geometry for the current projection (Fill, Empty, Cancel, Auto Cache).
+  every layer's geometry for the current projection (Fill, Empty, Cancel, Auto Cache). On the
+  desktop, Fill and turning Auto Cache on run in the background: Cancel stops the fill after the
+  layer it is on, and turns Auto Cache off. In the browser, and after a change of projection with
+  Auto Cache on, the fill runs at once and can't be cancelled.
 - **Settings › Customize** chooses the ribbon's tabs and the Quick Access Toolbar's extra
   buttons. Settings and Help always remain visible. **Help** opens the user guide and the
   **Diagnostic Monitor** (frame rate, draw time, data size).

@@ -689,11 +689,94 @@ fn origin(url: &str) -> &str {
     url.get(..end).unwrap_or(url)
 }
 
+/// Where the option that starts `whole`, a parameter between two `&`, ends at a `;` ([`query_params`]).
+/// One pass, no further than that: an address can be long and hostile.
+fn option_end(whole: &str) -> Option<usize> {
+    let name = whole.split(['=', ';']).next().unwrap_or_default();
+    // Quotes in other parameters (`map=O'Brien`) are only text.
+    let mut quotes = ["filter", "cql_filter"].iter().any(|f| name.eq_ignore_ascii_case(f));
+    let mut at = 0;
+    while let Some(rest) = whole.get(at..).filter(|r| !r.is_empty()) {
+        // A quoted part, plain or encoded, ends at the next quote of its kind.
+        let kind =
+            [["'", "%27"], ["\"", "%22"]].into_iter().find_map(|k| k.into_iter().find(|m| rest.starts_with(m)).map(|m| (k, m.len())));
+        if quotes && let Some((kind, open)) = kind {
+            let after = rest.get(open..).unwrap_or_default();
+            let quote = |i: &usize| after.get(*i..).and_then(|r| kind.into_iter().find(|m| r.starts_with(m))).map(|m| i + m.len());
+            match after.char_indices().find_map(|(i, _)| quote(&i)) {
+                Some(close) => {
+                    at += open + close;
+                    continue;
+                }
+                // One that nothing closes is text, as are any after it.
+                None => quotes = false,
+            }
+        }
+        let named = |after: &str| {
+            let name = after.find(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c))).unwrap_or(after.len());
+            name > 0 && after.get(name..).is_some_and(|r| r.starts_with('='))
+        };
+        if rest.strip_prefix(';').is_some_and(named) {
+            return Some(at);
+        }
+        at += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+/// A query's parameters, each with the separator before it. With `semicolons`, one also ends at a
+/// `;` that another `name=` follows, as WFS servers take it (`map=m;sortBy=name`); any other `;`
+/// is part of the value, as is one in a filter's quoted text (`CQL_FILTER=name='a;COUNT=1'`).
+fn query_params(q: &str, semicolons: bool) -> impl Iterator<Item = (char, &str)> {
+    let mut parameters = q.split('&').map(|p| ('&', p));
+    let mut rest = parameters.next();
+    std::iter::from_fn(move || {
+        let (sep, text) = rest?;
+        let Some(at) = semicolons.then(|| option_end(text)).flatten() else {
+            rest = parameters.next();
+            return Some((sep, text));
+        };
+        rest = text.get(at + 1..).map(|r| (';', r));
+        Some((sep, text.get(..at).unwrap_or_default()))
+    })
+}
+
+/// Whether a query is a WFS's, whose parameters `;` separates too. Other services' values can hold
+/// one (an ArcGIS `where`), so theirs are left whole.
+fn asks_wfs(q: &str) -> bool {
+    q.contains(';')
+        && query_params(q, true).any(|(_, kv)| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (k.eq_ignore_ascii_case("SERVICE") && v.eq_ignore_ascii_case("WFS"))
+                || (k.eq_ignore_ascii_case("REQUEST") && v.eq_ignore_ascii_case("GetFeature"))
+        })
+}
+
+/// A query with only the parameters whose name `keep` takes, and the separators between them.
+fn kept_params(q: &str, keep: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(q.len());
+    // What stood after a removed `&` parameter isn't joined to the one before it by its `;`.
+    let mut removed = None;
+    for (sep, kv) in query_params(q, asks_wfs(q)) {
+        let sep = if removed == Some('&') { '&' } else { sep };
+        if kv.is_empty() || !keep(kv.split('=').next().unwrap_or_default()) {
+            removed = Some(sep);
+            continue;
+        }
+        removed = None;
+        if !out.is_empty() {
+            out.push(sep);
+        }
+        out.push_str(kv);
+    }
+    out
+}
+
 /// The value of a query parameter, by its whole name (any case).
 pub(crate) fn query_value<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     let url = crate::login_address::inner(url);
     let q = url.split('#').next()?.split_once('?')?.1;
-    q.split('&').find_map(|kv| {
+    query_params(q, asks_wfs(q)).find_map(|(_, kv)| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         (if key == "token" { crate::address::normalized_name(k).as_deref() == Some("token") } else { k.eq_ignore_ascii_case(key) })
             .then_some(v)
@@ -826,19 +909,10 @@ fn endpoint(url: &str) -> String {
         return crate::login_address::inherit(url, &endpoint(bound.url));
     }
     let b = base(url);
-    let kept: Vec<&str> = url
-        .split('#')
-        .next()
-        .and_then(|u| u.split_once('?'))
-        .map(|(_, q)| q)
-        .unwrap_or("")
-        .split('&')
-        .filter(|kv| {
-            let k = kv.split_once('=').map(|(k, _)| k).unwrap_or(kv).to_ascii_lowercase();
-            !kv.is_empty() && !matches!(k.as_str(), "service" | "request" | "version" | "acceptversions" | "sections" | "f")
-        })
-        .collect();
-    if kept.is_empty() { b.to_string() } else { format!("{b}?{}", kept.join("&")) }
+    let q = url.split('#').next().and_then(|u| u.split_once('?')).map_or("", |(_, q)| q);
+    let operation = ["service", "request", "version", "acceptversions", "sections", "f"];
+    let kept = kept_params(q, |k| !operation.iter().any(|o| k.eq_ignore_ascii_case(o)));
+    if kept.is_empty() { b.to_string() } else { format!("{b}?{kept}") }
 }
 
 /// The part of an address before its query.
@@ -3826,15 +3900,13 @@ pub fn max_decoded_bytes() -> usize {
 }
 
 /// A non-empty `sortBy=...` query parameter in `url`, in any case.
-/// Splits on both `&` and `;` so semicolon-delimited options never ride along with `sortBy`.
+/// A `;` separates here whatever the address, not only a WFS's ([`asks_wfs`]): this is copied from a
+/// service's address to its requests, which can go to another host, so what follows a `;`, any `;`
+/// (a token, say), never rides along with `sortBy`.
 fn wfs_sort_param(url: &str) -> Option<&str> {
-    crate::login_address::inner(url)
-        .split('#')
-        .next()
-        .and_then(|u| u.split_once('?'))
-        .map(|(_, q)| q)
-        .unwrap_or_default()
-        .split(['&', ';'])
+    let q = crate::login_address::inner(url).split('#').next().and_then(|u| u.split_once('?')).map_or("", |(_, q)| q);
+    query_params(q, true)
+        .map(|(_, kv)| kv.split(';').next().unwrap_or(kv))
         .find(|kv| kv.split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case("sortby") && !v.trim().is_empty()))
 }
 
@@ -3856,6 +3928,14 @@ fn carry_wfs_sort(first_url: &str, url: String) -> String {
     }
 }
 
+/// Whether a link followed from a sorted WFS request doesn't ask for its order ([`carry_wfs_sort`]).
+fn leaves_sort_out(first_url: &str, next: &str) -> bool {
+    is_get_feature(first_url) && wfs_sort_param(first_url).is_some() && wfs_sort_param(next).is_none()
+}
+
+/// What a read says that may hold a row without an id twice, and so lack another.
+const IDLESS_OVERLAP: &str = "possible overlap in rows without ids; all returned rows are kept and the read may be incomplete";
+
 /// Removes a query parameter in any case, preserving login bindings and fragments.
 fn without_query_param(query: &str, key: &str) -> String {
     if let Ok(Some(bound)) = crate::login_address::parse(query) {
@@ -3863,9 +3943,8 @@ fn without_query_param(query: &str, key: &str) -> String {
     }
     let (url, fragment) = query.split_once('#').map_or((query, None), |(u, f)| (u, Some(f)));
     let (base, q) = url.split_once('?').unwrap_or((url, ""));
-    let kept: Vec<&str> =
-        q.split('&').filter(|kv| !kv.is_empty() && !kv.split('=').next().is_some_and(|k| k.eq_ignore_ascii_case(key))).collect();
-    let out = if kept.is_empty() { base.to_string() } else { format!("{base}?{}", kept.join("&")) };
+    let kept = kept_params(q, |k| !k.eq_ignore_ascii_case(key));
+    let out = if kept.is_empty() { base.to_string() } else { format!("{base}?{kept}") };
     if let Some(f) = fragment { format!("{out}#{f}") } else { out }
 }
 
@@ -4054,6 +4133,271 @@ pub(crate) fn with_heights(query: &str, z: bool, m: bool) -> String {
         .fold(query.to_string(), |q, (key, _)| if given(&q, key).is_some() { q } else { with_query_value(&q, key, "true") })
 }
 
+/// The vertical system an ArcGIS layer's description says its heights are in.
+#[derive(Debug)]
+pub(crate) struct ArcgisVertical {
+    pub(crate) block: crate::crs_block::CrsBlock,
+    /// The loss to say for heights in one that can't be recorded (EPSG doesn't have it), which
+    /// `block` has as unknown.
+    pub(crate) dropped: Option<crate::loss::Note>,
+    /// Whether the description says the layer has heights. A map service's may not say.
+    pub(crate) has_z: bool,
+}
+
+/// What `layer`'s description says of the vertical system of its heights; its answers name none.
+/// `None` when the description names none, or says the layer has no heights, and for a `query` that
+/// asks for no heights or for a vertical system of its own (`outSR`). A server asked for another
+/// horizontal system leaves the heights as they are.
+pub(crate) fn arcgis_vertical(layer: &serde_json::Value, query: &str) -> Option<ArcgisVertical> {
+    use crate::crs_block::CrsBlock;
+    let off = |key: &str| given(query, key).is_some_and(|v| v.eq_ignore_ascii_case("false"));
+    let own = given(query, "outSR").is_some_and(|v| {
+        let system = crate::address::percent_decode(v).to_ascii_uppercase();
+        ["VCS", "VERT"].iter().any(|k| system.contains(k))
+    });
+    let has_z = layer.get("hasZ").and_then(serde_json::Value::as_bool);
+    if has_z == Some(false) || off("returnZ") || off("returnGeometry") || own {
+        return None;
+    }
+    let has_z = has_z == Some(true);
+    // How the layer is stored, then the system its extent is given in.
+    [layer.get("sourceSpatialReference"), layer.pointer("/extent/spatialReference")].into_iter().flatten().find_map(|reference| {
+        let code =
+            |key: &str| reference.get(key).and_then(serde_json::Value::as_u64).and_then(|c| u32::try_from(c).ok()).filter(|c| *c != 0);
+        let codes = [code("latestVcsWkid"), code("vcsWkid")];
+        if let Some(block) = codes.into_iter().flatten().find_map(CrsBlock::of_epsg) {
+            return Some(ArcgisVertical { block, dropped: None, has_z });
+        }
+        if let Some(code) = codes.into_iter().flatten().next() {
+            let dropped = crate::raster::wkt::vertical_dropped(&format!("code {code}"));
+            return Some(ArcgisVertical { block: CrsBlock::unknown(), dropped: Some(dropped), has_z });
+        }
+        let wkt = reference.get("wkt")?.as_str()?;
+        let mut notes: crate::loss::Notes = crate::raster::wkt::vertical_note(wkt).into_iter().collect();
+        // Heights above an ellipsoid are unknown below, whichever datum's: its horizontal system isn't
+        // read for that, as one without a code would take a place among the custom ones.
+        let block = crate::raster::wkt::vertical_recorded(wkt, None, &mut notes)?;
+        if block.is_ellipsoidal() {
+            // Its answers can be in another datum than the description's, their heights as stored.
+            let dropped = crate::raster::wkt::vertical_dropped("heights above the ellipsoid");
+            return Some(ArcgisVertical { block: CrsBlock::unknown(), dropped: Some(dropped), has_z });
+        }
+        Some(ArcgisVertical { block, dropped: notes.into_iter().next(), has_z })
+    })
+}
+
+/// Whether a GeoJSON answer (`bytes`) holds at least one 3D position (`[x, y, z]`) inside its
+/// geometries, scanned without allocating a JSON tree.
+fn geojson_has_height(bytes: &[u8]) -> bool {
+    use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    const MAX_DEPTH: usize = 64;
+
+    enum Mode {
+        Root,
+        Features,
+        Feature,
+        Geometries,
+        Geometry,
+        Coords,
+    }
+
+    struct Scan<'a> {
+        mode: Mode,
+        depth: usize,
+        found: &'a mut bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for Scan<'_> {
+        type Value = ();
+
+        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+            if *self.found || self.depth >= MAX_DEPTH {
+                IgnoredAny::deserialize(d)?;
+                return Ok(());
+            }
+            d.deserialize_any(self)
+        }
+    }
+
+    enum Elem {
+        Number(bool),
+        Other,
+    }
+
+    struct CoordElem<'a> {
+        depth: usize,
+        found: &'a mut bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for CoordElem<'_> {
+        type Value = Elem;
+
+        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> std::result::Result<Elem, D::Error> {
+            if *self.found || self.depth >= MAX_DEPTH {
+                IgnoredAny::deserialize(d)?;
+                return Ok(Elem::Other);
+            }
+            d.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for CoordElem<'_> {
+        type Value = Elem;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a coordinate value or nested coordinate array")
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Elem, E> {
+            Ok(Elem::Number(true))
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Elem, E> {
+            Ok(Elem::Number(true))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Elem, E> {
+            Ok(Elem::Number(v.is_finite()))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Elem, A::Error> {
+            scan_coords(&mut seq, self.depth + 1, self.found)?;
+            Ok(Elem::Other)
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Elem, E> {
+            Ok(Elem::Other)
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Elem, E> {
+            Ok(Elem::Other)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Elem, E> {
+            Ok(Elem::Other)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Elem, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Elem::Other)
+        }
+    }
+
+    fn scan_coords<'de, A: SeqAccess<'de>>(seq: &mut A, depth: usize, found: &mut bool) -> std::result::Result<(), A::Error> {
+        let mut index = 0usize;
+        let mut finite_xy = true;
+        while let Some(elem) = seq.next_element_seed(CoordElem { depth, found })? {
+            if *found {
+                return Err(de::Error::custom("found"));
+            }
+            match elem {
+                Elem::Number(finite) => {
+                    if index < 2 {
+                        finite_xy &= finite;
+                    } else if index == 2 && finite_xy && finite {
+                        *found = true;
+                        return Err(de::Error::custom("found"));
+                    }
+                }
+                Elem::Other => {
+                    finite_xy = false;
+                }
+            }
+            index = index.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    impl<'de> Visitor<'de> for Scan<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("GeoJSON")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                let next = match (&self.mode, key.as_ref()) {
+                    (Mode::Root, "features") => Some(Mode::Features),
+                    (Mode::Root | Mode::Feature, "geometry") => Some(Mode::Geometry),
+                    (Mode::Root | Mode::Geometry, "geometries") => Some(Mode::Geometries),
+                    (Mode::Root | Mode::Geometry, "coordinates") => Some(Mode::Coords),
+                    _ => None,
+                };
+                match next {
+                    Some(mode) => map.next_value_seed(Scan { mode, depth: self.depth + 1, found: self.found })?,
+                    None => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                if *self.found {
+                    return Err(de::Error::custom("found"));
+                }
+            }
+            Ok(())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            match self.mode {
+                Mode::Features => {
+                    while seq.next_element_seed(Scan { mode: Mode::Feature, depth: self.depth + 1, found: self.found })?.is_some() {
+                        if *self.found {
+                            return Err(de::Error::custom("found"));
+                        }
+                    }
+                }
+                Mode::Geometries => {
+                    while seq.next_element_seed(Scan { mode: Mode::Geometry, depth: self.depth + 1, found: self.found })?.is_some() {
+                        if *self.found {
+                            return Err(de::Error::custom("found"));
+                        }
+                    }
+                }
+                Mode::Coords => scan_coords(&mut seq, self.depth + 1, self.found)?,
+                _ => while seq.next_element::<IgnoredAny>()?.is_some() {},
+            }
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+            Ok(())
+        }
+    }
+
+    let mut found = false;
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let _ = Scan { mode: Mode::Root, depth: 0, found: &mut found }.deserialize(&mut de);
+    found
+}
+
+/// Applies `vertical` from an ArcGIS layer's description to a decoded dataset, reporting an
+/// unrecordable vertical system once when the features have heights.
+fn apply_arcgis_vertical(ds: &mut crate::Dataset, report: &mut crate::ReadReport, vertical: Option<ArcgisVertical>) {
+    let (block, dropped) = vertical.map(|v| (v.block, v.dropped)).unzip();
+    if ds.features.rows().any(crate::has_height) {
+        report.messages.extend(dropped.flatten());
+    }
+    // Heights without one are in an unknown one.
+    ds.record_vertical(block);
+}
+
 /// The note of an ArcGIS layer with measures read in GeoJSON, which its server writes without them
 /// even when asked.
 fn measures_left_out() -> crate::loss::Note {
@@ -4210,20 +4554,11 @@ fn is_legacy_wfs_query(url: &str) -> bool {
 /// Replaces WFS presentation parameters, retaining the query, filters and authentication.
 /// Hits use the default XML format; feature pages retain the requested GeoJSON format.
 fn wfs_page_url(url: &str, offset: Option<usize>, size: usize, order: Option<&str>) -> String {
-    let kept = url
-        .split('#')
-        .next()
-        .and_then(|u| u.split_once('?'))
-        .map(|(_, q)| q)
-        .unwrap_or_default()
-        .split('&')
-        .filter(|kv| {
-            let key = kv.split_once('=').map(|(k, _)| k).unwrap_or(kv);
-            !["STARTINDEX", "COUNT", "RESULTTYPE"].iter().any(|k| key.eq_ignore_ascii_case(k))
-                && (offset.is_some() || !key.eq_ignore_ascii_case("OUTPUTFORMAT"))
-        })
-        .collect::<Vec<_>>()
-        .join("&");
+    let q = url.split('#').next().and_then(|u| u.split_once('?')).map_or("", |(_, q)| q);
+    let kept = kept_params(q, |key| {
+        !["STARTINDEX", "COUNT", "RESULTTYPE"].iter().any(|k| key.eq_ignore_ascii_case(k))
+            && (offset.is_some() || !key.eq_ignore_ascii_case("OUTPUTFORMAT"))
+    });
     let url = with_query(base(url), &kept);
     match offset {
         Some(offset) => {
@@ -4242,8 +4577,7 @@ fn wfs_schema_url(url: &str) -> Option<String> {
     wfs_type_name(url)?;
     let inner = crate::login_address::inner(url).split('#').next()?;
     let (base, query) = inner.split_once('?')?;
-    let kept = query.split('&').filter(|kv| {
-        let key = kv.split('=').next().unwrap_or_default();
+    let kept = kept_params(query, |key| {
         ![
             "REQUEST",
             "OUTPUTFORMAT",
@@ -4262,7 +4596,7 @@ fn wfs_schema_url(url: &str) -> Option<String> {
         .iter()
         .any(|k| key.eq_ignore_ascii_case(k))
     });
-    let schema = format!("{base}?REQUEST=DescribeFeatureType&{}", kept.collect::<Vec<_>>().join("&"));
+    let schema = format!("{base}?REQUEST=DescribeFeatureType&{kept}");
     Some(crate::login_address::inherit(url, &schema))
 }
 
@@ -4607,6 +4941,10 @@ pub struct Pages {
     sort_dropped: Option<String>,
     /// Whether an ArcGIS layer read in GeoJSON would lack measures it has ([`measures_left_out`]).
     measures: bool,
+    /// The vertical system an ArcGIS layer's description gives its heights ([`arcgis_vertical`]).
+    vertical: Option<ArcgisVertical>,
+    /// Whether the caller accepts [`Step::Decoded`] from protocol buffer answers ([`begin_with_pbf`]).
+    decode_pbf: bool,
     /// How an ArcGIS layer's description says it is drawn (its `drawingInfo`, an object), or what
     /// says why it couldn't be read, until taken ([`Pages::take_drawing_info`]).
     drawing_info: Option<Result<serde_json::Value, String>>,
@@ -4624,7 +4962,8 @@ enum Phase {
     /// asks for, so the pages are as long as this one).
     First { paging: Option<ArcgisPaging> },
     /// A WFS hits response, used when its GeoJSON gives no next link.
-    WfsHits { received: usize, duplicates: usize, ids: Option<std::collections::HashSet<String>> },
+    /// `unordered`: as in [`Phase::Linked`].
+    WfsHits { received: usize, duplicates: usize, ids: Option<std::collections::HashSet<String>>, unordered: bool },
     /// WFS offsets count returned rows, while ids prevent overlapping pages adding duplicates.
     WfsOffsets {
         matched: u64,
@@ -4644,6 +4983,9 @@ enum Phase {
         received: usize,
         duplicates: usize,
         ids: Option<std::collections::HashSet<String>>,
+        /// Whether a link of a sorted read left out its `sortBy` ([`carry_wfs_sort`]), so its page
+        /// may be in another order and repeat rows, which only ids show.
+        unordered: bool,
     },
     /// An ArcGIS page, `size` long from an offset, in `order`. `start` is the first such page's
     /// first feature (a server that ignores the offset sends it again), once it is read; until
@@ -4692,7 +5034,9 @@ enum WfsOrder {
     OverlapSecondPass {
         key: String,
         prev_page: std::collections::HashSet<WfsPageMark>,
-        pages_left: usize,
+        /// Pages read, at most [`MAX_LINKED_PAGES`] whatever total the server gave: how many the
+        /// rows take isn't known, as it may cap these pages below the first pass's.
+        pages: usize,
     },
 }
 
@@ -4715,7 +5059,7 @@ fn split_page(bytes: &[u8]) -> Result<Option<(serde_json::Value, Vec<Box<RawValu
     Ok(Some((serde_json::Value::Object(rest.map_err(|e| e.to_string())?), features)))
 }
 
-/// Most linked pages (`Phase::Linked`) followed in one read, even if each page returns few items.
+/// Most linked pages (`Phase::Linked`), or pages of a second WFS pass, followed in one read, even if each page returns few items.
 const MAX_LINKED_PAGES: usize = 10_000;
 /// Most consecutive linked pages without a new feature followed before stopping an endless chain of `next` links.
 const MAX_EMPTY_LINKED_PAGES: usize = 50;
@@ -4828,6 +5172,8 @@ fn start(url: &str, max: usize, pbf: bool) -> Step {
         paging_failed: None,
         sort_dropped: None,
         measures: false,
+        vertical: None,
+        decode_pbf: pbf,
         // A query asking for a window of its own skips the description that says how it is drawn.
         drawing_info: (arcgis && !paged).then(|| Err(WINDOW_DRAWING.to_string())),
     }))
@@ -4855,6 +5201,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
         } else {
             (None, 0)
         };
+        let unordered = leaves_sort_out(url, &next);
         (
             next,
             Phase::Linked {
@@ -4864,6 +5211,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
                 received,
                 duplicates,
                 ids,
+                unordered,
             },
         )
     } else if limited
@@ -4880,7 +5228,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
             Phase::Offsets { size, order: paging.order, start: None, first: Some(first), pbf: false, smaller: 0, fallback_size: size },
         )
     } else if wfs {
-        (wfs_page_url(url, None, 0, None), Phase::WfsHits { received: features.len(), duplicates: 0, ids: None })
+        (wfs_page_url(url, None, 0, None), Phase::WfsHits { received: features.len(), duplicates: 0, ids: None, unordered: false })
     } else {
         let total = doc.get("totalFeatures").and_then(serde_json::Value::as_u64);
         let note = if legacy_wfs { wfs_short_note(url, total, features.len()).map(crate::loss::Note::plain) } else { None };
@@ -4903,6 +5251,8 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
         paging_failed: None,
         sort_dropped: None,
         measures: false,
+        vertical: None,
+        decode_pbf: false,
         drawing_info: None,
     };
     pages.advance()
@@ -4961,18 +5311,46 @@ impl Pages {
     /// Takes the answer to [`next_url`](Self::next_url) (or why it couldn't be fetched): the next
     /// address to fetch, or the collection as read. A layer read in GeoJSON because its protocol
     /// buffer pages couldn't be read says so in its note.
-    pub fn land(self, answer: Result<Vec<u8>, String>) -> Step {
+    pub fn land(mut self, answer: Result<Vec<u8>, String>) -> Step {
         let measures = self.measures;
+        let vertical = self.vertical.take();
+        let decode_pbf = self.decode_pbf;
         match self.land_noted(answer) {
             // Carried to the next page, whichever reading goes on with it.
             Step::Fetch(mut pages) => {
                 pages.measures |= measures;
+                pages.vertical = pages.vertical.or(vertical);
+                pages.decode_pbf |= decode_pbf;
                 Step::Fetch(pages)
             }
-            // Protocol buffers asked for by the query itself hold them.
-            Step::Done(bytes, mut notes) if measures && bytes.trim_ascii_start().starts_with(b"{") => {
-                notes.push(measures_left_out());
+            Step::Decoded(mut ds, mut report, note) => {
+                apply_arcgis_vertical(&mut ds, &mut report, vertical);
+                Step::Decoded(ds, report, note)
+            }
+            // Protocol buffers asked for by the query itself hold the measures.
+            Step::Done(bytes, mut notes) if bytes.trim_ascii_start().starts_with(b"{") => {
+                if measures {
+                    notes.push(measures_left_out());
+                }
+                // GeoJSON has no place for the vertical system.
+                if let Some(vertical) = vertical.filter(|v| v.has_z || geojson_has_height(&bytes)) {
+                    let named = vertical.block.name().map(crate::raster::wkt::vertical_dropped);
+                    notes.extend(vertical.dropped.or(named));
+                }
                 Step::Done(bytes, notes)
+            }
+            // A single PBF answer (e.g. a layer with no page size) keeps its description's vertical system.
+            Step::Done(bytes, notes) if decode_pbf && vertical.is_some() && crate::esripbf::is_esripbf(&bytes) => {
+                match crate::esripbf::read(&bytes, "query") {
+                    Ok((mut ds, mut report)) => {
+                        apply_arcgis_vertical(&mut ds, &mut report, vertical);
+                        let mut iter = notes.into_iter();
+                        let note = iter.next();
+                        report.messages.extend(iter);
+                        Step::Decoded(Box::new(ds), Box::new(report), note)
+                    }
+                    Err(_) => Step::Done(bytes, notes),
+                }
             }
             step => step,
         }
@@ -5058,7 +5436,10 @@ impl Pages {
         // feature type lacks the property), drop that sort before any rows are held and start
         // over cleanly, noting once that the address's sort wasn't applied. Once rows are
         // already held, keep them and stop with a loss notice rather than holding a second copy.
-        if is_get_feature(&self.url)
+        // A refused count (`RESULTTYPE=hits`) doesn't show a row is missing: it is left to the
+        // unreadable-total path below, which says so only where a page gave a larger total.
+        if !matches!(self.phase, Phase::WfsHits { .. })
+            && is_get_feature(&self.url)
             && let Some(sort_by) = query_value(&self.url, "SORTBY")
             && query_value(&self.next, "SORTBY").is_some()
             && wfs_sort_refused(&answer, sort_by)
@@ -5087,12 +5468,23 @@ impl Pages {
             let matched = match matched {
                 Ok(matched) => matched,
                 Err(why) => {
-                    return self.stop(crate::loss::Note::plain(format!(
-                        "the WFS total couldn't be read{why}; the features received may be incomplete"
-                    )));
+                    // A page that gave the total itself (`numberMatched`) shows rows are missing
+                    // whether or not the count can be read.
+                    let matched = self.doc.get("numberMatched").and_then(serde_json::Value::as_u64);
+                    let short = matched.filter(|m| usize::try_from(*m).map_or(true, |m| m > self.read()));
+                    return self.stop(match short {
+                        Some(m) => crate::loss::Note::loss(
+                            crate::loss::LossCode::DroppedFeature,
+                            format!("the WFS total couldn't be read{why}; the first page said {m} match, so the rest aren't read"),
+                        ),
+                        None => crate::loss::Note::plain(format!(
+                            "the WFS total couldn't be read{why}; the features received may be incomplete"
+                        )),
+                    });
                 }
             };
-            let Phase::WfsHits { received, duplicates, ids } = &mut self.phase else { return self.finish(None) };
+            let Phase::WfsHits { received, duplicates, ids, unordered } = &mut self.phase else { return self.finish(None) };
+            let unordered = *unordered;
             let offset = (*received).max(self.features.len());
             if self.features.len() > self.max {
                 return self.finish_at_max();
@@ -5109,10 +5501,8 @@ impl Pages {
                 }
             };
             if matched == self.features.len() as u64 {
-                if dup_count > 0 && self.features.iter().any(|f| feature_id(f).is_none()) {
-                    return self.stop(crate::loss::Note::plain(
-                        "possible overlap in rows without ids; all returned rows are kept and the read may be incomplete",
-                    ));
+                if (dup_count > 0 || unordered) && self.features.iter().any(|f| feature_id(f).is_none()) {
+                    return self.stop(crate::loss::Note::plain(IDLESS_OVERLAP));
                 }
                 return self.finish(None);
             }
@@ -5126,7 +5516,7 @@ impl Pages {
                 ));
             }
             let unidentified: std::collections::HashSet<u64> = self.features.iter().filter_map(|f| unidentified_hash(f)).collect();
-            let overlap = dup_count > 0 && !unidentified.is_empty();
+            let overlap = (dup_count > 0 || unordered) && !unidentified.is_empty();
             let size = offset.min(self.max).max(1);
             if (offset as u64) >= matched {
                 self.phase = Phase::WfsOffsets {
@@ -5170,7 +5560,7 @@ impl Pages {
             };
             return self.advance();
         }
-        if let Phase::WfsOffsets { matched, offset, size, order, .. } = &mut self.phase {
+        if let Phase::WfsOffsets { offset, size, order, .. } = &mut self.phase {
             if let WfsOrder::Describe { refusal } = order {
                 let bytes = match answer {
                     Ok(bytes) => bytes,
@@ -5231,10 +5621,8 @@ impl Pages {
                 let page_size = (*size).clamp(1, FEATURE_LIMIT);
                 *size = page_size;
                 *offset = 0;
-                // Bound requests in the second pass even if the server caps sorted pages smaller.
-                let pages_left = usize::try_from((*matched).div_ceil(page_size as u64)).unwrap_or(usize::MAX).saturating_add(1);
                 let next = wfs_page_url(&self.url, Some(0), page_size, Some(&key));
-                *order = WfsOrder::OverlapSecondPass { key, prev_page: std::collections::HashSet::new(), pages_left };
+                *order = WfsOrder::OverlapSecondPass { key, prev_page: std::collections::HashSet::new(), pages: 0 };
                 self.from = std::mem::replace(&mut self.next, next);
                 return self.advance();
             }
@@ -5279,6 +5667,7 @@ impl Pages {
             let has = |key: &str| layer.as_ref().and_then(|l| l.get(key)).and_then(serde_json::Value::as_bool);
             let (z, m) = (has("hasZ"), has("hasM"));
             self.url = with_heights(&self.url, z != Some(false), m != Some(false));
+            self.vertical = layer.as_ref().and_then(|l| arcgis_vertical(l, &self.url));
             // A query that turned them down, or gives none of the geometry, loses none.
             let off = |key: &str| given(&self.url, key).is_some_and(|v| v.eq_ignore_ascii_case("false"));
             self.measures = m == Some(true)
@@ -5388,7 +5777,7 @@ impl Pages {
         let mut unfollowable_next = false;
         let following = match &mut self.phase {
             Phase::WfsOffsets { matched, offset, size, ids, unidentified, overlap, duplicates, order } => {
-                if let WfsOrder::OverlapSecondPass { key, prev_page, pages_left } = order {
+                if let WfsOrder::OverlapSecondPass { key, prev_page, pages } = order {
                     let returned = more.len();
                     if returned == 0 {
                         let key = key.clone();
@@ -5427,9 +5816,7 @@ impl Pages {
                     }
                     if self.features.len() as u64 == *matched {
                         if *overlap {
-                            return self.stop(crate::loss::Note::plain(
-                                "possible overlap in rows without ids; all returned rows are kept and the read may be incomplete",
-                            ));
+                            return self.stop(crate::loss::Note::plain(IDLESS_OVERLAP));
                         }
                         return self.finish(None);
                     }
@@ -5442,9 +5829,20 @@ impl Pages {
                         return self.finish_at_max();
                     }
                     *offset = offset.saturating_add(returned);
-                    *pages_left = pages_left.saturating_sub(1);
+                    *pages += 1;
                     *prev_page = current_page;
-                    if (*offset as u64) >= *matched || *pages_left == 0 {
+                    // Counted by the rows the server gave, those already held too, so one that repeats them
+                    // can't go on forever: the rows held can be fewer than the limit when this stops.
+                    if (*offset as u64) < *matched && (*offset >= self.max || *pages >= MAX_LINKED_PAGES) {
+                        let (key, offset, pages) = (key.clone(), *offset, *pages);
+                        return self.stop(crate::loss::Note::loss(
+                            crate::loss::LossCode::DroppedOverLimit,
+                            format!(
+                                "the WFS pages overlap; a second read ordered by {key} stopped at its limit, after {offset} rows in {pages} pages; the rest aren't read"
+                            ),
+                        ));
+                    }
+                    if (*offset as u64) >= *matched {
                         let key = key.clone();
                         return self.stop(crate::loss::Note::loss(
                             crate::loss::LossCode::DroppedFeature,
@@ -5575,9 +5973,7 @@ impl Pages {
                         ));
                     }
                     if overlap {
-                        return self.stop(crate::loss::Note::plain(
-                            "possible overlap in rows without ids; all returned rows are kept and the read may be incomplete",
-                        ));
+                        return self.stop(crate::loss::Note::plain(IDLESS_OVERLAP));
                     }
                     return self.finish(None);
                 }
@@ -5597,7 +5993,7 @@ impl Pages {
                 }
                 exceeded(&page).then(|| arcgis_page_url(&self.url, read + more.len(), *size, order.as_deref()))
             }
-            Phase::Linked { total, pages, empty_streak, received, duplicates, ids } => {
+            Phase::Linked { total, pages, empty_streak, received, duplicates, ids, unordered } => {
                 *total = (*total).max(page.get("totalFeatures").and_then(serde_json::Value::as_u64));
                 *pages += 1;
                 let returned = more.len();
@@ -5612,6 +6008,7 @@ impl Pages {
                     *empty_streak = 0;
                 }
                 let next = next_page(&self.next, &page).map(|n| carry_wfs_sort(&self.url, n));
+                *unordered |= next.as_deref().is_some_and(|n| leaves_sort_out(&self.url, n));
                 if next.is_some() {
                     if *empty_streak >= MAX_EMPTY_LINKED_PAGES {
                         let what = if ids.is_some() { "pages in a row without a new feature" } else { "empty pages in a row" };
@@ -5659,18 +6056,18 @@ impl Pages {
                 self.advance()
             }
             None if matches!(self.phase, Phase::Linked { .. }) && is_wfs_query(&self.url) => {
-                let Phase::Linked { received, duplicates, ids, .. } =
-                    std::mem::replace(&mut self.phase, Phase::WfsHits { received: 0, duplicates: 0, ids: None })
+                let Phase::Linked { received, duplicates, ids, unordered, .. } =
+                    std::mem::replace(&mut self.phase, Phase::WfsHits { received: 0, duplicates: 0, ids: None, unordered: false })
                 else {
                     return self.finish(None);
                 };
                 // A next-link chain can end at a server cap too; verify the accumulated total.
                 self.from = self.url.clone();
                 self.next = wfs_page_url(&self.url, None, 0, None);
-                self.phase = Phase::WfsHits { received, duplicates, ids };
+                self.phase = Phase::WfsHits { received, duplicates, ids, unordered };
                 self.advance()
             }
-            None if let Phase::Linked { total, duplicates, .. } = self.phase
+            None if let Phase::Linked { total, duplicates, unordered, .. } = self.phase
                 && is_legacy_wfs_query(&self.url) =>
             {
                 let read = self.features.len();
@@ -5693,6 +6090,10 @@ impl Pages {
                         (duplicates > 0 && total != Some(read as u64)).then(|| {
                             crate::loss::Note::plain("the WFS pages overlap; the features read may be incomplete")
                         })
+                    })
+                    .or_else(|| {
+                        ((duplicates > 0 || unordered) && self.features.iter().any(|f| feature_id(f).is_none()))
+                            .then(|| crate::loss::Note::plain(IDLESS_OVERLAP))
                     });
                 self.finish(note)
             }
@@ -5704,6 +6105,12 @@ impl Pages {
                 && duplicates > 0 =>
             {
                 self.finish(Some(crate::loss::Note::plain("the WFS pages overlap; the features read may be incomplete")))
+            }
+            // A set `COUNT` asks for no total to check against, but what isn't known is still said.
+            None if matches!(self.phase, Phase::Linked { unordered: true, .. })
+                && self.features.iter().any(|f| feature_id(f).is_none()) =>
+            {
+                self.finish(Some(crate::loss::Note::plain(IDLESS_OVERLAP)))
             }
             None => self.finish(None),
         }
@@ -9332,7 +9739,7 @@ mod tests {
             assert!(second_pass_calls <= 2);
         }
 
-        // Request budget: at most ceil(matched / size) + 1 = ceil(4 / 2) + 1 = 3 pages.
+        // A server that sends one sorted row a page is read to the total, and no further.
         let mut sorted_pages = 0usize;
         let (bytes, note) = join_pages_note(url, first.to_vec(), 100, |next| {
             match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
@@ -9341,18 +9748,19 @@ mod tests {
                 (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
                 (_, Some(idx), Some("label")) => {
                     sorted_pages += 1;
-                    // Distinct already-held id each time so repeat detection doesn't trip first.
+                    // An id already held, other than the page before's, so repeat detection doesn't trip first.
                     let id = match idx {
                         "0" => "roads.1",
                         "1" => "roads.2",
-                        _ => "roads.3",
+                        "2" => "roads.3",
+                        _ => "roads.1",
                     };
                     Ok(format!(r#"{{"features":[{{"id":"{id}"}}]}}"#).into_bytes())
                 }
                 _ => panic!("unexpected request: {next}"),
             }
         });
-        assert_eq!(sorted_pages, 3);
+        assert_eq!(sorted_pages, 4);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 3);
         let note = note.unwrap();
         assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
@@ -9654,6 +10062,39 @@ mod tests {
         assert!(note.text.contains("sort") && note.text.contains("wasn't applied"), "{note:?}");
     }
 
+    /// A refused `RESULTTYPE=hits` request after a sorted page leaves no rows known to be missing:
+    /// the rows are kept with a plain notice, not a loss (#6005).
+    #[test]
+    fn wfs_refused_hits_request_of_a_sorted_read_is_not_a_loss() {
+        let url = "https://x.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000&sortBy=road_id";
+        let exception = br#"<ows:ExceptionReport version="2.0.0" xmlns:ows="http://www.opengis.net/ows/1.1">
+            <ows:Exception exceptionCode="InvalidParameterValue" locator="sortBy"/></ows:ExceptionReport>"#;
+        for refusal in [Err("http status: 400".to_string()), Ok(exception.to_vec())] {
+            let (bytes, note) = super::join_pages(url, 100, |u| match (query_value(u, "RESULTTYPE"), query_value(u, "STARTINDEX")) {
+                (None, None) => Ok(br#"{"features":[{"id":"roads.9"},{"id":"roads.8"}]}"#.to_vec()),
+                (Some("hits"), _) => refusal.clone(),
+                _ => panic!("unexpected request: {u}"),
+            })
+            .unwrap();
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(doc["features"].as_array().unwrap().len(), 2);
+            let [note] = &note[..] else { panic!("{note:?}") };
+            assert_eq!(note.loss, None, "{note:?}");
+            assert!(note.text.contains("total couldn't be read"), "{note:?}");
+
+            // A first page that gave a larger total itself shows the read is short.
+            let (_, note) = super::join_pages(url, 100, |u| match (query_value(u, "RESULTTYPE"), query_value(u, "STARTINDEX")) {
+                (None, None) => Ok(br#"{"numberMatched":5,"numberReturned":2,"features":[{"id":"roads.9"},{"id":"roads.8"}]}"#.to_vec()),
+                (Some("hits"), _) => refusal.clone(),
+                _ => panic!("unexpected request: {u}"),
+            })
+            .unwrap();
+            let [note] = &note[..] else { panic!("{note:?}") };
+            assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
+            assert!(note.text.contains("5 match"), "{note:?}");
+        }
+    }
+
     /// When a WFS address's `sortBy` is refused after earlier sorted rows were collected, the
     /// collected rows are kept and the read stops with a loss notice instead of restarting with a
     /// second copy.
@@ -9798,6 +10239,194 @@ mod tests {
         });
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 3);
         assert_eq!(note, None);
+    }
+
+    /// Rows without ids can't be told apart, so a sorted read that followed a link without its sort,
+    /// or saw ids repeated, says they may overlap though the total matches; a clean one says nothing.
+    #[test]
+    fn wfs_linked_rows_without_ids_say_a_possible_overlap() {
+        let v2 = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
+        let v1 = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=1.1.0&REQUEST=GetFeature&TYPENAME=roads";
+        let counted = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=1000";
+        let opaque = "https://wfs.example.org/wfs?cursor=page2";
+        let kvp = "?service=wfs&request=getfeature&typenames=roads&startindex=2&count=2";
+        let (idless, ids) = (r#"{"id":"r.1"},{"properties":{"a":1}}"#, r#"{"id":"r.1"},{"id":"r.2"}"#);
+        // The address, its sort, the link, the first page, the second, and whether the note is due.
+        let cases = [
+            (v2, "&sortBy=a", opaque, idless, r#"{"id":"r.3"}"#, true),
+            (v2, "&sortBy=a", opaque, ids, r#"{"id":"r.3"}"#, false),
+            (v2, "&sortBy=a", kvp, idless, r#"{"id":"r.3"}"#, false),
+            (v2, "", opaque, idless, r#"{"id":"r.3"}"#, false),
+            (v1, "&sortBy=a", kvp, idless, r#"{"id":"r.1"},{"id":"r.3"}"#, true),
+            (v1, "&sortBy=a", kvp, ids, r#"{"id":"r.1"},{"id":"r.3"}"#, false),
+            (v1, "&sortBy=a", kvp, idless, r#"{"id":"r.3"}"#, false),
+            // A count of the user's own asks for no total.
+            (counted, "&sortBy=a", opaque, idless, r#"{"id":"r.3"}"#, true),
+            (counted, "&sortBy=a", opaque, ids, r#"{"id":"r.3"}"#, false),
+            (counted, "&sortBy=a", kvp, idless, r#"{"id":"r.3"}"#, false),
+        ];
+        for (url, sort, next, first, second, said) in cases {
+            let url = format!("{url}{sort}");
+            let (bytes, note) = super::join_pages(&url, 100, |u| {
+                Ok(if query_value(u, "RESULTTYPE") == Some("hits") {
+                    r#"<FeatureCollection numberMatched="3"/>"#.to_string()
+                } else if u == url {
+                    format!(r#"{{"totalFeatures":3,"features":[{first}],"links":[{{"rel":"next","href":"{next}"}}]}}"#)
+                } else {
+                    format!(r#"{{"totalFeatures":3,"features":[{second}]}}"#)
+                }
+                .into_bytes())
+            })
+            .unwrap();
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(doc["features"].as_array().unwrap().len(), 3, "{url} {next}");
+            let overlap = note.iter().any(|n| n.loss.is_none() && n.text.contains("possible overlap in rows without ids"));
+            assert_eq!(overlap, said, "{url} {next} {first}: {note:?}");
+        }
+    }
+
+    /// A `;` in a filter's quoted text is the text's, plain or encoded, so such a read is still paged
+    /// and its filter sent whole.
+    #[test]
+    fn a_wfs_filters_quoted_semicolon_stays_in_it() {
+        let base = "https://x.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
+        for filter in [
+            "name='a;COUNT=1'",
+            "name='a%3BCOUNT=1'",
+            "name=%27a;COUNT=1%27",
+            "name='it''s;COUNT=1' AND b='c;d=2'",
+            "\"a;COUNT=1\"='it'",
+            "%22it's;COUNT=1%22=2",
+        ] {
+            for count in ["", "&COUNT=50000"] {
+                let url = format!("{base}{count}&CQL_FILTER={filter}");
+                assert_eq!(query_value(&url, "CQL_FILTER"), Some(filter));
+                assert!(is_wfs_query(&url), "{url}");
+                let page = wfs_page_url(&url, Some(5), 5, None);
+                assert_eq!(query_value(&page, "CQL_FILTER"), Some(filter), "{page}");
+                assert_eq!(query_value(&page, "COUNT"), Some("5"), "{page}");
+            }
+        }
+        // So it is for a filter that is itself after a `;`.
+        let after = "https://x.org/wfs?SERVICE=WFS;CQL_FILTER=name='a;COUNT=1'&REQUEST=GetFeature&TYPENAMES=roads";
+        assert_eq!(query_value(after, "CQL_FILTER"), Some("name='a;COUNT=1'"));
+        // However many quotes and separators it has.
+        let long = format!("{base}&CQL_FILTER={}", "'a;b=\"'".repeat(200_000));
+        assert!(query_value(&long, "CQL_FILTER").is_some_and(|f| f.len() == 1_400_000));
+        let many = format!("{base};{}sortBy=b", "a=1;".repeat(200_000));
+        assert_eq!(query_value(&many, "sortBy"), Some("b"));
+        // After the text, and by an apostrophe that opens none, it separates as before.
+        assert_eq!(query_value(&format!("{base}&CQL_FILTER=name='a';sortBy=b"), "sortBy"), Some("b"));
+        assert_eq!(query_value(&format!("{base}&map=O'Brien;sortBy=b"), "sortBy"), Some("b"));
+        // Nor does one in another parameter hide what follows it from its count or its sort.
+        let counted = format!("{base}&map=O'Brien;COUNT=1000;CQL_FILTER=name='a'");
+        assert_eq!(query_value(&counted, "COUNT"), Some("1000"));
+        assert_eq!(query_value(&counted, "CQL_FILTER"), Some("name='a'"));
+        let sorted = format!("{base}&sortBy=owner's;token=T;CQL_FILTER=name='a'");
+        assert_eq!(super::wfs_sort_param(&sorted), Some("sortBy=owner's"));
+    }
+
+    /// A service's own operation is left off its address beside `;` options too, and a sort ends at any
+    /// `;`.
+    #[test]
+    fn a_wfs_endpoint_and_sort_leave_what_a_semicolon_sets_apart() {
+        assert_eq!(super::endpoint("https://x.org/wfs?map=m;REQUEST=GetCapabilities&SERVICE=WFS"), "https://x.org/wfs?map=m");
+        assert_eq!(
+            super::endpoint("https://x.org/wfs?REQUEST=GetCapabilities;map=m&SERVICE=WFS&token=t"),
+            "https://x.org/wfs?map=m&token=t"
+        );
+        assert_eq!(super::endpoint("https://x.org/ows?map=a;b=c&SERVICE=WMS&f=json"), "https://x.org/ows?map=a;b=c");
+        assert_eq!(super::wfs_sort_param("https://x.org/wfs?SERVICE=WFS&sortBy=name;junk"), Some("sortBy=name"));
+    }
+
+    /// Options after a `;` are read, kept and removed on their own in a WFS address, and only there.
+    #[test]
+    fn wfs_semicolon_options_are_parameters_of_their_own() {
+        let wfs = "https://x.org/wfs?map=m;sortBy=name;bbox=1,2&SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
+        assert_eq!(query_value(wfs, "map"), Some("m"));
+        assert_eq!(query_value(wfs, "SORTBY"), Some("name"));
+        assert_eq!(query_value(wfs, "bbox"), Some("1,2"));
+        let rest = "SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
+        assert_eq!(without_query_param(wfs, "sortby"), format!("https://x.org/wfs?map=m;bbox=1,2&{rest}"));
+        assert_eq!(without_query_param(wfs, "map"), format!("https://x.org/wfs?sortBy=name;bbox=1,2&{rest}"));
+        // What follows the removed one isn't joined to the parameter before it.
+        let after = "https://x.org/wfs?REQUEST=GetFeature&sortBy=name;bbox=1,2";
+        assert_eq!(without_query_param(after, "sortBy"), "https://x.org/wfs?REQUEST=GetFeature&bbox=1,2");
+        // Sorted already: neither the schema's key nor the first request's sort is added.
+        let page = wfs_page_url(wfs, Some(2), 2, Some("gid"));
+        assert!(page.contains("map=m;sortBy=name;bbox=1,2&") && !page.contains("gid"), "{page}");
+        assert_eq!(super::carry_wfs_sort("https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&sortBy=a", wfs.to_string()), wfs);
+        let schema = wfs_schema_url(wfs).unwrap();
+        assert!(schema.contains("map=m") && !schema.contains("sortBy") && !schema.contains("bbox"), "{schema}");
+        // A `;` that no name follows is the value's, and so is any in another service's address.
+        assert_eq!(query_value("https://x.org/wfs?SERVICE=WFS&map=a;b&c=1", "map"), Some("a;b"));
+        let arcgis = "https://x.org/rest/services/a/FeatureServer/0/query?where=n='a;b=1'&f=json";
+        assert_eq!(query_value(arcgis, "where"), Some("n='a;b=1'"));
+        assert_eq!(without_query_param(arcgis, "f"), arcgis.replace("&f=json", ""));
+    }
+
+    /// A sort after a `;` that the server refuses is dropped, and the options beside it stay.
+    #[test]
+    fn wfs_refused_semicolon_sort_keeps_the_options_beside_it() {
+        let url = "https://x.org/wfs?map=m;sortBy=nope;bbox=1,2&SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
+        let (bytes, note) = super::join_pages(url, 100, |u| {
+            assert!(query_value(u, "map") == Some("m") && query_value(u, "bbox") == Some("1,2"), "{u}");
+            if query_value(u, "SORTBY").is_some() {
+                return Err("HTTP 400".into());
+            }
+            Ok(match query_value(u, "RESULTTYPE") {
+                Some("hits") => br#"<FeatureCollection numberMatched="1"/>"#.to_vec(),
+                _ => br#"{"features":[{"id":"r.1"}]}"#.to_vec(),
+            })
+        })
+        .unwrap();
+        assert!(String::from_utf8(bytes).unwrap().contains("r.1"));
+        assert!(note.iter().any(|n| n.text.contains("sortBy wasn't applied")), "{note:?}");
+    }
+
+    /// The second pass goes on past a server's smaller cap on sorted pages, and ends at its own
+    /// limits, not at a total the server made up.
+    #[test]
+    fn wfs_second_pass_is_bounded_by_its_rows_not_the_servers_total() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
+        let schema = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="roads" type="t"/><xs:complexType name="t"><xs:sequence><xs:element name="gid" type="xs:int"/></xs:sequence></xs:complexType></xs:schema>"#;
+        let rows = |ids: &[usize]| {
+            let f: Vec<_> = ids.iter().map(|i| serde_json::json!({"id": format!("r.{i}"), "properties": {"gid": i}})).collect();
+            serde_json::json!({"features": f}).to_string().into_bytes()
+        };
+        // `sorted`: the ids of the second pass's page at an offset.
+        let read = |matched: u64, max: usize, sorted: &dyn Fn(usize) -> Vec<usize>| {
+            let mut asked = 0;
+            let (bytes, note) = join_pages_note(url, rows(&[1, 2, 3, 4]), max, |u| {
+                if query_value(u, "REQUEST") == Some("DescribeFeatureType") {
+                    return Ok(schema.to_vec());
+                }
+                if query_value(u, "RESULTTYPE") == Some("hits") {
+                    return Ok(format!(r#"<FeatureCollection numberMatched="{matched}"/>"#).into_bytes());
+                }
+                let at: usize = query_value(u, "STARTINDEX").unwrap().parse().unwrap();
+                if query_value(u, "SORTBY").is_none() {
+                    return Ok(rows(&[1, 2, 3, 4]));
+                }
+                asked += 1;
+                Ok(rows(&sorted(at)))
+            });
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (doc["features"].as_array().unwrap().len(), note, asked)
+        };
+        // One row a page, where the first pass's came four at a time.
+        let (n, note, asked) = read(8, 100, &|at| vec![at + 1]);
+        assert_eq!((n, asked), (8, 8), "{note:?}");
+        assert!(note.is_none_or(|n| n.loss.is_none()));
+        // Two pages sent in turn for ever, of a total no server holds.
+        let (n, note, asked) = read(u64::MAX, 100, &|at| if at % 4 == 0 { vec![1, 2] } else { vec![3, 4] });
+        let note = note.unwrap();
+        assert_eq!((n, asked, note.loss), (4, 50, Some(crate::loss::LossCode::DroppedOverLimit)), "{note:?}");
+        assert!(note.text.contains("after 100 rows in 50 pages"), "{note:?}");
+        // The same where the row limit is far off: the pages are bounded too.
+        let (_, note, asked) = read(u64::MAX, 1_000_000, &|at| vec![1 + at % 2]);
+        assert_eq!(asked, super::MAX_LINKED_PAGES);
+        assert_eq!(note.unwrap().loss, Some(crate::loss::LossCode::DroppedOverLimit));
     }
 
     /// KVP GetFeature `next` links keep the first request's `sortBy`; opaque links stay unchanged
@@ -10262,6 +10891,105 @@ mod tests {
         assert!(notes[0].contains("so it is read in GeoJSON") && notes[1].contains("measures"), "{notes:?}");
     }
 
+    /// The vertical system only a layer's description names is recorded with the heights its pages
+    /// give (#726), and said where it can't be: one EPSG doesn't have, or a layer read in GeoJSON.
+    #[test]
+    fn an_arcgis_layer_records_the_vertical_system_its_description_names() {
+        use crate::esripbf::tests::{page as flat, page_with_z as tall};
+        use crate::loss::LossCode::DroppedVerticalCrs;
+        let base = "https://x.org/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&outFields=*&f=geojson";
+        // The vertical system recorded, and the losses of it said.
+        let read = |query: &str, says: &str, pbf: Option<bool>| {
+            let mut step = begin_with_pbf(query, 100);
+            loop {
+                let answer = match step {
+                    Step::Fetch(ref pages) if !pages.next_url().contains("/query") => format!(
+                        r#"{{"objectIdField":"OBJECTID","maxRecordCount":2,"supportedQueryFormats":"JSON{}","advancedQueryCapabilities":{{"supportsPagination":true}}{says}}}"#,
+                        if pbf.is_some() { ", PBF" } else { "" }
+                    )
+                    .into_bytes(),
+                    Step::Fetch(ref pages) => {
+                        let first = query_value(pages.next_url(), "resultOffset") == Some("0");
+                        let ids: &[u64] = if first { &[1, 2] } else { &[3] };
+                        match pbf {
+                            Some(true) => tall(ids, first, "OBJECTID"),
+                            Some(false) => flat(ids, first, "OBJECTID"),
+                            None => br#"{"type":"FeatureCollection","features":[{"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[1,2,3]}}]}"#.to_vec(),
+                        }
+                    }
+                    Step::Decoded(ds, report, _) => {
+                        assert_eq!(ds.features.len(), 3);
+                        return (ds.crs_block, report.messages.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count());
+                    }
+                    Step::Done(_, notes) => return (None, notes.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count()),
+                    Step::Failed(e) => panic!("{e}"),
+                };
+                let Step::Fetch(pages) = step else { panic!("answered") };
+                step = (*pages).land(Ok(answer));
+            }
+        };
+        use crate::crs_block::CrsBlock;
+        let system = |vertical: &str| format!(r#","hasZ":true,"sourceSpatialReference":{{"wkid":4326{vertical}}}"#);
+        let block = CrsBlock::of_epsg;
+        let unknown = || Some(CrsBlock::unknown());
+        // The newer code first, then the older one where the newer isn't known.
+        assert_eq!(read(base, &system(r#","vcsWkid":5714,"latestVcsWkid":5714"#), Some(true)), (block(5714), 0));
+        assert_eq!(read(base, &system(r#","vcsWkid":105703,"latestVcsWkid":6360"#), Some(true)), (block(6360), 0));
+        assert_eq!(read(base, &system(r#","vcsWkid":5703,"latestVcsWkid":999999"#), Some(true)), (block(5703), 0));
+        // A description that doesn't say it has heights, whose answers do.
+        assert_eq!(read(base, r#","sourceSpatialReference":{"vcsWkid":5703}"#, Some(true)), (block(5703), 0));
+        assert_eq!(read(base, r#","hasZ":true,"extent":{"spatialReference":{"vcsWkid":5703}}"#, Some(true)), (block(5703), 0));
+        let wkt = r#","wkt":"GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],VERTCS[\"NAVD_1988\",VDATUM[\"North_American_Vertical_Datum_1988\"],PARAMETER[\"Vertical_Shift\",0.0],PARAMETER[\"Direction\",1.0],UNIT[\"Meter\",1.0]]""#;
+        let (named, said) = read(base, &format!(r#","hasZ":true,"sourceSpatialReference":{{{}}}"#, &wkt[1..]), Some(true));
+        assert!(named.is_some_and(|b| b.same_system(&block(5703).unwrap())) && said == 0);
+        // The ellipsoid's, which EPSG has no code for: unknown, and said.
+        assert_eq!(read(base, &system(r#","vcsWkid":115700,"latestVcsWkid":115700"#), Some(true)), (unknown(), 1));
+        // None named, or the query asked for another.
+        assert_eq!(read(base, &system(""), Some(true)), (unknown(), 0));
+        let asked = format!("{base}&outSR=%7B%22wkid%22%3A4326%2C%22vcsWkid%22%3A5773%7D");
+        assert_eq!(read(&asked, &system(r#","vcsWkid":5703"#), Some(true)), (unknown(), 0));
+        // Pages without heights have no vertical system to record or say.
+        assert_eq!(read(base, &system(r#","vcsWkid":5703"#), Some(false)), (None, 0));
+        assert_eq!(read(base, &system(r#","vcsWkid":115700"#), Some(false)), (None, 0));
+        // GeoJSON has no place for one.
+        assert_eq!(read(base, &system(r#","vcsWkid":5703"#), None), (None, 1));
+        assert_eq!(read(base, &system(r#","vcsWkid":115700"#), None), (None, 1));
+        assert_eq!(read(base, &system(""), None), (None, 0));
+        assert_eq!(read(base, r#","hasZ":false,"sourceSpatialReference":{"vcsWkid":5703}"#, None), (None, 0));
+        assert_eq!(read(&format!("{base}&returnZ=false"), &system(r#","vcsWkid":5703"#), None), (None, 0));
+        // When `hasZ` is omitted from the description, GeoJSON notes the dropped vertical system only
+        // when the returned geometry actually carries heights.
+        assert_eq!(read(base, r#","sourceSpatialReference":{"vcsWkid":5703}"#, None), (None, 1));
+        assert_eq!(read(base, r#","sourceSpatialReference":{"vcsWkid":115700}"#, None), (None, 1));
+        let mut flat_geojson = begin_with_pbf(base, 100);
+        let flat_desc = br#"{"objectIdField":"OBJECTID","maxRecordCount":2,"supportedQueryFormats":"JSON","advancedQueryCapabilities":{"supportsPagination":true},"sourceSpatialReference":{"vcsWkid":5703}}"#;
+        let flat_body = br#"{"type":"FeatureCollection","features":[{"type":"Feature","id":1,"properties":{"z":[1,2,3]},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let Step::Fetch(p) = flat_geojson else { panic!("{flat_geojson:?}") };
+        flat_geojson = (*p).land(Ok(flat_desc.to_vec()));
+        let Step::Fetch(p) = flat_geojson else { panic!("{flat_geojson:?}") };
+        let Step::Done(_, flat_notes) = (*p).land(Ok(flat_body.to_vec())) else { panic!("expected GeoJSON Done") };
+        assert_eq!(flat_notes.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count(), 0);
+        // An explicit `f=pbf` query on a layer without a page size still records its description's
+        // vertical system via `begin_with_pbf`, while `begin` keeps returning raw bytes.
+        let pbf_query = "https://x.org/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&outFields=*&f=pbf";
+        for (vcs, expected_block, expected_losses) in [(5714u32, block(5714), 0usize), (115700, unknown(), 1)] {
+            let desc = format!(
+                r#"{{"objectIdField":"OBJECTID","supportedQueryFormats":"JSON, PBF","hasZ":true,"sourceSpatialReference":{{"wkid":4326,"vcsWkid":{vcs}}}}}"#
+            );
+            let Step::Fetch(p) = begin_with_pbf(pbf_query, 100) else { panic!("describe") };
+            let Step::Fetch(p) = (*p).land(Ok(desc.into_bytes())) else { panic!("fetch pbf") };
+            let Step::Decoded(ds, report, _) = (*p).land(Ok(tall(&[1, 2], false, "OBJECTID"))) else {
+                panic!("expected decoded PBF with vertical system");
+            };
+            assert_eq!(ds.crs_block, expected_block);
+            assert_eq!(report.messages.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count(), expected_losses);
+        }
+        let desc = br#"{"objectIdField":"OBJECTID","supportedQueryFormats":"JSON, PBF","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":5714}}"#;
+        let Step::Fetch(p) = begin(pbf_query, 100) else { panic!("describe") };
+        let Step::Fetch(p) = (*p).land(Ok(desc.to_vec())) else { panic!("fetch pbf") };
+        assert!(matches!((*p).land(Ok(tall(&[1, 2], false, "OBJECTID"))), Step::Done(_, _)));
+    }
+
     /// An ArcGIS layer whose description lists protocol buffers is read in `f=pbf` pages, in the
     /// order of its object ids, into one layer (#1326); [`begin`] keeps reading it in GeoJSON. A
     /// first page that can't be fetched, or comes but can't be read as one, has the layer read in
@@ -10446,7 +11174,7 @@ mod tests {
         assert!(note.contains("first 3 features"), "{note:?}");
         // The heights are kept across the pages joined.
         assert!(report.messages.is_empty(), "{:?}", report.messages);
-        assert!(ds.features.rows().all(|r| r.zm().and_then(crate::Zm::z).is_some_and(|z| z.len() == 1)));
+        assert!(ds.features.rows().all(|r| r.zm().as_deref().and_then(crate::Zm::z).is_some_and(|z| z.len() == 1)));
 
         let fresh = || Pages {
             url: query.into(),
@@ -10465,6 +11193,8 @@ mod tests {
             paging_failed: None,
             sort_dropped: None,
             measures: false,
+            vertical: None,
+            decode_pbf: true,
             drawing_info: None,
         };
         // A page in another coordinate system, or of another geometry type, isn't joined; one

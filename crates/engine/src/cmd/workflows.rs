@@ -100,7 +100,7 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("analysis.viewshed", "Visibility Analysis", "Analyze › Workflows", viewshed).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Viewshed", viewshed_work)
-            .params(r#"{"layer": elevation raster name|id, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "nearest" (default) | "bilinear" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
+            .params(r#"{"layer": elevation raster name|id, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "bilinear" (default) | "nearest" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
         C::new("analysis.lineOfSight", "Line Of Sight", "Analyze › Workflows", line_of_sight)
             .read_ahead("Line Of Sight", true, |s, p, _| Ok(line_of_sight_ahead(s, p).into()))
             .roles(&[])
@@ -528,11 +528,25 @@ impl Input {
 /// The part of a file read in place a command along a line reads ([`ground_along`]), with what
 /// reading it says: read on a thread of the app's before the command runs ([`ground_ahead`]), or
 /// as it runs.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Ground {
     /// `None` where the file isn't there now.
+    #[cfg(not(target_arch = "wasm32"))]
     read: Result<Option<Read>, String>,
+    #[cfg(not(target_arch = "wasm32"))]
     notes: Vec<super::gp::ReadNote>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Ground {
+    /// [`ground_ahead`]'s read made here, on a worker that goes on to work with it.
+    pub(crate) fn read(input: &Input, along: &Along) -> Option<Ground> {
+        ground_part(input, along).map(|part| read_ground(input, part))
+    }
+
+    /// The raster the command reads: the file's, or `held` where the file isn't there now.
+    pub(crate) fn raster<'a>(&'a self, held: &'a Raster) -> Result<&'a Raster, String> {
+        Ok(self.read.as_ref().map_err(Clone::clone)?.as_deref().unwrap_or(held))
+    }
 }
 
 /// The lines a command reads the ground along ([`ground_along`]): the longitude/latitude box of
@@ -560,12 +574,14 @@ impl Along {
 }
 
 /// What a prepared read of `command`'s ground `along` is kept by: the layer (by its id, which stays
-/// as it is renamed), its file and the box, so a read of another is never taken for it.
+/// as it is renamed), its file, whether its scales are applied and the box, so a read of another,
+/// or of the same in other units (`raster.scaled` meanwhile), is never taken for it.
 #[cfg(not(target_arch = "wasm32"))]
 fn ground_key(input: &Input, along: &Along, command: &str) -> String {
     let e = along.extent;
     let box_ = [e.min_x, e.min_y, e.max_x, e.max_y];
-    format!("ground:{command}:{}:{:?}:{box_:?}:{}", input.layer, input.file, along.round)
+    let scaled = !input.held.applied_scales.is_empty();
+    format!("ground:{command}:{}:{:?}:{scaled}:{box_:?}:{}", input.layer, input.file, along.round)
 }
 
 /// Whether the lines go across 180°, or lie across the own edge of a raster in degrees or in Web
@@ -645,19 +661,27 @@ fn drawing_refused(input: &Input, command: &str) -> Result<(), String> {
 /// [`rustgis_data::loss::LossCode::ApproximatedOverview`], with the size read and the raster's, as
 /// are values rounded as the file was read.
 pub(crate) fn ground_along(s: &mut Session, input: &Input, along: &Along, command: &str) -> Result<Read, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let ready = super::reads::take::<Ground>(s, &ground_key(input, along, command));
+    #[cfg(target_arch = "wasm32")]
+    let ready = None;
+    ground_prepared(s, input, along, command, ready)
+}
+
+/// [`ground_along`] with its read of the file already made, if it was.
+pub(crate) fn ground_prepared(s: &mut Session, input: &Input, along: &Along, command: &str, ready: Option<Ground>) -> Result<Read, String> {
     drawing_refused(input, command)?;
     let held = &input.held;
     let full = held.overview;
     // The browser has no files to read by path.
     #[cfg(target_arch = "wasm32")]
-    let _ = (along.extent, along.round, along.several);
+    let _ = (along.extent, along.round, along.several, ready);
     #[cfg(target_arch = "wasm32")]
     let why = "";
     // Why the raster the layer holds is read and not its file, when it has one.
     #[cfg(not(target_arch = "wasm32"))]
     let why = if let Some(part) = ground_part(input, along) {
         let on_window = s.statistics_window_thread == Some(std::thread::current().id());
-        let ready = super::reads::take::<Ground>(s, &ground_key(input, along, command));
         match ready.or_else(|| (!on_window).then(|| read_ground(input, part))) {
             Some(Ground { read, notes }) => {
                 if let Some(read) = read? {
@@ -998,23 +1022,22 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
         Some((file, said)) => {
             let dest = file.destination().to_path_buf();
             let path = dest.display().to_string();
+            // What making it had to say goes with the error of one that isn't put in place.
+            let with_said = |error: String| if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) };
             // Check again at installation because a companion can appear after staging.
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let revision = pam::Revision::of(&dest).map_err(|e| {
                     let error = super::exports::io_error(&e, &path);
-                    format!("{error}; could not check for an .aux.xml sidecar. Choose another output name and retry")
+                    with_said(format!("{error}; could not check for an .aux.xml sidecar. Choose another output name and retry"))
                 })?;
                 if revision != pam::Revision::embedded_only() {
-                    return Err(format!(
+                    return Err(with_said(format!(
                         "{path}: an .aux.xml sidecar appeared during writing. Move it aside or choose another output name and retry"
-                    ));
+                    )));
                 }
             }
-            file.commit().map_err(|e| {
-                let error = super::exports::io_error(&e, &path);
-                if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) }
-            })?;
+            file.commit().map_err(|e| with_said(super::exports::io_error(&e, &path)))?;
             #[cfg(not(target_arch = "wasm32"))]
             let layer = installed(layer, &dest);
             layer
@@ -2039,7 +2062,7 @@ pub(crate) fn model_graph(s: &Session, p: &Value) -> Result<(String, crate::proj
     };
     let g = match &model.graph {
         Some(graph) => graph.clone(),
-        None => crate::model::checked_steps_to_graph(&model.steps)?,
+        None => crate::model::checked_steps_to_graph_in(s, &model.steps)?,
     };
     Ok((model.name.clone(), g, s.item_trusted("model", &model.name)))
 }
@@ -2123,27 +2146,36 @@ pub(crate) fn model_changed_error(prepared: Option<&PreparedModel>, live: Option
 const SCRIPT_AHEAD: &str = "script.run";
 
 #[cfg(not(target_arch = "wasm32"))]
-/// `command` (`model.run` or `script.run`) run on a copy of the session, made on a thread of its
-/// own: it records what each tool it runs read and made, for the command to take instead of
-/// running them again, so what the run adds, says, logs and puts in Undo is the same as when it
-/// runs here. It stops at a tool that writes files, a plugin's or GeoLibre's, and at a script's
-/// line that may reach outside the session ([`runs_on_a_copy`]): from there the run here runs
-/// them as it always has. What it says and how it ends are the run here's to say.
+/// `command` (`model.run`, `script.run`, `task.run` or `notebook.run`) run on a copy of the
+/// session, made on a thread of its own: it records what each tool it runs read and made, for the
+/// command to take instead of running them again, so what the run adds, says, logs and puts in
+/// Undo is the same as when it runs here. It stops at a tool that writes files, a plugin's or
+/// GeoLibre's, and at a script's line, task's step or notebook's line that may reach outside the
+/// session ([`runs_on_a_copy`]): from there the run here runs them as it always has. What it says
+/// and how it ends are the run here's to say.
 pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> super::reads::ReadWork {
     ahead_on_copy_with_sql(s, command, p, Vec::new())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Like [`ahead_on_copy`], also preparing `trailing_sql` (`layer.addSql` lines appearing past the
-/// script's copy-ahead prefix and before any external-file step, #4846).
-fn ahead_on_copy_with_sql(
+/// Like [`ahead_on_copy`], also preparing `trailing_sql` (`layer.addSql` lines or task steps
+/// appearing past the copy-ahead prefix and before any external-file step, #4846).
+pub(crate) fn ahead_on_copy_with_sql(
     s: &Session,
     command: &'static str,
     p: &Value,
     trailing_sql: Vec<(usize, super::layer::SqlSpec)>,
 ) -> super::reads::ReadWork {
-    let name = if command == SCRIPT_AHEAD { "Run Script" } else { "Run Model" };
+    let name = match command {
+        SCRIPT_AHEAD => "Run Script",
+        "task.run" => "Run Task",
+        "notebook.run" => "Run Cells",
+        _ => "Run Model",
+    };
     let (project, trusted) = (s.project.clone(), s.trusted_models.clone());
+    // A task or notebook of the user's own stays one on the copy.
+    let (trusted_tasks, trusted_notebooks) = (s.trusted_tasks.clone(), s.trusted_notebooks.clone());
+    let item = item_snapshot(s, command, p);
     let readers = s.undo_memory.readers();
     let retained = readers.retain(crate::undo_memory::allocations(&project));
     // The copy takes and keeps the session's whole reads: a model's tools read a layer once.
@@ -2163,8 +2195,11 @@ fn ahead_on_copy_with_sql(
     let requests = s.diagnostics.capture();
     super::reads::ahead(name, command.into(), move || {
         let mut copy = Session::new(project);
+        copy.copied_rows = copy.project.maps.iter().flat_map(|m| &m.layers).map(|l| l.dataset.features.allocation_key()).collect();
         copy.requests_into = Some(requests);
         copy.trusted_models = trusted;
+        copy.trusted_tasks = trusted_tasks;
+        copy.trusted_notebooks = trusted_notebooks;
         copy.set_extensions(extensions);
         copy.view_size = view_size;
         // A zoom to one point on the copy goes where it goes here (Settings › Zoom › Point Scale).
@@ -2193,18 +2228,41 @@ fn ahead_on_copy_with_sql(
             let prefix = copy.run(command, &p);
             let mut ran = super::gp::ran_ahead(&mut copy);
             ran.retained = Some(retained);
-            // Only prepare trailing SQL when the copy prefix finished cleanly or stopped at the
-            // first non-copy line (`NOT_AHEAD`), never after an earlier prefix error (#4846).
-            let prefix_reached_tail = match &prefix {
-                Ok(_) => true,
-                Err(e) => e == super::gp::NOT_AHEAD,
+            ran.item = item;
+            // A script's trailing SQL is prepared only when the copy prefix finished cleanly or
+            // stopped at the first non-copy line (`NOT_AHEAD`), never after an earlier prefix
+            // error (#4846). A task's queries read nothing its other steps make, so those the
+            // copy didn't run are prepared whatever stopped it, except after a failed one (#5670).
+            let wanted = if command == "task.run" {
+                !ran.sql_steps.iter().any(|(_, query)| query.is_err())
+            } else {
+                match &prefix {
+                    Ok(_) => true,
+                    Err(e) => e == super::gp::NOT_AHEAD,
+                }
             };
-            if prefix_reached_tail && !trailing_sql.is_empty() {
-                ran.sql_steps = prepare_sql_steps(trailing_sql);
+            let left: Vec<_> = trailing_sql.into_iter().filter(|(n, _)| ran.sql_steps.iter().all(|(run, _)| run != n)).collect();
+            if wanted && !left.is_empty() {
+                let held = ran.sql_steps.iter().fold(0usize, |total, (_, query)| total.saturating_add(query.materialized_bytes()));
+                ran.sql_steps.extend(prepare_sql_steps_holding(left, held));
             }
             ran
         })
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The task or notebook `command` runs with `p`, by name, and what it runs: compared when a run
+/// ahead lands. `None` for another command, or an item that isn't there (the run says so).
+pub(crate) fn item_snapshot(s: &Session, command: &str, p: &Value) -> Option<(String, Value)> {
+    let kind = match command {
+        "task.run" => "task",
+        "notebook.run" => "notebook",
+        _ => return None,
+    };
+    let name = s.item_name(kind, p).ok()?;
+    let content = s.item_content(kind, &name)?;
+    Some((name, content))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2244,7 +2302,7 @@ pub(crate) fn with_sql_prepare_budget<T>(limit: usize, f: impl FnOnce() -> T) ->
 /// and a 1 GiB ceiling (bounding queued worker retention on large machines so a script of many
 /// non-streamed queries cannot exhaust RAM before landing).
 #[cfg(not(target_arch = "wasm32"))]
-fn sql_prepare_budget() -> usize {
+pub(crate) fn sql_prepare_budget() -> usize {
     #[cfg(test)]
     if let Some(limit) = SQL_PREPARE_BUDGET.with(std::cell::Cell::get) {
         return limit;
@@ -2271,8 +2329,26 @@ pub(crate) fn prepare_sql_steps(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// [`prepare_sql_steps`] when earlier queries' results already hold `held` bytes of the budget.
+fn prepare_sql_steps_holding(
+    specs: Vec<(usize, super::layer::SqlSpec)>,
+    held: usize,
+) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
+    prepare_sql_steps_after(specs, held, super::layer::run_sql_spec)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prepare_sql_steps_with(
     specs: Vec<(usize, super::layer::SqlSpec)>,
+    run_spec: impl FnMut(super::layer::SqlSpec) -> super::layer::PreparedSql,
+) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
+    prepare_sql_steps_after(specs, 0, run_spec)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_sql_steps_after(
+    specs: Vec<(usize, super::layer::SqlSpec)>,
+    held: usize,
     mut run_spec: impl FnMut(super::layer::SqlSpec) -> super::layer::PreparedSql,
 ) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
     rustgis_data::source::duckdb::with_local_passwords(|| {
@@ -2286,7 +2362,7 @@ pub(crate) fn prepare_sql_steps_with(
                 super::exports::mib(budget),
             ))
         };
-        let mut held_bytes = 0usize;
+        let mut held_bytes = held;
         let mut done = std::collections::VecDeque::with_capacity(specs.len());
         for (idx, spec) in specs {
             if rustgis_data::progress::check().is_err() {
@@ -2437,7 +2513,7 @@ fn check_prepared_prefix(s: &Session, lines: &[(usize, String, Value)]) -> Resul
 #[cfg(not(target_arch = "wasm32"))]
 /// Whether a script line can run on a copy of the session ([`ahead_on_copy`]).
 /// The first line ineligible for the copy runs on the live session.
-fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
+pub(crate) fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
     if super::edit::table_edit_in_background(id).is_some() {
         return params.get("table").is_some_and(|t| !t.is_null()) && params.get("layer").is_none_or(Value::is_null);
     }
@@ -2633,19 +2709,7 @@ fn run_step_list(s: &mut Session, model: &Model, ignored: &mut Vec<String>) -> C
     let mut ran = Vec::new();
     for (i, st) in model.steps.iter().enumerate() {
         let mut params = st.params.clone();
-        // Older steps can supply a single output reference as text. Its
-        // substituted layer name must stay one element even if it contains ';'.
-        if let Some(tool) = rustgis_analysis::resolve_published(&st.tool) {
-            for port in tool.spec().params {
-                if crate::model::port_kind(port.kind).is_some_and(|(_, many)| many)
-                    && let Some(value) = params.get_mut(port.name)
-                    && value.as_str().and_then(crate::model::step_reference).is_some()
-                {
-                    *value = Value::Array(vec![value.take()]);
-                }
-            }
-        }
-        wire(&mut params, &outputs, i, 0)?;
+        crate::model::resolve_step_inputs(&st.tool, &mut params, &outputs, i)?;
         let before = s.project.gp_history.len();
         let r =
             super::gp::run_step(s, &st.tool, &params).map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.tool)))?;
@@ -2660,22 +2724,6 @@ fn run_step_list(s: &mut Session, model: &Model, ignored: &mut Vec<String>) -> C
         ran.push(json!({"step": i + 1, "tool": st.tool, "result": r}));
     }
     Ok(json!({"model": model.name, "ran": ran}))
-}
-
-/// Replaces `%n` (step n's output layer) anywhere in a step's parameters, nested values too.
-fn wire(v: &mut Value, outputs: &[String], step: usize, depth: usize) -> Result<(), String> {
-    match v {
-        Value::String(t) => {
-            if let Some(n) = crate::model::step_reference(t) {
-                let out = outputs.get(n.wrapping_sub(1)).filter(|o| !o.is_empty());
-                *v = json!(out.ok_or_else(|| format!("step {} uses %{n}, but step {n} made no output layer", step + 1))?);
-            }
-        }
-        Value::Array(a) if depth < 8 => a.iter_mut().try_for_each(|x| wire(x, outputs, step, depth + 1))?,
-        Value::Object(o) if depth < 8 => o.values_mut().try_for_each(|x| wire(x, outputs, step, depth + 1))?,
-        _ => {}
-    }
-    Ok(())
 }
 
 /// Runs a script of commands, one per line (`id {json}`), stopping at the first error. Scripts
@@ -2729,9 +2777,12 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool, asked: bool) -> C
             ))
         })?;
         // On a copy of the session ([`ahead_on_copy`]): from a line that may reach outside it,
-        // the run here runs the rest.
+        // the run here runs the rest. A notebook's cell can't write a table, and the run here
+        // takes no record of the try.
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) && !runs_on_a_copy(s, &id, &params) {
+        if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_)))
+            && (!runs_on_a_copy(s, &id, &params) || (s.notebook_running && super::edit::table_edit_in_background(&id).is_some()))
+        {
             return Err(super::gp::NOT_AHEAD.into());
         }
         // Keys it doesn't read: a model's script stops here, anyone else's line runs without them.
@@ -3823,12 +3874,6 @@ impl GridMeta {
     }
 }
 
-/// Per-distinct-value sample equivalent (in 4-byte `f32` samples) for `warp::mode_of`'s
-/// `HashMap<u32, usize>` frequency table during growth: `(u32, usize)` is 16 bytes plus 1 control
-/// byte per bucket, and while doubling at 7/8 load both the old and new tables exist (~3.43×
-/// buckets/entry, ~58.3 bytes/entry <= 15 `f32` samples).
-const MODE_TABLE_SAMPLES_PER_VALUE: usize = 15;
-
 /// Estimates the scratch samples (`values` and `weights` across all bands, plus one band's `shown`
 /// list and `mode_of`'s frequency table of up to the covered cell's values) that `mode` resampling
 /// (including `average` on a palette source) keeps across worker threads while projecting `src`
@@ -3865,7 +3910,7 @@ fn mode_scratch_samples_for_workers(
     }
     // Charge 2× capacity per growable `Vec<f32>` (`values` and `weights` per band, plus `shown`)
     // alongside the frequency table's growth peak.
-    let per_pixel = src.bands.checked_mul(4)?.checked_add(2)?.checked_add(MODE_TABLE_SAMPLES_PER_VALUE)?;
+    let per_pixel = rustgis_analysis::warp::mode_samples_per_pixel(src.bands);
     let per_worker = covered_pixels.checked_mul(per_pixel)?;
     let workers = (available_for_scratch / per_worker).clamp(1, default_workers.max(1));
     let total = per_worker.checked_mul(workers)?;
@@ -4527,7 +4572,7 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
     };
     // How the ground along each ray is read: the cell a point falls in, or between cells.
     let heights = match p.get("heights") {
-        None | Some(Value::Null) => rasterops::Heights::Nearest,
+        None | Some(Value::Null) => rasterops::Heights::default(),
         Some(Value::String(h)) => {
             rasterops::Heights::named(h).ok_or_else(|| format!("heights must be \"nearest\" or \"bilinear\", not \"{h}\""))?
         }
@@ -4885,7 +4930,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             let Some(ft) = dataset.features.row(r) else {
                 continue;
             };
-            let Some(c) = ft.geometry().and_then(place).filter(|c| c.is_finite()) else {
+            let Some(c) = ft.geometry().and_then(|g| place(&g)).filter(|c| c.is_finite()) else {
                 no_point += 1;
                 continue;
             };
@@ -5107,7 +5152,6 @@ impl RouteInput {
             && layer_identity
             && self.source_name == now.source_name
             && self.out_name == now.out_name
-            && self.data.features.shares(&now.data.features)
             && self.data.fields == now.data.fields
             && self.data.coord_crs() == now.data.coord_crs()
             && self.data.crs == now.data.crs
@@ -5121,6 +5165,12 @@ impl RouteInput {
             && self.to.y.to_bits() == now.to.y.to_bits()
             && self.snap_m.to_bits() == now.snap_m.to_bits()
             && self.grid_generation == now.grid_generation
+            // By value, and last: a script's copy and this map each convert an update made in
+            // longitude/latitude to the layer's own system, into rows of their own. There is no
+            // Cancel check: shared rows aren't visited, a changed row ends it, and only a
+            // script's equal copies are walked whole (0.47 s for 500,000 lines of 100 fields in a
+            // release build), once.
+            && self.data.features == now.data.features
     }
 }
 
@@ -5531,8 +5581,16 @@ struct SimulateAhead {
     created_layer: Option<(u32, u64)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread made a Simulation's points, for a test that a run ahead takes them.
+    pub(crate) static POINTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl SimulateAhead {
     fn make(input: SimulateInput) -> Self {
+        #[cfg(test)]
+        POINTS_MADE.with(|made| made.set(made.get() + 1));
         let done = rustgis_data::raster::crs::on_worker(|| simulate_here(&input));
         Self {
             input,
@@ -5616,7 +5674,7 @@ fn simulate_here(input: &SimulateInput) -> Result<Simulated, String> {
         if made >= wanted {
             return;
         }
-        match polygons.features.geometry(r) {
+        match polygons.features.geometry(r).as_deref() {
             Some(Geometry::Polygon(_)) if takes_points(r) => {
                 tried_out = (tried_out.0 + 1, tried_out.1 + made as u64, tried_out.2 + wanted as u64);
             }
@@ -5711,10 +5769,10 @@ fn simulate_ahead(s: &Session, p: &Value) -> Result<Option<super::reads::ReadWor
 /// polygons, as it is of ones the layer holds. An unreadable saved query leaves those polygons
 /// unfiltered and is reported once.
 ///
-/// The pane, MCP, the Assistant and scripts make the points on a background thread
-/// ([`simulate_ahead`]) and add them here. Called any other way, it makes them inline on the caller's
-/// thread: the command line and Python have no window, the browser no thread, and a task, a notebook
-/// or a plugin runs its commands in order, where the next may depend on this one (#5670).
+/// The pane, MCP, the Assistant, scripts, tasks and notebooks make the points on a background
+/// thread ([`simulate_ahead`], [`ahead_on_copy`]) and add them here. Called any other way, it makes
+/// them inline on the caller's thread: the command line and Python have no window, the browser no
+/// thread, and a plugin runs its commands in order, where the next may depend on this one.
 fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     let input = SimulateInput::resolve(s, p)?;
     let id = input.layer.id;

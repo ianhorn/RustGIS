@@ -10,7 +10,7 @@ Formats](data-formats.md).
 | GeoJSON (`.geojson`, `.json`) | Yes | Yes |
 | Delimited text (`.csv`, `.tsv`, `.txt`, recognised `.dat`; also UTF-8 gzip-compressed text) with x/y columns in a supported coordinate system, or WKT geometry | Yes | CSV |
 | Shapefile (`.shp` + `.dbf`, or zipped in a `.zip`) | Yes (the web app also accepts sidecar files picked or dropped together) | Yes (`share.exportLayer`) |
-| GeoPackage (`.gpkg`, feature tables) | Yes | Yes (desktop) |
+| GeoPackage (`.gpkg`, feature and attribute tables) | Yes | Yes (desktop) |
 | GeoParquet (`.parquet`, `.geoparquet`, WKB geometry) | Yes | Yes |
 | FlatGeobuf (`.fgb`) | Yes | Yes (`share.exportLayer`) |
 | KML/KMZ (with their styles), GPX | Yes | Yes |
@@ -66,18 +66,25 @@ Geodatabase that RustGIS reads itself, with layers of several geometry types, ad
 first and its points last, so its points are drawn on top (in a geodatabase with feature
 datasets, within each dataset), and a KML's ground overlays go under them. A name given goes to the
 first map layer added, the bottom one (a standalone table only gets it when the file has no map
-layer). A GeoPackage adds its tables in name order, and a file read
+layer). A GeoPackage adds its feature tables, then its rasters and
+attribute tables, each in name order, and a file read
 through GDAL keeps its layers in the file's order and orders only the types within each layer.
-GeoPackage attribute-only tables are not supported. Adding a whole file reports their count in one
-notice. Tile and other unsupported GeoPackage contents are also counted by type. The omission counts
-cover catalog entries without a registered geometry column; unknown content types are combined into
-one counted "other" group. Only contents registered in `gpkg_contents` are considered; arbitrary
-unregistered SQLite tables are ignored. Desktop uploads add their first feature table, with the
-existing note naming how many feature tables the file contains. Browser uploads with virtual
+GeoPackage attribute tables and views (`attributes` in `gpkg_contents`) are added as standalone
+tables, after the feature and raster tables and within the same 32 (the web app reads tables,
+not views). An attribute view needs no column of different integers: without one, its rows are
+numbered as they are read. One that can't be read is left out with a notice, and
+the rest are added. QGIS's `layer_styles` table, which holds its layer styles rather than data, is
+neither listed nor added with the file, which a notice says; `"layer"` still picks it. Tile and
+other unsupported GeoPackage contents are counted by type in one notice. The omission counts cover
+catalog entries without a registered geometry column; unknown content types are combined into one
+counted "other" group. Only contents registered in `gpkg_contents` are considered; arbitrary
+unregistered SQLite tables are ignored. Desktop uploads add their first feature table (with the
+existing note naming how many feature tables the file contains), then raster and attribute tables
+within the 32-table limit. Browser uploads with virtual
 generated `table_name` or `data_type` catalog columns cannot be evaluated and are refused with an
-explanation; materialize these columns or select a feature table explicitly. A file containing only
-attribute or tile tables is refused with the count. Selecting a feature table explicitly adds only
-that table.
+explanation; materialize these columns or select a table explicitly. A file containing only tile
+tables that can't be read is refused with the count. Selecting a table explicitly adds only that
+table.
 
 One layer of a GPX, KML, KMZ or GeoRSS file picked with `"layer"` brings the notices of what that
 layer lost, and of what no layer holds, such as a feed's items with no place. What the other layers
@@ -674,7 +681,14 @@ back to it. In **Home › Add › Add Data › Database…**, give a PostgreSQL 
 
 - **Edit › Manage Edits › Save to PostGIS…** (`pg.saveEdits`), there while a layer is loaded for
   editing, shows how many of the layer's rows are new, changed and deleted, and writes them to its
-  table in one transaction. **Discard PostGIS Edits…** (`pg.discardEdits`)
+  table in one transaction. RustGIS reads back the rows it inserts or updates before committing, and
+  again after it the rows that a deferred constraint trigger changed at commit. If
+  the database changes a value, for example when a trigger rounds a coordinate, the layer shows the
+  stored value and a message counts the affected features. If a written row can no longer be read
+  back before the commit, the transaction is refused. A row the database changed or deleted at
+  commit that can't be read back is counted in a message, and editing it again gives a conflict
+  until Discard PostGIS Edits loads it. The same goes for every row written when the check after
+  the commit can't be made, for example because the connection dropped. **Discard PostGIS Edits…** (`pg.discardEdits`)
   loads the rows again as they are in the database, dropping the edits (Undo brings them back).
 
 A table needs a single-column integer primary key to be added this way. The key becomes each
@@ -757,7 +771,9 @@ rustgis-cli run --data permits.geojson \
   such as `Order`, one past 63 bytes, or one that is `id`, `geom` or a system column of the table
   (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), is changed (`order_`,
   `pop_max`, `id_`), and one notice lists each change. A date-time with an offset keeps its
-  moment (a `timestamptz` holds it in UTC) and loses the offset, which the notice counts.
+  moment (a `timestamptz` holds it in UTC) and loses the offset, which the notice counts. A
+  date-time without a zone that, taken in its field's [time zone](analysis.md#time-zones), falls
+  outside the years 1 to 9999 in UTC is refused, and nothing is exported.
 - `pg.addLayer` loads the new table. Undo doesn't reach the database: the table stays until you
   drop it.
 
@@ -882,6 +898,10 @@ becomes a layer per type, points on top. Features keep their ids between views f
 integer primary key; a table without one has its rows numbered as read, so theirs can change
 between views.
 
+Reading a whole table (to load it, export it or run a tool on it) opens a connection of its own,
+read only and closed after the read, so other reads of the server go on meanwhile. When the server
+refuses another connection, the read uses the shared one, and other reads wait for it.
+
 A definition query on a layer read a view at a time is sent to the server as it is for
 [PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE` with a backslash.
 Decimals are compared as the numbers RustGIS reads; a condition on a `FLOAT`, `DOUBLE`,
@@ -929,6 +949,11 @@ more rows match than a view draws; small tables are loaded whole. Curves are lin
 coordinates converted to longitude/latitude. Only rows with the first non-null geometry's SRID
 are read; give `"crs"` for SRID 0. Mixed geometry families become separate layers. An integer
 primary key provides stable feature ids; without one (including views), ids are numbered as read.
+
+Reading a whole table (to load it, export it or run a tool on it) opens a connection of its own,
+read only and closed after the read, so other reads of the server go on meanwhile. When the server
+refuses another connection, the read uses the shared one, and other reads wait for it.
+
 A definition query on a layer read a view at a time is sent to the server as it is for
 [PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE`, a list of more than 10 texts, a float too small to be normal, more than 2,000 values, and a `BIT`, `DATE`, `DATETIME`, `DATETIME2`, `SMALLDATETIME` or `DATETIMEOFFSET` column, which the layer applies.
 
@@ -1621,6 +1646,34 @@ left out of any other address that carries it, saved or recorded, for as long as
 A run holds up to 256 different parameter names; a connection or login with yet another one is
 refused (restart RustGIS, or reuse a name) rather than sent without that protection.
 
+**Moving a token out of an address.** Paste a layer address into **Add Data From URL**,
+**Add Tile Layer** or the **Connect** form of **Add From Service** (not the catalogue
+search, which looks up records rather than adding a layer). If it has one reusable key (such as `api_key`,
+`access_token` or `token`) and a saved web connection at the same scheme, host and port has
+**Login** set to **None**, you can tick **Move token to a saved connection**. Choose the
+connection, even if there's only one. For plain HTTP, confirm sending the login unencrypted.
+**Remember on this computer** is a separate choice, off by default and unavailable in the browser.
+On Android a moved token lasts only for this session, even if you ask to remember it: the phone's
+store can't reserve an empty account for the move.
+
+**Move and Add** or **Move and Connect** sets the connection's query login, or its ArcGIS
+token login for `token` on an ArcGIS connection, before requesting the layer. The connection
+now supplies that login for other requests at its origin too. Existing layers there without a
+chosen connection can start using it, even in place of a token with the same name in their
+address. Layers set to anonymous or assigned to another connection keep that choice.
+A failed login leaves the address alone. A failed download doesn't undo a successful login.
+If a download fails, **Add Data From URL** reopens with the token removed and your connection
+selected, unless you've opened another dialog, changed connections or left that map.
+If the store is busy, can't reserve an empty account or already has a secret for that ID, the
+new login lasts only for this session and RustGIS says so. To stop using it, log out; to remove
+the method too, edit the connection and choose **None**.
+
+Leave the box off to add as before, or cancel without changing the connection. RustGIS doesn't
+create a connection from a token, replace a configured login, or offer to move a signature,
+an address marked with an expiry or several credentials together. In commands, give
+`connection.login` the saved connection's `id` and the address as `moveToken` instead of other
+credentials. Then add the layer with the token removed and that ID as `connection`.
+
 Creating a login requires secure random numbers: the operating system's generator on desktop,
 or the browser's `crypto.getRandomValues` in the web app. If that source is missing or fails,
 RustGIS refuses the login rather than using a predictable fallback. A failed replacement leaves
@@ -1762,7 +1815,9 @@ file (which may be a city model) isn't asked about: it is linked or copied by th
 as before. Files read whole are copied.
 
 On the desktop, **Load All Features** from the layer's menu in Layers reads its features in the
-background, with **Cancel** in the status bar; the layer stays streamed until they are all read.
+background, with **Cancel** in the status bar; the layer stays streamed until they are all read. It
+stays one layer: features that [mix geometry
+types](data-formats.md#features-that-mix-geometry-types) aren't split as in a copied file.
 
 On the desktop, opening a large Shapefile for the first time scans its record headers to build
 a disposable SQLite index outside the dataset directory. Reopening an unchanged file reuses
@@ -1789,7 +1844,9 @@ can also be deleted by hand.
 On the desktop, a zip past 8 MiB holding a Shapefile that would be read in place unzipped and
 unpacks to 32 MiB or more is unpacked once into a private folder, `zip-shp` in the index folder,
 and read there in place, with the zip's size and checksum checks; Add Data's `"stream": false`
-reads it whole instead. Its saved path, inputs and reload stay the zip's. The copy goes when the
+reads it whole instead. With `"layer"` given, only the Shapefile it picks is unpacked. Cancel
+also stops the wait for the folder and the clearing of old copies; the next unpack clears the
+rest. Its saved path, inputs and reload stay the zip's. The copy goes when the
 layer and its Undo steps do, and one an ended RustGIS left behind goes at the next start; it is
 never reused, so a changed zip is unpacked again. Without room on the disk, past 8 GiB of
 unpacked copies or more of them than it counts, with the index folder in the system's temporary
@@ -1851,6 +1908,16 @@ feature count takes, when that alone is too much, or about what the part it read
 the whole file. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
 caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
 app's settings.
+Several tables of a database (PostGIS, MySQL, MariaDB, SQL Server or a DuckDB file) or of a
+GeoPackage added at once also share one allowance for the rows loaded into memory: three-quarters of the computer's memory
+less what RustGIS already holds, and no more than is free less a margin, but at least 256 MiB; 4 GiB
+when total memory is unknown; or the custom cap when that is less. A table that doesn't fit beside
+those loaded before it is left out whole. A notice
+([`dropped.table-limit`](loss-codes.md#dropped.table-limit)) counts these tables and names the first
+few, and the command's result lists them in `skipped`: add one by name with `"layer"`, when it may use the
+whole budget, or read them in place with `"stream": true` (not a GeoPackage's attribute tables or
+local engineering drawings, which are always copied). A GeoPackage's feature tables are read before its attribute tables.
+
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
 The Python setting applies to the whole process. Use `mib=None` to restore Automatic, or
@@ -2297,6 +2364,21 @@ with its foot, so its walls come out gentler than they are: 25° to 40° suits i
 can start higher. Missing keys keep the current rock's (or those defaults), and `"rock": false`
 removes it; it is off by default and saved with the project only when set.
 
+**Rock hachures**, on a Shaded Relief layer (`raster.symbology`
+`"rockHachures": {"from": 35, "spacing": 1.2, "length": 3, "width": 0.25, "color": "#4A4440"}`),
+draw short strokes running downhill on rock and cliffs. Seeds sit on a jittered grid `spacing`
+millimetres apart on the page (default 1.2), so their density stays the same at any scale, and each
+stroke is followed down the gradient until it is `length` millimetres long (default 3) or the slope
+falls below `from` degrees (the ground's own, without the Z factor; left out or `null`: the rock
+colour's **To**, or else 40). `width` is in points (default 0.25) and `color` the strokes' colour.
+Allowed: `from` 0 to 89, `spacing` 0.5 to 50, `length` 0.2 to 50, `width` 0.05 to 10. Missing keys
+keep the current hachures' (or the defaults), and `false` removes them. The strokes are the same on
+lit and shaded faces. They are drawn over the relief and under the layers above, as vectors in a PDF
+or SVG (part of the layer's picture when it has a mask or a tone curve), and follow the smoothed
+heights of a generalised relief. A raster read in place draws none, and web tiles refuse a layer
+that has them. A layer tries at most 250,000 seeds in a drawing: past that the spacing is widened
+by a whole factor, and said.
+
 **Ambient** and **Balanced light**, on a Shaded Relief layer (`raster.symbology` `"ambient"`, 0 to
 1, and `"balanced"`, true or false), set how the sun's light shades the colour. Each cell is drawn
 at `ambient × sky + (1 − ambient) × h × direct` of its colour, where `h` is how squarely it faces
@@ -2412,7 +2494,7 @@ RustGIS that draws it.
 in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
 and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
 terrain type, flat-area detail, generalisation, texture shading, light adapted to the landforms,
-coloured light (the sun and shadow colours) and rock. A setting a preset
+coloured light (the sun and shadow colours), rock and rock hachures. A setting a preset
 leaves out goes to its default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
 resampling of a Shaded Relief stay: they belong to the data and the map, the light to the terrain.
 A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or grey when it has none (an
@@ -2504,7 +2586,9 @@ full resolution, 2.4 at 1 km a pixel and 11 at 10 km. The cast shadows and the s
 as set, as their grids are worked out once over the whole raster. `"none"` or `null`, the default,
 lights with the Z factor at every scale; `zPower` and `zPixelFactor` are refused without `"adjusted"`,
 and a left-out number keeps the layer's. A relief preset keeps the setting, and a project that
-sets it needs `shaded-relief-z-scaling`. The Shaded Relief panel has no row for it yet.
+sets it needs `shaded-relief-z-scaling`. In the Shaded Relief panel, **Adjust Z factor to the scale**
+turns it on with the default power and pixel factor and off again, with the Z factor of the current
+view beside it. The command sets other numbers, which turning it off forgets.
 
 **Tones**, on a grey Shaded Relief layer (`raster.symbology` `"tones": {"shadow", "flat", "highlight"}`),
 choose the three greys of the relief as colors: the **flat** tone is flat ground (default white), the
@@ -2654,9 +2738,10 @@ be read before it moves on, so every step shows. Scripts, models, notebooks, AI 
 line and **Export** wait for each step. The stretch is fixed at the first slice's range, so a
 colour means the same value at every step, and **Export** writes an animation of it. An axis longer
 than the slider's 20,000 steps (hourly ERA5) takes a period with `"start"` and `"end"`; given
-neither (as the dialog adds it), the layer takes 20,000 steps from the one picked. The project
-keeps such a layer by its store (a folder or a web address) and selection, not as a slice, and
-reads the slider's step again when it opens.
+neither (as the dialog adds it), the layer takes 20,000 steps from the one picked. In the desktop
+app, Add Zarr reads the first step (or a folder's slice) on a thread of its own, with **Cancel**.
+The project keeps such a layer by its store (a folder or a web address) and selection, not as a
+slice, and reads the slider's step again when it opens.
 
 ```sh
 rustgis-cli run --cmd 'layer.addZarr={"path":"air.zarr","variable":"t","time":true}' --cmd 'time.export={"path":"t.gif"}'
@@ -2730,8 +2815,10 @@ stay linked to their sources. A mobile map package keeps visible layers and the 
 that terrain, block diagrams, labels and masks depend on. Those layers stay hidden, but their
 data may be included in the package. Where a block needs a unique layer name, the package keeps matching
 layers together so a duplicate name stays ambiguous.
+[Map themes](maps.md#map-themes) are left out of a mobile map package, with a notice.
 
-For phones and tablets the package simplifies geometry. It reports what simplifying changes
+For phones and tablets the package simplifies geometry. The vertices it keeps keep their heights and
+measures. It reports what simplifying changes
 or leaves alone (a latitude past a pole taken as the pole, a one-vertex line part left out,
 a feature left as it was or too intricate to
 simplify whole), as Simplify does. Styles can also be imported from the layers of a
@@ -2763,7 +2850,8 @@ closing RustGIS, sign in again or add the protected sources with their credentia
 and user text remain data, so review them before sharing.
 
 A layer added from a saved web-service connection records the connection's id (`"connection"`
-in the `.rgis` file; never its login), so the project needs no token in its addresses. See
+in the `.rgis` file; never its login), including when you move a pasted token to that
+connection as you add the layer. See
 [Web-service logins](#web-service-logins) for what happens when it opens where that connection or
 its login is missing.
 

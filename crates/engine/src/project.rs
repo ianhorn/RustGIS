@@ -119,6 +119,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-text-block",
     "layout-text-justify",
     "layout-text-markup",
+    "layout-text-literal",
     "layout-curved-lines",
     "layout-chart-data",
     "layout-chart-look",
@@ -161,6 +162,11 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-frame-border",
     "layout-section",
     "layout-profile",
+    "layout-section-line",
+    "layout-profile-fills",
+    "layout-section-scale",
+    "layout-section-points",
+    "layout-profile-highlight",
     "layout-bivariate",
     "layout-bivariate-shares",
     NATIVE_COORDINATES,
@@ -174,11 +180,14 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-hidden-classes",
     "layout-legend-headings",
     "layout-legend-class-titles",
+    "layout-legend-class-texts",
     "layout-legend-patches",
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
     "layout-legend-patch-shape",
+    "layout-legend-line-patch",
+    "layout-legend-scaling",
     "layout-legend-wrap",
     "layout-legend-font",
     "layout-legend-level-style",
@@ -187,6 +196,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-extent-indicators",
     "layout-extent-numbers",
     "layout-map-graticule",
+    "layout-frame-theme",
     "layout-extent-fill",
     "layout-frame-layer-shape",
     "layout-frame-shape-buffer",
@@ -205,6 +215,7 @@ pub const CAPABILITIES: &[&str] = &[
     "label-weight",
     PROJECT_CRS,
     "dggs-system",
+    "raster-pmtiles-format",
     "model-layer-lists",
     "label-clearance",
     "svg-markers",
@@ -225,10 +236,14 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-credit",
     ATTENTION_EXCLUSIONS,
     "unique-keep-order",
+    UNIQUE_HEADING,
     CLASSES_OFF,
     FILL_LEVELS,
     LINE_ARROWS,
     "tile-resampling",
+    "tile-source-style",
+    "pmtiles-flavour",
+    "raster-mosaic-operator",
     "tile-mask",
     "earth-engine-source",
     "earth-engine-composite",
@@ -247,6 +262,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-publication-crs",
     "shaded-relief-generalize",
     "shaded-relief-texture",
+    "shaded-relief-rock-hachures",
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
     LINE_WIDTH_BY_CAPABILITY,
@@ -256,8 +272,10 @@ pub const CAPABILITIES: &[&str] = &[
     HEAT_MAP,
     "raster-relief-preset",
     "raster-scaled",
+    "tile-public-dates",
     "scan-exif",
     "scan-fit",
+    "scan-turn",
     POINT_CLUSTERS,
     FEATURES_MERGED,
     POLYGONS_INVERTED,
@@ -265,6 +283,7 @@ pub const CAPABILITIES: &[&str] = &[
     POINT_DISPLACEMENT,
     DISPLACEMENT_CENTRE_OUTLINE,
     SHARED_ITEM_REMOTE,
+    SHARED_ITEM_MAP,
     "raster-class-style",
     "raster-classify-manual",
     "layout-element-shadow",
@@ -273,10 +292,15 @@ pub const CAPABILITIES: &[&str] = &[
     KEYFRAME_TURN,
     "shaded-relief-z-scaling",
     EMPTY_GROUP_ORDER,
+    MAP_THEMES,
     TABLE_DEFINITION_QUERY,
     "shaded-relief-tones",
     "layout-picture-clip",
+    BLEND_ADD,
 ];
+/// A layer or tile layer of additive blend (`Blend::Add`, #2521): an older reader doesn't know the
+/// mode, so it can't read the layer.
+pub(crate) const BLEND_ADD: &str = "blend-add";
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.
 pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
@@ -293,6 +317,8 @@ pub(crate) const KEYFRAME_TURN: &str = "keyframe-turn";
 /// #4065): an older reader would list it at the end of its level and save the project without
 /// the anchor.
 pub(crate) const EMPTY_GROUP_ORDER: &str = "empty-group-order";
+/// A map's themes (`Map::themes`, #4887): an older reader would save the map without them.
+pub(crate) const MAP_THEMES: &str = "map-themes";
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
 pub(crate) const FIELD_CONFLICTS: &str = "field-conflicts";
@@ -336,6 +362,8 @@ pub(crate) const POLYGONS_INVERTED: &str = "polygons-inverted";
 /// displacement renderer, #882 piece 8c), left out of the layer's groups: an older reader would
 /// group them, and save the project without them.
 pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
+/// A heading set by hand over Unique Values' classes (#2549).
+pub(crate) const UNIQUE_HEADING: &str = "unique-heading";
 /// A layer keeps exclusions from Needs attention (`layers[].exclusions`): an older reader would
 /// drop them on saving, and the features they covered would need attention again.
 pub(crate) const ATTENTION_EXCLUSIONS: &str = "attention-exclusions";
@@ -354,6 +382,10 @@ pub(crate) const DISPLACEMENT_CENTRE_OUTLINE: &str = "displacement-centre-outlin
 /// A shared item published to a server (`SharedItem::remote`, #3262): an older reader would save
 /// the project again without its dataset key, and the next publish would make a second dataset.
 pub(crate) const SHARED_ITEM_REMOTE: &str = "shared-item-remote";
+/// A map published to a server, with the dataset each of its layers was sent to
+/// (`RemoteItem::datasets`). An older reader would save the project without them, and a layer that
+/// later takes an earlier one's id would replace its dataset.
+pub(crate) const SHARED_ITEM_MAP: &str = "shared-item-map";
 /// A layer or table keeping the explicit encoding used to read its dBASE text.
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
 /// A date-time field with a time zone set (`Field::zone`, #1994): an older reader would compare its
@@ -699,11 +731,11 @@ pub struct Project {
     /// the project so that Undo and a rolled-back command restore it with the layers.
     #[serde(skip)]
     pub(crate) first_layer: FirstLayerSeen,
-    /// The dataset keys of shared items `share.removeItem` took out: never saved, and kept with
-    /// the project so that Undo past the removal brings the item back and Redo takes it again,
-    /// though Undo otherwise keeps items on a server as they are.
+    /// The items on a server that `share.removeItem` took out: never saved, and kept with the
+    /// project so that Undo past the removal brings the item back as it was last published and Redo
+    /// takes it again, though Undo otherwise keeps items on a server as they are.
     #[serde(skip)]
-    pub(crate) removed_shared_keys: Vec<String>,
+    pub(crate) removed_shared: Vec<crate::cmd::sharing::SharedItem>,
     /// Read-time adjustments (labels, diagrams, layouts), consumed by the session and never saved.
     #[serde(skip)]
     pub(crate) read_notices: Vec<(ReadPart, ReadNotice)>,
@@ -711,14 +743,14 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
-    /// Legends a read found with a class's text ([`CLASS_TEXTS_UNDRAWN`]), consumed by
-    /// the session with `read_notices` and never saved.
-    #[serde(skip)]
-    pub(crate) class_texts_undrawn: usize,
     /// Raster layers a read couldn't read, said with the read's notices ([`Project::take_read_notices`])
     /// unless the open takes them first to count them with its own reads; never saved.
     #[serde(skip)]
     pub(crate) unread_rasters: Tally,
+    /// The settings that didn't read of tile layers an import made raster layers, counted by the
+    /// next repair with the other tile layers'; never saved.
+    #[serde(skip)]
+    pub(crate) converted_tile_settings: Tally,
     /// The layouts a read couldn't take halos in as given, each with how many of its elements
     /// ([`halos_unread_notice`]), consumed likewise.
     #[serde(skip)]
@@ -1438,11 +1470,10 @@ pub struct StyleItem {
     pub labels: rustgis_map::Labeling,
     #[serde(default)]
     pub transparency: f32,
-    /// How many of its fill levels it was read with other than saved, to be said where it was
-    /// read ([`rustgis_map::fills::de_level`]); 0 for a style not read from a file. Not part of
-    /// the style: two styles alike but for it are equal.
+    /// What it was read with other than saved, to be said where it was read; none for a style not
+    /// read from a file. Not part of the style: two styles alike but for it are equal.
     #[serde(skip)]
-    pub levels_unread: u32,
+    pub levels_unread: rustgis_map::fills::Unread,
     /// Runtime counts of repaired renderer strokes; excluded from saved styles and equality.
     #[serde(skip)]
     pub stroke_repairs: rustgis_map::symbology::StrokeRepairs,
@@ -1451,7 +1482,7 @@ pub struct StyleItem {
 impl StyleItem {
     /// Clears transient renderer repairs once an imported style has reported them.
     pub(crate) fn clear_read_counts(&mut self) {
-        self.levels_unread = 0;
+        self.levels_unread = Default::default();
         self.stroke_repairs = Default::default();
     }
 }
@@ -1479,7 +1510,7 @@ impl<'de> Deserialize<'de> for StyleItem {
         let ((read, strokes), n) =
             rustgis_map::fills::counted(|| rustgis_map::symbology::counted_stroke_repairs(|| StyleItem::deserialize(d)));
         let mut item = read?;
-        item.levels_unread = u32::try_from(n).unwrap_or(u32::MAX);
+        item.levels_unread = n;
         item.stroke_repairs = strokes;
         Ok(item)
     }
@@ -1862,11 +1893,11 @@ impl Project {
     pub fn new(name: impl Into<String>) -> Self {
         Project {
             first_layer: FirstLayerSeen::default(),
-            removed_shared_keys: Vec::new(),
+            removed_shared: Vec::new(),
             read_notices: Vec::new(),
             styles_unread: 0,
-            class_texts_undrawn: 0,
             unread_rasters: Tally::default(),
+            converted_tile_settings: Tally::default(),
             halos_unread: Vec::new(),
             turns_dropped: Vec::new(),
             format: FORMAT,
@@ -2002,6 +2033,20 @@ impl Project {
     /// which takes its place (undo, redo): the counter never goes back.
     pub(crate) fn keep_table_ids(&mut self, other: &Project) {
         self.next_table_id = self.next_table_id.max(other.next_table_id);
+    }
+
+    /// Keeps the next layer id of each map published to GeoLens, from another state of the
+    /// project, in this one, which takes its place (undo, redo, a failed command): it only goes up,
+    /// so a layer added after an Undo never takes the id of one undone, which the map's item may still name.
+    pub(crate) fn keep_layer_ids(&mut self, other: &Project) {
+        let published = |name: &str| {
+            other.shared.iter().any(|i| i.kind == crate::cmd::geolens::MAP_KIND && i.remote.as_ref().is_some_and(|r| r.map == name))
+        };
+        for m in &mut self.maps {
+            if let Some(was) = other.maps.iter().find(|o| o.instance_id() == m.instance_id() && published(&o.name)) {
+                m.keep_layer_ids(was);
+            }
+        }
     }
 
     /// Keeps the ids field packages hold, recorded in another state of the project, in this one,
@@ -2183,8 +2228,6 @@ impl Project {
         for l in &mut self.layouts {
             let r = l.clamp();
             self.styles_unread = self.styles_unread.saturating_add(r.styles_unread);
-            let class_texts = l.elements.iter().filter(|e| e.kind.legend_has_class_texts()).count();
-            self.class_texts_undrawn = self.class_texts_undrawn.saturating_add(class_texts);
             if r.halos_unread > 0 {
                 self.halos_unread.push((l.name.clone(), r.halos_unread));
             }
@@ -2200,7 +2243,7 @@ impl Project {
             .into_iter()
             .map(|(code, text)| (ReadPart::Layouts, ReadNotice::loss(code, text)))
             .collect();
-        let mut done = Repaired::default();
+        let mut done = Repaired { tile_settings: std::mem::take(&mut self.converted_tile_settings), ..Repaired::default() };
         let (mut unread_rasters, mut unread_vectors, mut unread_tiles) = (Tally::default(), Tally::default(), Tally::default());
         // Files skip the commands' limits, and notebooks and presentations are found (and
         // notebooks trusted) by name, so names are made unique.
@@ -2314,6 +2357,7 @@ impl Project {
             let tidy = m.tidy_groups();
             done.group_parents.add(tidy.parents, &m.name);
             done.group_anchors.add(tidy.anchors, &m.name);
+            done.themes(m.repair_themes(), &m.name);
             // A projection this version can't use (a hand edit, or a newer file) falls back to
             // Web Mercator rather than being named while another is drawn.
             if let rustgis_map::Projection::Custom(code) = &m.projection
@@ -2377,7 +2421,8 @@ impl Project {
             // so they don't count toward the tile layers kept. As the project opens only: a tile
             // layer added this session stays one until the project is opened again.
             if opened {
-                crate::cmd::tiles::cog_tiles_to_rasters(m, |text| notices.push((ReadPart::Maps, text.into())));
+                let dropped = crate::cmd::tiles::cog_tiles_to_rasters(m, |text| notices.push((ReadPart::Maps, text.into())));
+                done.theme_entries_removed.add(dropped, &m.name);
                 // A raster layer whose path is a plain web address, from no saved connection, is
                 // read in place, the one way such a path is read (a login or S3 wrapper is
                 // downloaded whole, as is a connection's address, plain here until its login is
@@ -2507,6 +2552,11 @@ impl Project {
                 let tidy = area.data.tidy_groups();
                 done.group_parents.add(tidy.parents, &area.data.name);
                 done.group_anchors.add(tidy.anchors, &area.data.name);
+                done.themes(area.data.repair_themes(), &area.data.name);
+                for t in &mut area.data.tiles {
+                    let settings = usize::try_from(std::mem::take(&mut t.unread)).unwrap_or(usize::MAX);
+                    done.tile_settings.add(settings, &t.name);
+                }
             }
         }
         self.unread_rasters.absorb(unread_rasters);
@@ -2526,6 +2576,9 @@ impl Project {
             notices.push((ReadPart::Maps, format!("{}{more}", added_fields.join("; ")).into()));
         }
         notices.extend(done.notices(&self.name, when));
+        // After the themes are repaired: a frame follows one its map has, or none (#4887).
+        let settled = crate::cmd::themes::settle_frame_themes(self);
+        notices.extend(settled.map(|text| (ReadPart::Layouts, ReadNotice::loss(LossCode::ChangedRepaired, text))));
         notices
     }
 
@@ -4071,8 +4124,13 @@ impl Tally {
         }
     }
 
+    /// How many repairs there were.
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
     /// Literal project names and a translatable count of places beyond the first three.
-    fn places(&self) -> NoticeText {
+    pub(crate) fn places(&self) -> NoticeText {
         let names: NoticeText = self.names.iter().map(|name| format!("\"{}\"", short_name(name))).collect::<Vec<_>>().join(", ").into();
         if self.places > 3 {
             NoticeText::format("{names} and {n} more", [("names", names), ("n", (self.places - 3).to_string().into())])
@@ -4099,10 +4157,10 @@ pub(crate) fn content_notices(repairs: rustgis_map::content::ContentRepairs, nam
 }
 
 /// Successful tile additions use the same counted, redacted notices as project reads.
-pub(crate) fn tile_notices(repairs: rustgis_map::tiles::TileRepairs, name: &str) -> Vec<NoticeText> {
+pub(crate) fn tile_notices(repairs: rustgis_map::tiles::TileRepairs, name: &str) -> Vec<ReadNotice> {
     let mut done = Repaired::default();
     done.tile(repairs, name);
-    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n.text).collect()
+    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n).collect()
 }
 
 /// What [`Project::repair`] removed, cut or renamed outside the layouts, for its notices.
@@ -4128,6 +4186,11 @@ struct Repaired {
     water_shore: Tally,
     /// A map whose projection was lost has bookmarks, which stay in that projection's units.
     bookmarks_kept: bool,
+    themes_removed: Tally,
+    theme_entries_removed: Tally,
+    theme_tile_entries_removed: Tally,
+    themes_renamed: Tally,
+    theme_tile_names_cut: Tally,
     tile_addresses: Tally,
     tile_entries: Tally,
     tile_styles: Tally,
@@ -4139,6 +4202,15 @@ struct Repaired {
 }
 
 impl Repaired {
+    /// What a map's themes lost or had renamed to be read.
+    fn themes(&mut self, done: rustgis_map::themes::ThemeRepairs, map: &str) {
+        self.themes_removed.add(done.themes_removed, map);
+        self.theme_entries_removed.add(done.entries_removed, map);
+        self.theme_tile_entries_removed.add(done.tile_entries_removed, map);
+        self.themes_renamed.add(done.renamed, map);
+        self.theme_tile_names_cut.add(done.tile_names_cut, map);
+    }
+
     /// Groups successful tile repairs by kind without keeping any saved addresses.
     fn tile(&mut self, repairs: rustgis_map::tiles::TileRepairs, name: &str) {
         self.tile_addresses.add(repairs.addresses, name);
@@ -4307,14 +4379,58 @@ impl Repaired {
             let full = NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", text)]);
             notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, full)));
         }
+        for (t, code, key) in [
+            (&self.themes_removed, LossCode::DroppedOverLimit, "{n} map theme(s) past the 200 a map keeps removed {when} (in {places})"),
+            (
+                &self.theme_entries_removed,
+                LossCode::DroppedOverLimit,
+                "{n} map theme record(s) past the 10000 a theme keeps of each kind removed {when} (in {places})",
+            ),
+            (
+                &self.theme_tile_entries_removed,
+                LossCode::DroppedOverLimit,
+                "{n} web tile layer record(s) past the 32 a map theme keeps removed {when} (in {places})",
+            ),
+            (
+                &self.themes_renamed,
+                LossCode::ChangedRepaired,
+                "{n} map theme name(s) cut to 120 characters, filled in or numbered {when} (in {places})",
+            ),
+            (
+                &self.theme_tile_names_cut,
+                LossCode::ChangedTruncated,
+                "{n} web tile layer name(s) in map themes cut to 120 characters {when} (in {places})",
+            ),
+        ] {
+            if t.count > 0 {
+                let full = NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", message(key, t, vec![]))]);
+                notices.push((ReadPart::Maps, ReadNotice::loss(code, full)));
+            }
+        }
         let t = &self.tile_settings;
         if t.count > 0 {
-            let text = message("{n} tile coverage or numeric setting(s) removed or brought into range {when} ({places})", t, vec![]);
+            let text = message(
+                "{n} tile coverage, legend, hidden layer or numeric setting(s) left out or brought into range {when} ({places})",
+                t,
+                vec![],
+            );
             let full = NoticeText::format("{name}: {message}", [("name", name.into()), ("message", text)]);
             notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::ChangedRepaired, full)));
         }
         notices
     }
+}
+
+/// Read notices with loss codes for map theme repairs made while importing a standalone map file.
+pub(crate) fn theme_repair_notices(
+    project_name: &str,
+    map_name: &str,
+    when: &'static str,
+    repairs: rustgis_map::themes::ThemeRepairs,
+) -> Vec<ReadNotice> {
+    let mut done = Repaired::default();
+    done.themes(repairs, map_name);
+    done.notices(project_name, when).into_iter().map(|(_, n)| n).collect()
 }
 
 /// The raster layers of `maps` whose shared embedded file the read couldn't find
@@ -4341,10 +4457,6 @@ pub(crate) fn shared_files_lost<'a>(maps: impl Iterator<Item = &'a mut Map>) -> 
 /// The loss said for legends whose levels a read left unset (#3676), counted.
 pub(crate) const STYLES_UNREAD: &str =
     "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
-
-/// The loss said for legends a read found with a class's text (#5196), counted.
-pub(crate) const CLASS_TEXTS_UNDRAWN: &str =
-    "{n} legend(s) give classes a text (classDetails), which is kept but not drawn: a legend draws their codes and titles alone";
 
 /// The loss said for layout elements whose halo a read couldn't take in full (#3722): how many,
 /// and in which of `layouts`, each given with its count. `None` when there are none.
@@ -4406,12 +4518,12 @@ pub(crate) fn layout_notices(
     };
     say(
         LossCode::ChangedRepaired,
-        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired {when} (in {places})",
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a map frame grid's coordinate system too long to keep, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired {when} (in {places})",
         |r| r.elements_adjusted,
     );
     say(
         LossCode::ChangedCut,
-        "{name}: {n} layout element(s) with a name, text, polygon or curve points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
+        "{name}: {n} layout element(s) with a name, title, text, polygon or curve points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
         |r| r.elements_cut,
     );
     say(LossCode::DroppedOverLimit, "{name}: {n} layout element(s) beyond the 500 a layout holds removed {when} (in {places})", |r| {
@@ -4442,6 +4554,11 @@ pub(crate) fn layout_notices(
         LossCode::DroppedValue,
         "{name}: {n} layout element(s) with a font name that couldn't be kept left without one {when} (in {places})",
         |r| r.fonts_unread,
+    );
+    say(
+        LossCode::DroppedPicture,
+        "{name}: {n} layout picture(s) with an image too large to keep left without it {when} (in {places}): give each an image, or read it from its file again",
+        |r| r.pictures_dropped,
     );
     notices
 }
@@ -4480,11 +4597,11 @@ impl Durable for Project {
     fn prepare(&self, p: &mut Prepare<'_>) {
         let Self {
             first_layer: _,
-            removed_shared_keys: _,
+            removed_shared: _,
             read_notices: _,
             styles_unread: _,
-            class_texts_undrawn: _,
             unread_rasters: _,
+            converted_tile_settings: _,
             halos_unread: _,
             turns_dropped: _,
             format: _,

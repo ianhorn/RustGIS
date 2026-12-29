@@ -118,6 +118,8 @@ enum DragKind {
         /// The box it lay over, and where its corners were on the screen, when the press landed at `from`.
         start: [f64; 4],
         quad: [Pos2; 4],
+        /// The turn it had (degrees clockwise, 0 for none): `quad` is the box as drawn, turned by it (#5932).
+        turn: f64,
         from: Pos2,
         /// The view it was grabbed in: the corners are on its screen, so another view (a wheel zoom, the arrow keys) drops the drag.
         view: (rustgis_engine::map::Camera, Rect),
@@ -137,12 +139,13 @@ fn scan_quad(app: &RustGisApp, rect: Rect, bbox: [f64; 4]) -> Option<[Pos2; 4]> 
     ])
 }
 
-/// What a press at `at` grabs of the scan Move Scan is on for (#5876): the scan, what of it, the box it lies over and where
-/// its corners are on the screen.
-fn scan_grab(app: &RustGisApp, rect: Rect, at: Pos2) -> Option<(u32, crate::georefscan::Grab, [f64; 4], [Pos2; 4])> {
+/// What a press at `at` grabs of the scan Move Scan is on for (#5876): the scan, what of it, the box it lies over, its turn and
+/// where its corners are on the screen, turned as it is drawn.
+fn scan_grab(app: &RustGisApp, rect: Rect, at: Pos2) -> Option<(u32, crate::georefscan::Grab, [f64; 4], f64, [Pos2; 4])> {
     let (layer, bbox) = crate::analysispane::georef_move_active(app)?;
-    let quad = scan_quad(app, rect, bbox)?;
-    Some((layer, crate::georefscan::grab_at(quad, at)?, bbox, quad))
+    let turn = crate::analysispane::georef_scan_turn(app);
+    let quad = crate::georefscan::turned(scan_quad(app, rect, bbox)?, turn);
+    Some((layer, crate::georefscan::grab_at(quad, at)?, bbox, turn, quad))
 }
 
 /// Graphic shapes drawn by dragging rather than clicking.
@@ -1522,7 +1525,8 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
         && m.camera.bearing == 0.0
         && m.camera.pitch == 0.0
         && m.view.effects.is_none()
-        && m.view.color_vision == rustgis_engine::map::view::ColorVision::Normal;
+        && m.view.color_vision == rustgis_engine::map::view::ColorVision::Normal
+        && !rustgis_engine::render::blends(m, &view);
     // Fresh GPU scene? Keep it. Stale? Rebuild. Either way `rendered_gpu` tracks whether the
     // split map draws from `split_gpu` this frame.
     let unlocked = m.label_lock.is_none();
@@ -1698,7 +1702,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         && ((cam.bearing == 0.0 && cam.pitch == 0.0)
             || (app.map.gpu_turn_declined != Some(rev) && rustgis_engine::render::gpu_may_turn(app.session.map(), &turned_view)))
         && app.session.map().view.effects.is_none()
-        && app.session.map().view.color_vision == rustgis_engine::map::view::ColorVision::Normal;
+        && app.session.map().view.color_vision == rustgis_engine::map::view::ColorVision::Normal
+        && !rustgis_engine::render::blends(app.session.map(), &turned_view);
     let mut draped = if globe_view && moving {
         let (key, tiles) = drape_state(app);
         app.map.drape.prepare(ui.ctx(), app.session.map_mut(), key, tiles, w, h, ppp, time)
@@ -3488,7 +3493,8 @@ fn grabbable_shape(app: &RustGisApp, id: u32, row: usize) -> Option<&rustgis_eng
 fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize)> {
     let (id, row) = only_selected(app.session.map())?;
     let l = grabbable_shape(app, id, row)?;
-    let g = l.dataset.features.geometry(row)?;
+    let shape = l.dataset.features.geometry(row)?;
+    let g: &rustgis_engine::data::Geometry = &shape;
     let parts = shape_on_screen(app, rect, &l.dataset, row, g);
     // A point has the wider reach; a line left with one place on the screen has the reach of a line.
     let (near, point_extra) = (
@@ -4348,10 +4354,11 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // The pointer over the scan Move Scan is on for shows what a press would grab (#5876).
     if app.map.drag.is_none()
         && let Some(at) = resp.hover_pos()
-        && let Some((_, grab, _, _)) = scan_grab(app, rect, at)
+        && let Some((_, grab, ..)) = scan_grab(app, rect, at)
     {
         ui.ctx().set_cursor_icon(match grab {
             crate::georefscan::Grab::Body => egui::CursorIcon::Grab,
+            crate::georefscan::Grab::Turn => egui::CursorIcon::Crosshair,
             crate::georefscan::Grab::Corner(0 | 2) => egui::CursorIcon::ResizeNeSw,
             crate::georefscan::Grab::Corner(_) => egui::CursorIcon::ResizeNwSe,
         });
@@ -4414,15 +4421,22 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             DragKind::GeorefMark { row, map, target: crate::analysispane::georef_drag_target(app) }
         // The scan Move Scan is on for, pressed on (a mark above is grabbed first), is moved or scaled: with the primary button
         // only, as another button's drag (Back, Forward) lays nothing.
-        } else if let Some((layer, grab, start, quad)) =
-            (plain_grab && resp.drag_started_by(egui::PointerButton::Primary) && !touch && !crate::pluginpanel::picks_box(app))
-                .then(|| scan_grab(app, rect, origin))
-                .flatten()
+        } else if let Some((layer, grab, start, turn, quad)) = (matches!(tool, Tool::Explore | Tool::Select)
+            && !middle
+            && !ctrl
+            && resp.drag_started_by(egui::PointerButton::Primary)
+            && !touch
+            && !crate::pluginpanel::picks_box(app))
+        .then(|| scan_grab(app, rect, origin))
+        .flatten()
+        // Shift held before the press is for the handle (it snaps the angle); on the scan's body it is a zoom box as before.
+        .filter(|(_, grab, ..)| !shift || *grab == crate::georefscan::Grab::Turn)
         {
             DragKind::MoveScan {
                 grab,
                 start,
                 quad,
+                turn,
                 from: origin,
                 view: (app.session.map().camera, rect),
                 layer,
@@ -4613,7 +4627,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 .session
                 .map()
                 .layer(layer)
-                .and_then(|l| l.dataset.features.geometry(row).map(|g| shape_on_screen(app, rect, &l.dataset, row, g)))
+                .and_then(|l| l.dataset.features.geometry(row).map(|g| shape_on_screen(app, rect, &l.dataset, row, &g)))
                 .unwrap_or_default();
             let by = end - grab;
             let painter =
@@ -4672,17 +4686,27 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         return;
     }
     if resp.drag_stopped()
-        && let Some((_, DragKind::MoveScan { grab, start, quad, from, layer, .. })) = app.map.drag
+        && let Some((_, DragKind::MoveScan { grab, start, quad, turn, from, layer, .. })) = app.map.drag
     {
         app.map.drag = None;
         let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
         // egui ends a drag on Esc with the button still down: that is a cancel, not a drop.
         let released = resp.drag_stopped_by(egui::PointerButton::Primary) && !ui.input(|i| i.pointer.primary_down());
-        if let Some(now) = at.filter(|_| released)
-            && let Some(made) = crate::georefscan::dragged_quad(grab, quad, from, now)
+        let snap = ui.input(|i| i.modifiers.shift);
+        if let Some(now) = at.filter(|_| released && crate::analysispane::georef_drag_base_holds(app, start, turn))
+            && let Some((made, turn_now)) = crate::georefscan::dragged(grab, quad, turn, from, now, snap)
         {
-            match crate::georefscan::box_of(made, |p| screen_to_lonlat(app, rect, p)) {
-                Some(bbox) if bbox != start => crate::analysispane::georef_move_scan_to(app, layer, bbox),
+            // The box is the one the corners make with the turn taken off.
+            // A turn leaves the box where it is: it is not made again from the screen, which would shift it by rounding.
+            let bbox = if grab == crate::georefscan::Grab::Turn {
+                Some(start)
+            } else {
+                crate::georefscan::box_of(crate::georefscan::unturned(made, turn_now), |p| screen_to_lonlat(app, rect, p))
+            };
+            match bbox {
+                Some(bbox) if !crate::georefscan::same_box(bbox, start) || turn_now != turn => {
+                    crate::analysispane::georef_move_scan_to(app, layer, bbox, turn_now)
+                }
                 Some(_) => {}
                 None => {
                     app.workflow.error =
@@ -4889,7 +4913,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         {
             app.map.popup = None;
             if crate::graphicformat::selected(app) == Some((layer, row)) {
-                app.ui.open_right(crate::RightPane::Format);
+                crate::graphicformat::open_text(app);
             } else {
                 let _ = app.run("select.rows", json!({"layer": layer, "rows": [row]}));
             }
@@ -5233,7 +5257,7 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
             for r in &l.selection {
                 // In longitude/latitude, from the layer's own coordinates, as they are drawn.
                 if let Some(g) = l.dataset.features.geometry(*r)
-                    && let Ok(g) = l.dataset.geometry_to_lonlat(g)
+                    && let Ok(g) = l.dataset.geometry_to_lonlat(&g)
                 {
                     g.for_each_coord(|c| {
                         if verts.len() < 4000 {
@@ -5327,10 +5351,14 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     // The scan Move Scan is on for: the box it lies over, and the one a drag of it makes while the button is down (#5876).
     if let Some((_, bbox)) = crate::analysispane::georef_move_active(app) {
         let made = match (app.map.drag, p.ctx().input(|i| i.pointer.latest_pos())) {
-            (Some((_, DragKind::MoveScan { grab, quad, from, .. })), Some(at)) => crate::georefscan::dragged_quad(grab, quad, from, at),
+            (Some((_, DragKind::MoveScan { grab, quad, turn, from, .. })), Some(at)) => {
+                let snap = p.ctx().input(|i| i.modifiers.shift);
+                crate::georefscan::dragged(grab, quad, turn, from, at, snap).map(|(quad, _)| quad)
+            }
             _ => None,
         };
-        if let Some(quad) = made.or_else(|| scan_quad(app, rect, bbox)) {
+        let turn = crate::analysispane::georef_scan_turn(app);
+        if let Some(quad) = made.or_else(|| scan_quad(app, rect, bbox).map(|q| crate::georefscan::turned(q, turn))) {
             crate::georefscan::paint(p, quad, made.is_some());
         }
     }
@@ -6109,8 +6137,18 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     let space = vec2((rect.width() - 24.0).max(240.0), (rect.height() - 24.0).max(140.0));
     let limit = ui.ctx().data(|d| d.get_temp::<egui::Vec2>(limit_id)).unwrap_or(vec2(310.0, 360.0)).min(space);
     let last_h = ui.ctx().data(|d| d.get_temp::<f32>(shown_id)).unwrap_or(limit.y);
+    // As wide as the longest name with room for the values beside it, or wider if remembered so.
+    // The values wrap, so a long one (a web address) doesn't widen it. Rows wider than this would
+    // widen the frame past the header, whose controls would then stop short of the right edge.
+    let value_min_w = 80.0;
+    // The rows' margins, the gap between the columns and the solid scroll bar's gutter.
+    let beside_w = 26.0 + 12.0 + 10.0;
+    let longest_w = attrs.keys().map(|k| crate::widgets::text_w(ui, k, regular(11.5))).fold(0.0_f32, f32::max).ceil();
+    let content_w = (longest_w + beside_w + value_min_w).max(limit.x).min(space.x);
+    // On a map too narrow for the longest name, the names wrap and the values keep their room.
+    let name_w = longest_w.min(content_w - beside_w - value_min_w).max(0.0);
     let pos = pos2(
-        (anchor.x + 14.0).min(rect.max.x - limit.x - 12.0).max(rect.min.x + 8.0),
+        (anchor.x + 14.0).min(rect.max.x - content_w - 12.0).max(rect.min.x + 8.0),
         (anchor.y - 40.0).clamp(rect.min.y + 8.0, (rect.max.y - last_h - 12.0).max(rect.min.y + 8.0)),
     );
     let mut close = false;
@@ -6145,7 +6183,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
             .corner_radius(CornerRadius::same(10))
             .shadow(egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: t.shadow })
             .show(ui, |ui| {
-                ui.set_width(limit.x);
+                ui.set_width(content_w);
                 let header = egui::Frame::NONE
                     .fill(t.pane_header)
                     .corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 })
@@ -6177,6 +6215,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                                 let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
                                 let ink = if resp.hovered() { t.text } else { t.icon };
                                 crate::icons::paint(ui.painter(), r, "zoom_sel", ink, t.accent);
+                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Zoom To")));
                                 if resp.on_hover_text(tl!("Zoom To")).clicked() {
                                     zoom = true;
                                 }
@@ -6280,15 +6319,18 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                     .show(ui, |ui| {
                         egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 14, top: 6, bottom: 12 }).show(ui, |ui| {
                             // The values take the width the names leave, so the stripes reach the scrollbar.
-                            let name_w = attrs
-                                .keys()
-                                .map(|k| crate::widgets::text_w(ui, k, regular(11.5)))
-                                .fold(0.0_f32, f32::max)
-                                .min(ui.available_width() * 0.5);
-                            let value_w = (ui.available_width() - name_w - 12.0).max(80.0);
+                            let value_w = (ui.available_width() - name_w - 12.0).max(value_min_w);
                             egui::Grid::new(("popup_grid", key)).num_columns(2).striped(true).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
                                 for (k, v) in &attrs {
-                                    ui.label(egui::RichText::new(k).size(11.5).color(t.text_dim));
+                                    let name = egui::Label::new(egui::RichText::new(k).size(11.5).color(t.text_dim));
+                                    if name_w < longest_w {
+                                        ui.scope(|ui| {
+                                            ui.set_width(name_w);
+                                            ui.add(name.wrap());
+                                        });
+                                    } else {
+                                        ui.add(name);
+                                    }
                                     ui.scope(|ui| {
                                         // A fixed column: long values wrap, and the stripes span it.
                                         ui.set_min_width(value_w);
@@ -6329,7 +6371,10 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         }
         if resp.dragged() {
             let d = resp.drag_delta();
-            new_limit = Some(vec2(limit.x + d.x, r.height() + d.y).clamp(vec2(240.0, 120.0), space));
+            // From the width shown, which the names can hold wider than the remembered one. Dragged
+            // narrower than they allow, it keeps the remembered width.
+            let w = if d.x > 0.0 { content_w + d.x } else { limit.x.min(content_w + d.x) };
+            new_limit = Some(vec2(w, r.height() + d.y).clamp(vec2(240.0, 120.0), space));
         }
         ui.ctx().data_mut(|d| d.insert_temp(shown_id, r.height()));
         drawn = Some((ui.layer_id(), r));
@@ -8331,6 +8376,149 @@ mod tests {
         assert_eq!(popup.info["attributes"]["Band 1"], "19.25");
     }
 
+    /// A long key and a wall of `<Null>` values (as with `osm_strait_all_4326`) must not make
+    /// the grid wider than the panel: the header's controls end at the panel's right edge.
+    #[test]
+    fn popup_header_reaches_the_panel_right_edge_with_a_long_key() {
+        let mut app = pixel_app();
+        let mut attrs = serde_json::Map::new();
+        for k in [
+            "access",
+            "addr:housenumber",
+            "addr:state",
+            "CEMT",
+            "GNS:dsg_code",
+            "GNS:id",
+            "GNS:modify_date",
+            "NHD:ComID",
+            "NHD:FCode",
+            "NHD:FType",
+            "NHD:ReachCode",
+            "NHD:way_id",
+            "open_water",
+            "operator",
+            "place",
+        ] {
+            attrs.insert(k.into(), json!(null));
+        }
+        attrs.insert("name".into(), json!("Test Feature"));
+        attrs.insert("natural".into(), json!("strait"));
+        attrs.insert("osm_type".into(), json!("node"));
+        attrs.insert("osm_id".into(), json!(9062347872u64));
+        attrs.insert("osm_url".into(), json!("https://www.openstreetmap.org/node/9062347872"));
+        attrs.insert("geom_class".into(), json!("point"));
+        attrs.insert("seamark:recommended_track:minimum_depth".into(), json!(null));
+        let rows = attrs.len();
+        let mut attrs2 = serde_json::Map::new();
+        attrs2.insert("name".into(), json!("Other"));
+        let info = json!({
+            "layer": "osm_strait_all_4326",
+            "attributes": serde_json::Value::Object(attrs.clone()),
+            "results": [{"layer":"osm_strait_all_4326","attributes":serde_json::Value::Object(attrs)},
+                        {"layer":"osm_strait_all_4326","attributes":serde_json::Value::Object(attrs2)}],
+        });
+        let (map, opened) = (app.session.project.active_map, app.session.opened);
+        app.map.popup = Some(Popup::new(info, Coord::new(10.5, 45.5), map, opened));
+        app.map.popup_rev = app.session.revision;
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                }
+                let rect = ui.max_rect();
+                super::popup(app, ui, rect);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let key = ("osm_strait_all_4326".to_string(), "Test Feature".to_string(), rows);
+        let panel = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("identify_popup", &key)))).expect("the popup area is laid out");
+        use egui_kittest::kittest::Queryable;
+        let close = h.get_by_label("×").rect();
+        // The header's padding is 12px (plus the 1px frame stroke): the close button must end on
+        // the panel's right edge, not short of it.
+        let gap = panel.right() - close.right();
+        assert!((gap - 13.0).abs() <= 1.5, "the close button ends {gap}px from the panel's right edge");
+    }
+
+    /// The popup alone on a map of this size, showing one feature with these attributes.
+    fn popup_harness(size: egui::Vec2, attrs: Value) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut app = pixel_app();
+        let (map, opened) = (app.session.project.active_map, app.session.opened);
+        app.map.popup = Some(Popup::new(json!({"layer": "Tracks", "attributes": attrs}), Coord::new(10.5, 45.5), map, opened));
+        app.map.popup_rev = app.session.revision;
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(size).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                }
+                let rect = ui.max_rect();
+                super::popup(app, ui, rect);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h
+    }
+
+    fn popup_panel(h: &egui_kittest::Harness<'_, RustGisApp>, title: &str, rows: usize) -> Rect {
+        let key = ("Tracks".to_string(), title.to_string(), rows);
+        h.ctx.memory(|m| m.area_rect(egui::Id::unique(("identify_popup", &key)))).expect("the popup area is laid out")
+    }
+
+    /// On a map too narrow for the longest name, the name wraps: the values keep their column, and
+    /// the popup and its close button stay on the map.
+    #[test]
+    fn a_popup_on_a_narrow_map_keeps_room_for_the_values() {
+        use egui_kittest::kittest::Queryable;
+        let long = "seamark:recommended_track:minimum_depth:seamark:recommended_track:minimum_depth";
+        let mut h = popup_harness(vec2(360., 640.), json!({"name": "A", long: "a value of several words that wraps"}));
+        let panel = popup_panel(&h, "A", 2);
+        assert!(panel.right() <= 360.0, "the popup ends at {}", panel.right());
+        let gap = panel.right() - h.get_by_label("×").rect().right();
+        assert!((gap - 13.0).abs() <= 1.5, "the close button ends {gap}px from the panel's right edge");
+        let (name, value) = (h.get_by_label(long).rect(), h.get_by_label("a value of several words that wraps").rect());
+        assert!(name.right() < value.left(), "the name {name} runs into the value {value}");
+        assert!(value.width() >= 50.0, "the value has {}px", value.width());
+        assert!(value.right() <= panel.right() - 13.0, "the value runs out of the popup");
+        h.get_by_label("×").click();
+        h.run_steps(2);
+        assert!(h.state().map.popup.is_none());
+    }
+
+    /// The names hold the popup wider than the remembered width: the grip widens it from the width
+    /// shown, and a drag that can't narrow it leaves the remembered width alone.
+    #[test]
+    fn the_popup_grip_starts_from_the_width_shown() {
+        let long = "seamark:recommended_track:minimum_depth:of_the_track";
+        let limit = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.ctx.data(|d| d.get_temp::<egui::Vec2>(egui::Id::unique("identify_popup_limit"))).map(|l| l.x)
+        };
+        for (dx, wider) in [(40.0, 40.0), (-40.0, 0.0)] {
+            let mut h = popup_harness(vec2(1000., 700.), json!({"name": "A", long: "1"}));
+            let before = popup_panel(&h, "A", 2);
+            assert!(before.width() > 320.0, "the name holds it wider than the default: {}", before.width());
+            let at = before.max - vec2(6.0, 6.0);
+            h.drag_at(at);
+            h.run_steps(1);
+            for step in 1..=4 {
+                h.hover_at(at + vec2(dx * step as f32 / 4.0, 0.0));
+                h.run_steps(1);
+            }
+            h.drop_at(at + vec2(dx, 0.0));
+            h.run_steps(2);
+            let after = popup_panel(&h, "A", 2);
+            assert!((after.width() - before.width() - wider).abs() <= 1.0, "{dx}: {} to {}", before.width(), after.width());
+            if wider == 0.0 {
+                assert_eq!(limit(&h), Some(310.0), "the remembered width stays");
+            }
+        }
+    }
+
     #[test]
     fn generic_browser_identify_starts_pixel_read_unless_deferred() {
         let mut app = pixel_app();
@@ -8833,6 +9021,7 @@ mod tests {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let set = |map: &mut Map, shadow: f64, visible: bool| {
             let l = map.layer_mut(id).unwrap();
@@ -9816,6 +10005,129 @@ mod tests {
         drag(&mut h, on, on + vec2(40.0, 0.0));
         assert_ne!(h.state().session.map().camera.center, center);
         assert_eq!(placement(&h), start);
+    }
+
+    /// #5932: with Move Scan on, the handle above the scan turns it about its centre (Shift to a multiple of 15°), the turn is made
+    /// from the file on a thread of its own and lands as one Undo step, Esc drops a turn under way, and a drag of the turned scan
+    /// keeps its turn.
+    #[test]
+    fn move_scan_turns_the_scan_by_its_handle() {
+        let mut h = selection_harness();
+        let png = crate::georefscan::TEST_SCAN_PNG;
+        h.state_mut().run("layer.addDataBytes", json!({"fileName": "plate.png", "data": png})).unwrap();
+        let id = h.state().session.map().layer_by_name("plate").unwrap().id;
+        h.state_mut().run("raster.moveScan", json!({"layer": id, "extent": [0.0, 0.0, 4.0, 4.0]})).unwrap();
+        h.state_mut().run("tool.set", json!({"tool": "explore"})).unwrap();
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let raster = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(id).unwrap().raster.clone().unwrap();
+        let drawn = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let r = raster(h);
+            let quad = crate::georefscan::corners(r.placement.unwrap()).map(|c| lonlat_to_screen(h.state(), rect, c).unwrap());
+            crate::georefscan::turned(quad, r.turn.unwrap_or(0.0))
+        };
+        let primary = egui::PointerButton::Primary;
+        let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2, mods: egui::Modifiers| {
+            h.event(egui::Event::PointerMoved(from));
+            h.event(egui::Event::PointerButton { pos: from, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+            h.step();
+            h.event(egui::Event::PointerMoved(from + (to - from) * 0.5));
+            h.step();
+            h.event_modifiers(egui::Event::PointerMoved(to), mods);
+            h.step();
+            h.event_modifiers(egui::Event::PointerButton { pos: to, button: primary, pressed: false, modifiers: mods }, mods);
+            h.step();
+        };
+        let land = |h: &mut egui_kittest::Harness<'_, RustGisApp>, turn: Option<f64>| {
+            for _ in 0..600 {
+                h.step();
+                if raster(h).turn == turn {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the worker's completion is delivered by a real frame
+            }
+            panic!("the turn never landed: {:?} not {turn:?}", raster(h).turn);
+        };
+        let around = |c: egui::Pos2, degrees: f32| {
+            let a = (degrees - 90.0).to_radians();
+            c + vec2(a.cos(), a.sin()) * 120.0
+        };
+        let quad = drawn(&h);
+        let centre = quad[0].lerp(quad[2], 0.5);
+        let handle = crate::georefscan::turn_handle(quad).unwrap();
+        // The handle taken to the right of the centre turns the scan a quarter turn clockwise, in its box.
+        drag(&mut h, handle, around(centre, 90.0), egui::Modifiers::NONE);
+        land(&mut h, Some(90.0));
+        assert_eq!(h.state().workflow.error, None);
+        assert_eq!(raster(&h).placement, Some([0.0, 0.0, 4.0, 4.0]), "the box it lies over is the same");
+        // Turned again by the handle, now on its right: the angle goes on from there; Shift takes it to a multiple of 15°.
+        let quad = drawn(&h);
+        let handle = crate::georefscan::turn_handle(quad).unwrap();
+        let centre = quad[0].lerp(quad[2], 0.5);
+        let way = |at: egui::Pos2| (at - centre).angle().to_degrees();
+        let target = around(centre, 90.0 + 40.0);
+        drag(&mut h, handle, target, egui::Modifiers::SHIFT);
+        land(&mut h, Some(135.0));
+        assert_eq!(way(handle).round(), 0.0, "the handle was to the right of the centre");
+
+        // Undo takes the second turn back, then the first.
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(raster(&h).turn, Some(90.0));
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(raster(&h).turn, None);
+
+        // Esc drops a turn under way: nothing is written when the button comes up.
+        let quad = drawn(&h);
+        let (centre, handle) = (quad[0].lerp(quad[2], 0.5), crate::georefscan::turn_handle(quad).unwrap());
+        h.event(egui::Event::PointerMoved(handle));
+        h.event(egui::Event::PointerButton { pos: handle, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(around(centre, 60.0)));
+        h.step();
+        assert!(matches!(h.state().map.drag, Some((_, DragKind::MoveScan { grab: crate::georefscan::Grab::Turn, .. }))));
+        h.event(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert!(h.state().map.drag.is_none(), "Esc drops the drag");
+        h.event(egui::Event::PointerButton { pos: handle, button: primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        for _ in 0..30 {
+            h.step();
+        }
+        assert_eq!(raster(&h).turn, None, "nothing was turned");
+
+        // Shift held before the press still takes the handle (and snaps), not a zoom box. (Esc ended the mode: on again.)
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        let quad = drawn(&h);
+        let (centre, handle) = (quad[0].lerp(quad[2], 0.5), crate::georefscan::turn_handle(quad).unwrap());
+        h.event(egui::Event::PointerMoved(handle));
+        h.event_modifiers(
+            egui::Event::PointerButton { pos: handle, button: primary, pressed: true, modifiers: egui::Modifiers::SHIFT },
+            egui::Modifiers::SHIFT,
+        );
+        h.step();
+        let to = around(centre, 62.0);
+        h.event_modifiers(egui::Event::PointerMoved(to), egui::Modifiers::SHIFT);
+        h.step();
+        assert!(
+            matches!(h.state().map.drag, Some((_, DragKind::MoveScan { grab: crate::georefscan::Grab::Turn, .. }))),
+            "the handle turns the scan with Shift held"
+        );
+        h.event_modifiers(
+            egui::Event::PointerButton { pos: to, button: primary, pressed: false, modifiers: egui::Modifiers::SHIFT },
+            egui::Modifiers::SHIFT,
+        );
+        h.step();
+        land(&mut h, Some(60.0));
     }
 
     /// #5876: only the primary button moves the scan: a drag with another button (Back, Forward) pans as before and never

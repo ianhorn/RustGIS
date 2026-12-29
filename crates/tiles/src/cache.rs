@@ -62,13 +62,25 @@ pub struct Fetched {
     pub origin: crate::address::Origin,
 }
 /// Validators visible on one HTTP response. Browsers see ETag only when CORS exposes it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Validators {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
 }
 
 impl Validators {
+    /// Compare a later range with this file's first response. A missing validator
+    /// cannot confirm a previously visible one. With neither, the file is unchecked.
+    pub(crate) fn same_file(&self, later: &Self) -> bool {
+        if self.etag.is_some() {
+            self.etag == later.etag
+        } else if self.last_modified.is_some() {
+            self.last_modified == later.last_modified
+        } else {
+            true
+        }
+    }
+
     /// Weak ETags cannot establish byte identity. Last-Modified is the fallback, with the
     /// server's timestamp resolution; neither header is invented when it is absent or hidden.
     pub fn from_headers(etag: Option<&str>, last_modified: Option<&str>) -> Self {
@@ -3321,12 +3333,17 @@ fn evict(c: &mut Cache) {
 fn payload_bytes(p: &Payload) -> usize {
     match p {
         Payload::Image(pm) => pm.data().len(),
-        Payload::Vector(t) => t
-            .layers
-            .iter()
-            .flat_map(|l| &l.features)
-            .map(|f| 64 + f.geometry.iter().map(|g| g.len() * 8 + 24).sum::<usize>() + f.props.len() * 48)
-            .sum(),
+        // A list of its own takes some 16 bytes more than what is in it: a multipoint has one for
+        // each point.
+        Payload::Vector(t) => {
+            let text = |v: &crate::mvt::Value| if let crate::mvt::Value::String(s) = v { s.len() } else { 0 };
+            let feature = |f: &crate::mvt::Feature| {
+                std::mem::size_of_val(f)
+                    + f.geometry.iter().map(|g| std::mem::size_of_val(g) + std::mem::size_of_val(g.as_slice()) + 16).sum::<usize>()
+                    + f.props.iter().map(|p| std::mem::size_of_val(p) + p.0.len() + text(&p.1)).sum::<usize>()
+            };
+            t.layers.iter().map(|l| std::mem::size_of_val(l) + l.name.len() + l.features.iter().map(feature).sum::<usize>()).sum()
+        }
         Payload::Json(_) => 64 << 10,
         Payload::Empty => 64,
     }

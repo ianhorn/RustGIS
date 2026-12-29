@@ -57,14 +57,19 @@ pub(crate) fn frame_shape(p: &Value) -> Result<FrameShape, String> {
 /// their outline left out ([`rustgis_render::layout::frame_shape_lost`]). Polygons that lie outside
 /// the frame, or are thinned at its scale, are said as it is drawn.
 ///
-/// Runs on the UI thread with the command, as `map.terrain` reads a block's polygons: one pass
-/// over the layer's rows and each picked ring's corners once, with no progress or Cancel, kept
-/// (`Outline::of`) for the draws that follow, which read it again only after the layer is edited; and
-/// a second when those polygons are all too narrow for that outline, kept for them too.
+/// One pass over the layer's rows and each picked ring's corners once, kept (`Outline::of`) for the
+/// draws that follow, which read it again only after the layer is edited; and a second when those
+/// polygons are all too narrow for that outline, kept for them too. The desktop's layout view has
+/// it done with the page's drawing, off its thread ([`super::checks`]).
 pub(in crate::cmd::layout) fn say_frame_shape(s: &mut Session, li: usize, id: u32) {
-    let Some(e) = s.project.layouts.get(li).and_then(|l| l.element(id)) else { return };
+    super::checks::say(s, li, id, ElementCheck::FrameShape);
+}
+
+/// [`say_frame_shape`] for frame `id` of `layout`, showing one of `maps`.
+pub(in crate::cmd::layout) fn check_frame_shape(layout: &Layout, maps: &[Map], id: u32, say: &mut Said) {
+    let Some(e) = layout.element(id) else { return };
     let ElementKind::MapFrame { map, shape: FrameShape::Layer { .. }, .. } = &e.kind else { return };
-    let Some(m) = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)) else { return };
+    let Some(m) = maps.iter().find(|m| m.is_called(map)) else { return };
     let name = if e.name.trim().is_empty() { "Map Frame" } else { e.name.as_str() };
     let Some(said) = rustgis_render::layout::frame_shape_lost(m, e) else { return };
     let (code, said) = match said {
@@ -74,7 +79,7 @@ pub(in crate::cmd::layout) fn say_frame_shape(s: &mut Session, li: usize, id: u3
         ),
         Ok(lost) => (rustgis_data::loss::LossCode::ApproximatedFrameShape, format!("{name}: {lost}")),
     };
-    s.notify_loss(code, said.into());
+    say.loss(code, said);
 }
 
 /// `"mapGraticule"`: `false` leaves the map's own graticule out of a frame (#3261), so this is
@@ -86,17 +91,31 @@ pub(in crate::cmd::layout) fn map_graticule_off(p: &Value) -> Result<Option<bool
     }
 }
 
+/// `"theme"`: the theme of `map` a frame follows (#4887), as the map spells it; `null` for none.
+/// None when not given.
+pub(in crate::cmd::layout) fn frame_theme(map: &Map, p: &Value) -> Result<Option<Option<String>>, String> {
+    let name = match p.get("theme") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(v) => v.as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or("theme is a map theme's name, or null for none")?,
+    };
+    let theme = map.theme_index(name).and_then(|i| map.themes.get(i));
+    theme.map(|t| Some(Some(t.name.clone()))).ok_or_else(|| format!("no map theme '{name}'"))
+}
+
 pub(in crate::cmd::layout) fn add_frame(s: &mut Session, p: &Value) -> CmdResult {
     let shape = frame_shape(p)?;
     let hide = map_graticule_off(p)?.unwrap_or(false);
-    let map = added_frame_map(s, p)?.name.clone();
+    let shown = added_frame_map(s, p)?;
+    let (map, follows) = (shown.name.clone(), frame_theme(shown, p)?.flatten());
     let i = index(s, p)?;
     let l = s.project.layouts.get(i).ok_or("no layout")?;
     let n = l.elements.len() as f64;
     let rect = place(p, l, (15.0 + n * 5.0, 25.0 + n * 5.0, l.width * 0.5, l.height * 0.5))?;
     let mut kind = frame_kind(s, &map, rect.2, shape);
-    if let ElementKind::MapFrame { hide_graticule, .. } = &mut kind {
+    if let ElementKind::MapFrame { hide_graticule, theme, .. } = &mut kind {
         *hide_graticule = hide;
+        *theme = follows;
     }
     let l = s.project.layouts.get_mut(i).ok_or("no layout")?;
     let first = l.first_frame();
@@ -104,6 +123,7 @@ pub(in crate::cmd::layout) fn add_frame(s: &mut Session, p: &Value) -> CmdResult
     // Placed past the page's edge, it is said (#3389).
     say_off_page(s, i, id);
     say_frame_shape(s, i, id);
+    crate::cmd::themes::say_frame_theme(s, i, id);
     // The first frame decides the figures of the texts (#2853): a layout that had none reads them
     // from this one now, and what its map lacks is said.
     if first.is_none() {
@@ -434,6 +454,8 @@ pub(in crate::cmd::layout) struct BoxBasis {
     pub(in crate::cmd::layout) text_id: u32,
     pub(in crate::cmd::layout) text: String,
     pub(in crate::cmd::layout) markup: bool,
+    /// Its dynamic text is drawn as typed (#5303).
+    pub(in crate::cmd::layout) literal: bool,
     pub(in crate::cmd::layout) size: f64,
     pub(in crate::cmd::layout) bold: bool,
     pub(in crate::cmd::layout) case: TextCase,
@@ -446,7 +468,10 @@ fn basis_text_mm(l: &Layout, m: &rustgis_map::Map, b: &BoxBasis) -> f64 {
     let info = crate::render::layout::PageInfo { page: 1, pages: 1, page_name: String::new() };
     let cam = rustgis_map::layout::frame_camera(m, b.center, b.scale, 0.0, 0.0);
     let ratio = crate::render::layout::scale_ratio_text(b.scale, l.decimal_comma);
-    let filled = |t: &str| crate::render::layout::expand(&t.replace("{scale}", &ratio), l, &info, Some((m, cam)));
+    let filled = |t: &str| match b.literal {
+        true => t.to_string(),
+        false => crate::render::layout::expand(&t.replace("{scale}", &ratio), l, &info, Some((m, cam))),
+    };
     if !b.markup {
         return scale_text_mm(&b.case.kept().apply(filled(&b.text)), b.size, b.bold);
     }
@@ -479,7 +504,7 @@ pub(crate) fn scale_box_auto(s: &Session, li: usize) -> Option<f64> {
     let b = scale_box_basis(s, li)?;
     let l = s.project.layouts.get(li)?;
     let ElementKind::MapFrame { map, .. } = &l.element(b.frame)?.kind else { return None };
-    let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map))?;
+    let m = s.project.maps.iter().find(|m| m.is_called(map))?;
     Some(basis_width(l, m, &b))
 }
 
@@ -488,7 +513,9 @@ pub(in crate::cmd::layout) fn scale_box_basis(s: &Session, li: usize) -> Option<
     let l = s.project.layouts.get(li)?;
     let named = |name: &str| l.elements.iter().find(|e| e.name == name);
     let (bar, written) = (named("Scale Bar")?, named("Scale")?);
-    let (ElementKind::ScaleBar { frame, .. }, ElementKind::Text { text, size, bold, case, markup, .. }) = (&bar.kind, &written.kind) else {
+    let (ElementKind::ScaleBar { frame, .. }, ElementKind::Text { text, size, bold, case, markup, literal, .. }) =
+        (&bar.kind, &written.kind)
+    else {
         return None;
     };
     let fr = l.element(*frame)?;
@@ -504,6 +531,7 @@ pub(in crate::cmd::layout) fn scale_box_basis(s: &Session, li: usize) -> Option<
         text_id: written.id,
         text: text.clone(),
         markup: *markup,
+        literal: *literal,
         size: *size,
         bold: *bold,
         case: *case,
@@ -521,6 +549,10 @@ pub(in crate::cmd::layout) fn frame_view_changed(s: &mut Session, li: usize, fra
     let bars: Vec<u32> = s.project.layouts.get(li).map_or_else(Vec::new, |l| {
         l.elements.iter().filter(|e| matches!(e.kind, ElementKind::ScaleBar { frame: f, .. } if f == frame)).map(|e| e.id).collect()
     });
+    // A profile at the frame's scale is as wide as that says now (#5194).
+    if let Some(l) = s.project.layouts.get_mut(li) {
+        l.fit_scale_widths();
+    }
     // A bar of asked divisions grows or shrinks with the frame's scale (#3741).
     super::text::say_bars_needed_width(s, li, &bars);
     let losses = text_fit_losses(s, li, &bars);
@@ -552,7 +584,7 @@ pub(in crate::cmd::layout) fn refit_scale_box(s: &mut Session, li: usize, before
     let Some(l) = s.project.layouts.get(li) else { return };
     let Some(fr) = l.element(frame) else { return };
     // Each basis measured on its own map: a frame given another map fills the text from it.
-    let map_of = |b: &BoxBasis| s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&b.map));
+    let map_of = |b: &BoxBasis| s.project.maps.iter().find(|m| m.is_called(&b.map));
     let (Some(m), Some(was)) = (map_of(&now), map_of(before)) else { return };
     let named = |name: &str| l.elements.iter().find(|e| e.name == name);
     let (Some(boxed), Some(bar), Some(text)) = (named("Scale Box"), named("Scale Bar"), named("Scale")) else { return };
@@ -564,7 +596,7 @@ pub(in crate::cmd::layout) fn refit_scale_box(s: &mut Session, li: usize, before
     if *letter_spacing != 0.0
         || *font != FontFamily::Sans
         || font_name.is_some()
-        || (l.series.is_some() && written.contains("{page"))
+        || (l.series.is_some() && !now.literal && written.contains("{page"))
         || l.first_frame() != Some(frame)
     {
         return;
@@ -616,7 +648,7 @@ pub(in crate::cmd::layout) fn set_frame(s: &mut Session, li: usize, frame: u32, 
     let el = l.element(frame).ok_or("no such frame")?;
     let (w, h) = (el.w, el.h);
     let ElementKind::MapFrame { map, .. } = &el.kind else { return Err("that isn't a map frame".into()) };
-    let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).ok_or_else(|| format!("no map '{map}'"))?;
+    let m = s.project.maps.iter().find(|m| m.is_called(map)).ok_or_else(|| format!("no map '{map}'"))?;
     let (c, sc) = fit_scale(m, e, w, h).ok_or("nothing to zoom to")?;
     if let Some(ElementKind::MapFrame { center, scale, .. }) =
         s.project.layouts.get_mut(li).and_then(|l| l.element_mut(frame)).map(|e| &mut e.kind)
@@ -636,7 +668,10 @@ pub(crate) fn frame_zoom_layers(s: &Session, p: &Value) -> Option<(usize, Vec<u3
     unlocked(l, frame).ok()?;
     let m = frame_map(s, l, frame).ok()?;
     let ids = match ps(p, "to").unwrap_or("view") {
-        "full" => m.layers.iter().filter(|x| m.shows(x)).map(|x| x.id).collect(),
+        "full" => {
+            let shown = frame_shown(s, l, frame).ok()?;
+            shown.layers.iter().filter(|x| shown.shows(x)).map(|x| x.id).collect()
+        }
         "layer" => vec![crate::cmd::given_layer(m, p, "layer")?.ok()?.id],
         _ => return None,
     };
@@ -663,7 +698,7 @@ pub(crate) fn frame_zoom_target(s: &Session, p: &Value) -> Result<(usize, u32), 
 pub(crate) fn frame_for_labels(s: &Session, p: &Value) -> Result<(Layout, rustgis_map::layout::Element, rustgis_map::Map), String> {
     let (li, frame) = frame_zoom_target(s, p)?;
     let l = s.project.layouts.get(li).ok_or("no layout")?;
-    let map = frame_map(s, l, frame)?.detached();
+    let map = frame_shown(s, l, frame)?.detached();
     let e = l.element(frame).ok_or("no such frame")?.clone();
     Ok((l.clone(), e, map))
 }
@@ -697,7 +732,7 @@ pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResul
             }
         }
         "full" => {
-            let e = m.shown_extent();
+            let e = frame_shown(s, l, frame)?.shown_extent();
             set_frame(s, li, frame, &e)?;
         }
         "selection" => {
@@ -711,6 +746,7 @@ pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResul
         o => return Err(format!("unknown zoom '{o}'")),
     }
     frame_view_changed(s, li, frame, basis.as_ref());
+    super::profile::say_profiles_unscaled(s, li, frame);
     Ok(json!({"element": frame}))
 }
 

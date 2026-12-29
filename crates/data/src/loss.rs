@@ -128,7 +128,7 @@ loss_codes! {
     DroppedValue => (
         "dropped.value",
         Dropped,
-        "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
+        "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number. A setting of a layer or style that can't be read is left out, as if the file didn't give it, except a colour ramp with an unknown name, which is drawn gray.",
         "Correct the value in the source, or, on export, use a destination field that can hold it.",
     ),
     DroppedScale => (
@@ -142,6 +142,12 @@ loss_codes! {
         Dropped,
         "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.",
         "Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.",
+    ),
+    DroppedCheckpoints => (
+        "dropped.checkpoints",
+        Dropped,
+        "The oldest checkpoints of the project were dropped, past the number or the memory kept for them.",
+        "Save a copy of the project for any state you need to keep longer.",
     ),
     DroppedSessionCommands => (
         "dropped.session-commands",
@@ -170,8 +176,8 @@ loss_codes! {
     DroppedCells => (
         "dropped.cells",
         Dropped,
-        "Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another.",
-        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area."
+        "Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another. So were the values an ASCII grid holds past the cells its header gives.",
+        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area. For an ASCII grid, check ncols and nrows in the header."
     ),
     DroppedOverlap => (
         "dropped.overlap",
@@ -195,12 +201,12 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone."
+        "Keep the source file where heights or measures matter. GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server tables, ArcGIS layers, CSV and workbook WKT columns, and sources read through GDAL or DuckDB keep both where the geometry supports them. Exceptions include File Geodatabase multipatches, SQL Server curves and geographies larger than a hemisphere, and the measures and some heights of layers with curves read through GDAL. GeoJSON and TopoJSON keep heights. LandXML, supported DXF entities and city-model lines also keep vertex heights. To export features with both, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT. GeoJSON and GeoParquet 1.1 keep heights on export."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
         Dropped,
-        "A supplied height on an entity could not be read and was replaced with zero. This differs from a readable height dropped when keeping only XY coordinates. An unreadable block or INSERT placement height is not replaced: the import stops and names the block.",
+        "A supplied height on an entity could not be read. Vertex heights are left missing. Some entities that supply only an elevation field use zero there. An unreadable block or INSERT placement height stops the import and names the block.",
         "Correct the unreadable height in the source drawing, or remove it if zero is intended."
     ),
     DroppedCrsName => (
@@ -317,6 +323,18 @@ loss_codes! {
         "A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.",
         "Move the frame's centre or change its scale so the place is inside it, change the element's anchor, or remove the anchor.",
     ),
+    DroppedSectionLine => (
+        "dropped.section-line",
+        Dropped,
+        "A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them, or with tick marks left out (past the first 100, or where the line runs off the ground). The notice says which, and why.",
+        "Move the section line, or the frame's centre or scale, so that all of it is inside the frame, make the frame larger or its shape wider where the names have no room, and give the ticks more km between them.",
+    ),
+    DroppedProfile => (
+        "dropped.profile",
+        Dropped,
+        "A layout profile, or part of it, was left out: the whole profile, where it can't be drawn; stretches of its curve, where the section line has no data or runs off its raster; its polygons' colours or patterns, or polygons whose coordinates couldn't be converted to longitude and latitude; labels with no room; or section ticks past the first 100. The notice says which.",
+        "Fix what the notice gives as the reason; move the section line to where the raster has data; check the polygon layer's coordinate system for polygons that couldn't be converted; make the profile larger for its labels; and give the ticks more km between them. A profile doesn't draw patterns, so tell those classes apart by colour or labels.",
+    ),
     DroppedAnchorUnlinked => (
         "dropped.anchor-unlinked",
         Dropped,
@@ -353,6 +371,12 @@ loss_codes! {
         "Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.",
         "Correct the file so it holds the item referred to, or add what was left out again. After deleting a relationship's key field, Undo brings the relationship back; otherwise define it again.",
     ),
+    DroppedTileSourceLayers => (
+        "dropped.tile-source-layers",
+        Dropped,
+        "Source layer names that a vector tile service listed were left out of its tile layer: those past the first 64, and blank ones, ones past 200 bytes or ones with control characters. Where the layer keeps names, the source layers left out are not drawn.",
+        "Set the tile layer's styleLayers with map.setTiles, with a style layer for each source layer to draw, those it kept included, as styleLayers replaces its layers.",
+    ),
     DroppedSymbolLayers => (
         "dropped.symbol-layers",
         Dropped,
@@ -368,7 +392,7 @@ loss_codes! {
     DroppedQgisExport => (
         "dropped.qgis-export",
         Dropped,
-        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, colours, outline widths and angles from expressions (and a field's angle under one) on a marker of several marks, colours and widths from expressions (widths by a field's range of values too) on a line of several strokes or a polygon of several fills, sizes from fields or expressions on marks of no size or of a symbol of no size, and masks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).",
+        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, colours, outline widths and angles from expressions (and a field's angle under one) on a marker of several marks, colours and widths from expressions (widths by a field's range of values too) on a line of several strokes or a polygon of several fills, sizes from fields or expressions on marks of no size or of a symbol of no size, and masks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, time windows, and the heading over a layer's classes in the Layers pane), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).",
         "Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.",
     ),
     DroppedArrowLine => (
@@ -398,8 +422,8 @@ loss_codes! {
     DroppedLegendDetail => (
         "dropped.legend-detail",
         Dropped,
-        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code is written only in a patch that is a box with room for it, a text a file gives a class is kept but not drawn, and a title takes the classLabels text's place.",
-        "List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; put a shortened text (at most 200 characters) in the class's title; take off either the classLabels text or the title.",
+        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code is written only in a patch that is a box with room for it, a text is drawn up to its 200th line, and a title takes the classLabels text's place.",
+        "List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; give a long text a wider `wrapWidth` or fewer line breaks; take off either the classLabels text or the title.",
     ),
     DroppedLabelMove => (
         "dropped.label-move",
@@ -464,7 +488,7 @@ loss_codes! {
     DroppedColorTable => (
         "dropped.color-table",
         Dropped,
-        "A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.",
+        "A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a plain GeoTIFF, which holds a table only when it is written from band 1 alone of an 8-bit raster whose values and no-data value are all whole numbers from 0 to 255, so the result is drawn in greys, not in the table's colours.",
         "Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.",
     ),
     DroppedClassNames => (
@@ -503,6 +527,18 @@ loss_codes! {
         "Tiles of a raster-dem source drawn by a plain raster layer (not hillshade or color relief) couldn't be read (a server error, a timeout or a tile that isn't a picture), so their parts of the layer's picture were left out.",
         "Check the raster-dem source's tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
     ),
+    DroppedPmtilesMetadata => (
+        "dropped.pmtiles-metadata",
+        Dropped,
+        "An offline PMTiles extract leaves out the original download addresses and whole-archive statistics when present. They would describe the wrong tiles.",
+        "Refer to the source archive for its addresses and statistics. The extract has its own bounds, centre and zoom range."
+    ),
+    DroppedPmtilesZooms => (
+        "dropped.pmtiles-zooms",
+        Dropped,
+        "An offline PMTiles extract skips requested zoom levels outside the source archive's zoom range.",
+        "Choose zoom levels within the source range, or use an archive that includes the missing levels."
+    ),
     DroppedElevationTiles => (
         "dropped.elevation-tiles",
         Dropped,
@@ -515,11 +551,35 @@ loss_codes! {
         "Display filters that could not be read on a layer's reloaded fields were removed, or, after a cut-short answer, kept but not applied.",
         "Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.",
     ),
+    DroppedWebBlend => (
+        "dropped.web-blend",
+        Dropped,
+        "A layer's blend mode was left out of a web map, web scene, web layer, web style or web tiles, which draw each layer in the Normal blend.",
+        "Set the blend again in the program that shows the item, if it has one, or share a picture of the map, which keeps it.",
+    ),
     DroppedExclusion => (
         "dropped.exclusion",
         Dropped,
         "Exclusions from Needs attention that this version can't use (from a newer RustGIS, or damaged) were not applied, so the features they cover can appear in Needs attention again. The entries are kept when the project is saved, unchanged except that a rejected duplicate gains \"ignored\": \"duplicate\", its other fields as they were.",
         "Open the project in a newer RustGIS to apply exclusions from a newer version, or inspect and re-exclude the features in Needs attention.",
+    ),
+    DroppedLayer => (
+        "dropped.layer",
+        Dropped,
+        "A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap.",
+        "Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there.",
+    ),
+    DroppedTable => (
+        "dropped.table",
+        Dropped,
+        "Tables or views of a database file were left out because they have no geometry column.",
+        "Join the table to one with a geometry column in an SQL query (`layer.addSql`), or export it to CSV and add that as a table.",
+    ),
+    DroppedTableLimit => (
+        "dropped.table-limit",
+        Dropped,
+        "Tables of a database or a GeoPackage added together were left out because they didn't fit in memory beside those loaded before them.",
+        "Add a table left out by its name (`\"layer\"` in `layer.addDatabase` or `layer.addData`), read the tables in place with `\"stream\": true` (a GeoPackage's attribute tables and local engineering drawings are always copied), or raise the whole-read cap if one is set.",
     ),
     ChangedRepaired => (
         "changed.repaired",
@@ -563,6 +623,12 @@ loss_codes! {
         "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
         "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. For a member of a ZIP, rename it and zip it again with UTF-8 names. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
     ),
+    ChangedDatabase => (
+        "changed.database",
+        Changed,
+        "The database stored different coordinates, heights, measures or field values for a feature. The layer shows the saved values.",
+        "Check the column types, defaults and triggers on the table before you edit the feature again."
+    ),
     ChangedRounded => (
         "changed.rounded",
         Changed,
@@ -587,6 +653,18 @@ loss_codes! {
         "A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, an inward buffer leaves nothing of them in the frame, a buffer is too much to work out round so many corners, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.",
         "Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.",
     ),
+    ApproximatedRockHachures => (
+        "approximated.rock-hachures",
+        Approximated,
+        "A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one drawing tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.",
+        "For the spacing set, use a smaller map frame or page, or wider spacing; for vector strokes, take the layer's mask and tone curve away.",
+    ),
+    DroppedRockHachures => (
+        "dropped.rock-hachures",
+        Dropped,
+        "A Shaded Relief's rock hachures weren't drawn, as its raster is read in place or memory ran short.",
+        "Add the raster as a file read whole, or draw a smaller map frame or page.",
+    ),
     ApproximatedFrameShape => (
         "approximated.frame-shape",
         Approximated,
@@ -604,6 +682,12 @@ loss_codes! {
         Approximated,
         "A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: on a map in another coordinate system, the feature has more than 20,000 places, which a page step doesn't convert one by one, or places the map can't convert.",
         "Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.",
+    ),
+    ApproximatedProfile => (
+        "approximated.profile",
+        Approximated,
+        "A layout profile was drawn, but not exactly as its raster and settings give: read at 10,000 samples where its section line crosses more cells; cut flat at an end of its value axis; not at its map's scale; or with fill labels changed (cut to 100 characters, control characters replaced by spaces, or taken from the legend where the fill field is missing). The notice says which.",
+        "To read every cell, shorten the section line; for values cut flat, widen or remove min and max, or make the box taller or the exaggeration smaller; for the map's scale, change the frame's scale or the section line until an element can be that wide; and for labels, correct the fill field and its values.",
     ),
     ChangedGridTypeStep => (
         "changed.grid-type-step",
@@ -653,6 +737,12 @@ loss_codes! {
         "Letters hatched with lines were drawn filled instead, as a line of text would take more than 50 000 lines at the hatch's spacing.",
         "Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.",
     ),
+    ApproximatedPdfBlend => (
+        "approximated.pdf-blend",
+        Approximated,
+        "A PDF blends a layer set to the Additive blend with Screen, as PDF has no blend mode that sums colours: it looks the same over black, and can be darker elsewhere.",
+        "Export a PNG, or an SVG to open in a web browser, where the colours are summed; or set the layer's blend to Screen, so that the map and the PDF look alike.",
+    ),
     ApproximatedLabelRepel => (
         "approximated.label-repel",
         Approximated,
@@ -671,6 +761,24 @@ loss_codes! {
         "A label report placed names approximately: either the map also shows layers read in place whose features weren't read from their sources (only rows already in memory were drawn, so their names and obstacles may differ from the full layers), or the layout's map frame has a non-rectangular shape and the report counts pre-clip placement inside its bounding box.",
         "Load layers read in place whole first (`layer.loadAll`) or hide them before running `labels.report`; for a shaped map frame, check the rendered page to see which labels the frame's shape clips.",
     ),
+    ApproximatedTravelTime => (
+        "approximated.travel-time",
+        Approximated,
+        "A travel time used a fallback speed, an estimated stop or station time, or a timetable with unknown clock changes.",
+        "Supply missing speeds or set Speed. For transit, check missing stop times, station paths and the timetable on days the clocks change.",
+    ),
+    ApproximatedAreaGrid => (
+        "approximated.area-grid",
+        Approximated,
+        "A reached-area polygon was drawn on a coarser grid than its trim distance asked for, to stay within memory, so its outline is rougher than the requested spacing.",
+        "Use smaller breaks or a larger Trim Distance, or run on a computer with more free memory, for a finer polygon outline.",
+    ),
+    ApproximatedCoincidentPoints => (
+        "approximated.coincident-points",
+        Approximated,
+        "Several input points of an interpolation lie at one place, so they were averaged into one point there: it goes through their mean, not through each of them.",
+        "Where the points differ for a reason (a depth, a date, a repeated reading), interpolate them apart with a filter; a duplicate can be deleted.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
@@ -686,7 +794,7 @@ loss_codes! {
     ApproximatedZm => (
         "approximated.zm",
         Approximated,
-        "A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none.",
+        "A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none or it lies on no edge.",
         "Give the vertex its measured height or measure where it matters: a value worked out is the one a straight edge between its neighbours has there."
     ),
     ApproximatedCurve => (
@@ -731,6 +839,12 @@ loss_codes! {
         "A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying. An imported style's inverted polygon renderer was left out where the layer can't take it: on a layer of lines or points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.",
         "Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features. Apply a style with an inverted polygon renderer to a polygon layer, with a renderer inside it.",
     ),
+    ApproximatedKeptStyle => (
+        "approximated.kept-style",
+        Approximated,
+        "A service refresh got an answer cut short that lacks a field the layer's symbology, marker sizes or labels read, or gives no numbers in one they need numbers from. They were kept, as what was left out may supply them, and may draw as unset until an answer does.",
+        "Refresh again with a filter or limit that returns the whole answer, or set the symbology, sizes or labels to fields the layer has.",
+    ),
     ApproximatedMergedFeatures => (
         "approximated.merged-features",
         Approximated,
@@ -758,8 +872,26 @@ loss_codes! {
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,
-        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser).",
+        "A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side.",
         "Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back."
+    ),
+    ApproximatedScanTurn => (
+        "approximated.scan-turn",
+        Approximated,
+        "A scan turned over the map was made at a coarser grid than its file's pixels, because the turned picture would hold more samples than this computer's limit for one raster.",
+        "Crop the file, or turn a smaller scan, to keep its resolution; a computer with more free memory keeps more of it."
+    ),
+    ApproximatedRasterTurn => (
+        "approximated.raster-turn",
+        Approximated,
+        "A raster layer with a rotation set (Style, Rotation) was drawn without it on the globe, where a raster lies as its file places it. The rotation is kept.",
+        "Switch the map to a flat projection to see the raster turned, or set its rotation to 0."
+    ),
+    ApproximatedWarpGrid => (
+        "approximated.warp-grid",
+        Approximated,
+        "A raster warped onto its control points was made on a coarser grid than its pixels, because the warped picture would hold more samples than this computer's limit for one raster.",
+        "Crop the file to the part you need, add it, and place the control points on it again; a computer with more free memory keeps more of its resolution."
     ),
     ApproximatedTerrainTiles => (
         "approximated.terrain-tiles",
@@ -875,6 +1007,12 @@ loss_codes! {
         "The time zone set on a date-time field was left out of a file, copy or shared item, which holds the clock times as written: a program that reads them as UTC takes them for other moments.",
         "Tell whoever uses the file which time zone its times are in, or share a project, which keeps the setting. An export to PostGIS writes the moments themselves."
     ),
+    ApproximatedPictured => (
+        "approximated.pictured",
+        Approximated,
+        "Part of a page, or all of it, was drawn as pictures and not vectors, because its vectors would pass the size a page's content may come to (256 MB, or 64 MB in the browser).",
+        "Zoom in or hide layers with very many features to keep the vectors, or raise the dpi for sharper pictures."
+    ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",
         Approximated,
@@ -988,6 +1126,12 @@ loss_codes! {
         Assumed,
         "A Shapefile's .shx index couldn't be read or isn't one, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
         "Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again."
+    ),
+    AssumedTravelDirection => (
+        "assumed.travel-direction",
+        Assumed,
+        "A line's one-way value was not understood, so RustGIS took the line as open both ways.",
+        "Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed)."
     ),
 }
 
@@ -1166,10 +1310,15 @@ pub enum Counted {
     OtherGeometryType,
     /// Rows without a geometry, left out.
     RowsWithoutGeometry,
-    /// Features whose Z or M values were dropped.
-    ZmDropped,
     /// Features with an infinite Z or M value, read as missing.
     InfiniteZm,
+    /// Features with curves, whose Z or M values GDAL loses as it makes them straight.
+    CurveZm,
+    /// Lines and polygons that may have been such, where a field hides the types of the shapes.
+    HiddenCurveZm,
+    /// Features with Z or M values read in x and y only, as GDAL makes the curves of a collection among
+    /// them straight only so.
+    CollectionZm,
     /// Rows that couldn't be read while checking a replacement.
     UnreadableRows,
     /// A layer with no declared coordinate system, left unprojected: its count is 1.
@@ -1211,14 +1360,26 @@ impl Tally {
                 Some(_) => format!("{n} rows without a geometry were left out"),
                 None => format!("{n} rows without a geometry may have been left out"),
             },
-            (Counted::ZmDropped, Finder::Gdal) => match self.count {
-                Some(_) => format!("{n} source feature(s) had Z or M coordinates; conversion keeps only XY coordinates"),
-                None => format!("{n} source feature(s) may have had Z or M coordinates dropped; conversion keeps only XY coordinates"),
-            },
-            (Counted::ZmDropped, _) => crate::zm_note(self.count),
             (Counted::InfiniteZm, _) => {
                 let features = if self.count == Some(1) { "feature" } else { "features" };
                 format!("{n} {features} had infinite Z or M values (heights or measures), which are read as missing")
+            }
+            (Counted::CurveZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                format!("{n} {features} with curves lost Z or M values (heights or measures) as the curves were made straight")
+            }
+            (Counted::HiddenCurveZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                format!(
+                    "{n} {features} lost Z or M values (heights or measures): a field named OGR_GEOMETRY hides which shapes had curves, whose values can't be trusted"
+                )
+            }
+            (Counted::CollectionZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                let lost = if self.count.is_some() { "lost" } else { "may have lost" };
+                format!(
+                    "{n} {features} {lost} Z or M values (heights or measures), because a collection with curves in the layer is converted in x and y only"
+                )
             }
             (Counted::UnreadableRows, _) => format!("{n} rows could not be read while checking the replacement"),
             // Said of each layer that has none, so with no count.

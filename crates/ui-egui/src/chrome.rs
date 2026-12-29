@@ -362,6 +362,10 @@ impl HistoryJump {
     }
 }
 
+/// What `edit.undo` answers when it only left a Move Scan: no step was undone (`Reads::cancel_scan_moves`), and an Undo jump does
+/// not count it as one.
+pub(crate) const LEFT_MOVE_SCAN: &str = "raster.moveScan";
+
 /// Advances a jump within the frame budget. Each step uses the UI's normal undo/redo cleanup.
 /// A step already in progress finishes before yielding. Project changes invalidate the rest.
 pub(crate) fn advance_history_jump(app: &mut RustGisApp, ctx: &egui::Context) {
@@ -384,12 +388,18 @@ pub(crate) fn advance_history_jump(app: &mut RustGisApp, ctx: &egui::Context) {
         return;
     }
     ctx.request_repaint();
+    #[cfg(not(target_arch = "wasm32"))]
+    if jump.command == "edit.undo" && jump.done == 0 {
+        app.leave_scan_moves_for_jump();
+    }
     let start = web_time::Instant::now();
     while jump.done < jump.total {
-        if app.run_by_user(jump.command, Value::Null).is_err() {
-            return;
+        match app.run_by_user(jump.command, Value::Null) {
+            Err(_) => return,
+            // Leaving a queued Move Scan went back no step (#5932): the jump still takes every step it asked.
+            Ok(v) if v.get("cancelled").and_then(Value::as_str) == Some(LEFT_MOVE_SCAN) => continue,
+            Ok(_) => jump.done += 1,
         }
-        jump.done += 1;
         if jump.done < jump.total && start.elapsed() >= std::time::Duration::from_millis(8) {
             jump.position = app.session.history_position();
             app.ui.history_jump = Some(jump);
@@ -455,6 +465,17 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                     // its authenticated client count is shown and a click stops it. Desktop only.
                     #[cfg(not(target_arch = "wasm32"))]
                     {
+                        if let Some((text, running)) = crate::jupyterui::status(app) {
+                            let color = if running { t.accent_text } else { t.text_dim };
+                            let resp = ui.add(egui::Label::new(egui::RichText::new(text).size(11.5).color(color)).sense(Sense::click()));
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Stop JupyterLab and its kernels"))
+                            });
+                            if resp.on_hover_text(tl!("Stop JupyterLab and its kernels")).clicked() {
+                                let _ = app.run("ui.jupyterLab", json!({"stop": true}));
+                            }
+                            sep(ui, &t);
+                        }
                         if let Some((n, last, full)) = app.relay.as_ref().map(|r| (r.attached_clients(), r.last_action(), r.full_access())) {
                             // Full access is shown apart: agents may run anything then.
                             let (mut text, mut hover, mut color) = if full {
@@ -1268,7 +1289,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             // An expression box's suggestion list or signature takes it first.
             Some(id) => {
                 !crate::exprcomplete::owns_escape(ctx, id)
-                    && ctx.read_response(id).is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", which)))
+                    && ctx.read_response(id).is_some_and(|r| r.layer_id.id == crate::dialogs::window_layer(which).id)
             }
             None => {
                 app.map.sketch_len() == 0
@@ -1877,7 +1898,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         }
         // Exhausted undo/redo shortcuts are inert, like their disabled toolbar buttons.
         // Do not dispatch them: a failed command is retained by Diagnostics.
-        if (id == "edit.undo" && !app.session.can_undo()) || (id == "edit.redo" && !app.session.can_redo()) {
+        if (id == "edit.undo" && !app.can_undo()) || (id == "edit.redo" && !app.session.can_redo()) {
             continue;
         }
         // A command that can't run now says why, as its greyed ribbon button does (#456).
@@ -2022,6 +2043,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "map.basemap" => Dialog("basemap"),
         "map.body" => Dialog("body"),
         "map.addTiles" => Dialog("addTiles"),
+        "map.extractTiles" => Dialog("extractTiles"),
         "map.repairTiles" => Dialog("repairTiles"),
         "bookmark.add" => Dialog("bookmark"),
         "bookmark.import" => OpenItem("bookmarks"),
@@ -2078,6 +2100,10 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "layout.save" => Command("ui.saveLayout"),
         "layout.export" => Command("ui.exportLayout"),
         "layout.rename" => Dialog("renameLayout"),
+        // Made and then shown in its pane, as their buttons do.
+        "report.new" => Command("ui.newReport"),
+        "presentation.new" => Command("ui.newPresentation"),
+        "notebook.new" => Command("ui.newNotebook"),
         "report.open" => OpenItem("report"),
         "report.export" => Command("ui.exportReport"),
         "report.save" => SaveItem("report"),
@@ -2458,12 +2484,13 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
             }
         }
         for c in &app.session.registry.commands {
+            let label = crate::keymap::run_name(c.id, c.label);
             // A command of an extension that is off isn't offered (#1752).
             if command_available(c.id, cfg!(target_arch = "wasm32"))
                 && app.session.extensions().blocks(c.id).is_none()
-                && command_matches(c.id, c.label, c.location, &ql)
+                && command_matches(c.id, label, c.location, &ql)
             {
-                hits.push((c.id.to_string(), tl!(c.label).to_string(), crate::i18n::location(c.location)));
+                hits.push((c.id.to_string(), tl!(label).to_string(), crate::i18n::location(c.location)));
             }
         }
         let lang = app.lang().code();
@@ -2542,6 +2569,9 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
                 .fold(0.0, f32::max);
             // Enter runs the picked row: the first that is available now until an arrow moves it.
             let mut position = 0;
+            if shown.is_empty() {
+                ui.label(egui::RichText::new(tl!("No command matches")).weak());
+            }
             for ((id, label, loc), why) in shown {
                 let on = why.is_none();
                 let picked = on && position == row;
@@ -2741,43 +2771,49 @@ pub fn about(app: &mut RustGisApp, ctx: &egui::Context) {
             .pivot(Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
-                let mac = ctx.os().is_mac();
-                egui::Grid::new("keys").striped(true).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
-                    // The keys that run now, from the keymap.
-                    let rows: Vec<(String, String)> = app
-                        .ui
-                        .keymap
-                        .grouped()
-                        .into_iter()
-                        .filter(|(command, ..)| !crate::extensionsui::hidden(app, command))
-                        .map(|(command, params, keys)| {
-                            let keys: Vec<String> = keys.into_iter().map(|c| c.shown(ctx)).collect();
-                            (keys.join(" / "), crate::keymap::label(app, command, params))
-                        })
-                        .collect();
-                    for (k, d) in &rows {
-                        ui.label(egui::RichText::new(k).monospace());
-                        ui.label(d);
-                        ui.end_row();
-                    }
-                    // Clipboard keys are events, outside the keymap.
-                    let clipboard: Vec<String> = crate::keymap::CLIPBOARD
-                        .iter()
-                        .filter_map(|(keys, _)| crate::keymap::Chord::parse(keys))
-                        .map(|c| c.text(mac))
-                        .collect();
-                    let clipboard = clipboard.join(" / ");
-                    for (k, d) in [
-                        (clipboard.as_str(), "Copy / Cut / Paste features"),
-                        ("Mouse wheel", "Zoom about the pointer"),
-                        ("Drag / middle-drag", "Pan (Explore) · any tool"),
-                        ("Shift+drag", "Zoom to a box (Explore)"),
-                        ("Double-click", "Zoom in · finish a sketch"),
-                    ] {
-                        ui.label(egui::RichText::new(tl!(k)).monospace());
-                        ui.label(tl!(d));
-                        ui.end_row();
-                    }
+                // The title bar and frame, kept on screen with × so that the list scrolls in what
+                // is left. A screen under twice this is too short for any window.
+                const AROUND: f32 = 80.0;
+                let most = (ctx.content_rect().height() - AROUND).max(AROUND);
+                egui::ScrollArea::vertical().max_height(most).min_scrolled_height(most).show(ui, |ui| {
+                    let mac = ctx.os().is_mac();
+                    egui::Grid::new("keys").striped(true).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
+                        // The keys that run now, from the keymap.
+                        let rows: Vec<(String, String)> = app
+                            .ui
+                            .keymap
+                            .grouped()
+                            .into_iter()
+                            .filter(|(command, ..)| !crate::extensionsui::hidden(app, command))
+                            .map(|(command, params, keys)| {
+                                let keys: Vec<String> = keys.into_iter().map(|c| c.shown(ctx)).collect();
+                                (keys.join(" / "), crate::keymap::label(app, command, params))
+                            })
+                            .collect();
+                        for (k, d) in &rows {
+                            ui.label(egui::RichText::new(k).monospace());
+                            ui.label(d);
+                            ui.end_row();
+                        }
+                        // Clipboard keys are events, outside the keymap.
+                        let clipboard: Vec<String> = crate::keymap::CLIPBOARD
+                            .iter()
+                            .filter_map(|(keys, _)| crate::keymap::Chord::parse(keys))
+                            .map(|c| c.text(mac))
+                            .collect();
+                        let clipboard = clipboard.join(" / ");
+                        for (k, d) in [
+                            (clipboard.as_str(), "Copy / Cut / Paste features"),
+                            ("Mouse wheel", "Zoom about the pointer"),
+                            ("Drag / middle-drag", "Pan (Explore) · any tool"),
+                            ("Shift+drag", "Zoom to a box (Explore)"),
+                            ("Double-click", "Zoom in · finish a sketch"),
+                        ] {
+                            ui.label(egui::RichText::new(tl!(k)).monospace());
+                            ui.label(tl!(d));
+                            ui.end_row();
+                        }
+                    });
                 });
             });
         app.ui.shortcuts = open;
@@ -3161,6 +3197,37 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    /// The Keyboard Shortcuts window stays inside a short screen, its title within reach, and its
+    /// list scrolls to the last row (#6157). A tall screen shows the whole list at once.
+    #[test]
+    fn the_shortcuts_window_fits_the_screen_and_scrolls() {
+        use egui_kittest::kittest::Queryable;
+        for height in [650.0, 1600.0] {
+            let mut app = crate::RustGisApp::with_sample();
+            app.ui.shortcuts = true;
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1366.0, height))
+                .build_ui_state(|ui, app: &mut crate::RustGisApp| super::about(app, &ui.ctx().clone()), app);
+            h.run_steps(4);
+            let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique(Some("Keyboard Shortcuts")))).unwrap();
+            assert!(window.top() >= 0.0 && window.bottom() <= height, "{height}: {window:?}");
+            let last = "Zoom in · finish a sketch";
+            let shown = h.get_by_label(last).rect().bottom() <= window.bottom();
+            assert_eq!(shown, height > 650.0, "{height}: the last row");
+            h.hover_at(window.center());
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                delta: egui::vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(30);
+            let row = h.get_by_label(last).rect();
+            assert!(window.contains_rect(row), "{height}: {row:?} in {window:?}");
+        }
+    }
+
     /// Ctrl+A is a standalone table's while its table is the pane in use, a layout open or not;
     /// elsewhere a layout still leaves the key alone, and so does typing.
     #[test]
@@ -3242,6 +3309,21 @@ mod tests {
             h.state_mut().ui.command_search = Some(query.into());
             h.run_steps(3);
             h.get_by_label_contains("开关基准转换格网下载");
+        }
+    }
+
+    /// #6159: a query nothing matches says so instead of leaving the box blank.
+    #[test]
+    fn command_search_says_when_nothing_matches() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(800.0, 600.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| command_search(app, ui.ctx()), RustGisApp::with_sample());
+        for (query, says) in [("chatbot", true), ("zoom in", false), ("", false)] {
+            h.state_mut().ui.command_search = Some(query.into());
+            h.run_steps(3);
+            assert_eq!(h.query_by_label("No command matches").is_some(), says, "{query:?}");
         }
     }
 
@@ -3345,6 +3427,29 @@ mod tests {
         h.run_steps(2);
         assert_eq!(h.state().ui.right, Some(RightPane::Script));
         assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("script_text"))));
+    }
+
+    /// New Report, New Presentation and New Notebook from Command Search open what they make in
+    /// its pane, as their buttons do (#6192).
+    #[test]
+    fn command_search_opens_the_pane_of_the_item_it_makes() {
+        use crate::RightPane;
+
+        for (typed, pane) in
+            [("report.new", RightPane::Report), ("presentation.new", RightPane::Presentation), ("notebook.new", RightPane::Notebook)]
+        {
+            let mut app = RustGisApp::with_sample();
+            app.ui.command_search = Some(typed.into());
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(vec2(800.0, 600.0))
+                .build_ui_state(|ui, app: &mut RustGisApp| command_search(app, ui.ctx()), app);
+            h.run();
+            h.key_press(Key::Enter);
+            h.run_steps(2);
+            let project = &h.state().session.project;
+            assert_eq!(project.reports.len() + project.presentations.len() + project.notebooks.len(), 1, "{typed}: made once");
+            assert_eq!(h.state().ui.right, Some(pane), "{typed}");
+        }
     }
 
     /// Command Search closed with a row picked and opened again on the next pass starts from the
@@ -3502,6 +3607,32 @@ mod tests {
         let failed = uncoded.failed.as_ref().unwrap();
         assert_eq!((uncoded.code, crate::diagnosticlog::outcome_line(failed.outcome)), (None, None));
         assert_eq!(crate::diagnosticlog::fix(&app.session, uncoded.code, failed), None);
+    }
+
+    /// #6289: Undo and a refusal name `map.projection` for what it changes, whichever projection
+    /// was picked, while command search and shortcuts keep the Globe button's name for running it.
+    #[test]
+    fn a_projection_change_is_not_named_globe() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        app.run("map.projection", json!({"type": "robinson"})).unwrap();
+        assert_eq!(app.session.undo_label(), Some("Projection"));
+        app.run("map.projection", json!({"type": "nowhere"})).unwrap_err();
+        toast_new_notices(&mut app, 0.0);
+        let titles: Vec<_> = app.map.toasts.iter().filter_map(|toast| toast.title.as_deref()).collect();
+        assert!(titles.contains(&"Couldn't run Projection."), "{titles:?}");
+        assert_eq!(crate::keymap::label(&app, "map.projection", &json!({})), "Globe");
+        assert_eq!(crate::keymap::label(&app, "map.projection", &json!({"type": "robinson"})), "Projection");
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(800.0, 600.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| command_search(app, ui.ctx()), app);
+        for query in ["globe", "map.projection"] {
+            h.state_mut().ui.command_search = Some(query.into());
+            h.run_steps(3);
+            assert!(h.query_by_label_contains("Globe").is_some(), "{query:?}");
+        }
     }
 
     /// A tool's failure is named by its tool, in the toast's heading and in the status bar's line;
@@ -4234,6 +4365,46 @@ mod tests {
         h.key_press(Key::Escape);
         h.run_steps(2);
         assert_eq!(h.state().dialogs.open, Some("goToXY"), "the search box's Escape");
+    }
+
+    /// The dialogs with windows of their own cancel on Escape too, from a control of theirs or with
+    /// nothing focused.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn escape_cancels_calculate_geometry_and_repair_data_source() {
+        use egui_kittest::kittest::Queryable;
+        for which in ["calculateGeometry", "repairSource"] {
+            for on_button in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("p.geojson");
+                std::fs::write(&path, r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{}}]}"#).unwrap();
+                let mut app = RustGisApp::with_sample();
+                let layer = app.run("layer.addData", json!({"path": path, "stream": true})).unwrap()["layer"].clone();
+                app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+                app.run("tool.set", json!({"tool": "select"})).unwrap();
+                let select = app.session.tool;
+                let mut h = whole_app(app);
+                h.state_mut().run("ui.dialog", json!({"name": which, "layer": layer})).unwrap();
+                h.run_steps(4);
+                h.ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                h.run_steps(2);
+                if on_button {
+                    h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").focus();
+                    h.run_steps(2);
+                }
+                assert_eq!(h.state().dialogs.open, Some(which));
+                h.key_press(Key::Escape);
+                h.run_steps(2);
+                assert_eq!(h.state().dialogs.open, None, "{which}, on the button {on_button}: Escape cancels");
+                let kept = (h.state().dialogs.geometry.is_some(), h.state().dialogs.repair.is_some());
+                assert_eq!(kept, (false, false), "{which}, on the button {on_button}: the form is dropped");
+                assert_eq!(h.state().session.tool, select, "{which}, on the button {on_button}: the same Escape changed the tool");
+            }
+        }
     }
 
     /// An expression box's suggestions and signature, and a frame being drawn on a layout, take

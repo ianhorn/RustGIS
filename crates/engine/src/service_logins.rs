@@ -213,27 +213,40 @@ fn owner(value: &Secret, c: &Connection, origin: Option<&str>) -> Owner {
     if origin == Some(saved_origin) && auth == c.auth && user == c.user && key_name == c.key_name { Owner::Mine } else { Owner::Other }
 }
 
-/// Serializes each check-then-write of a stored login in this process, so two sessions can't
-/// both see an empty account and replace each other's. The store has no conditional write, so
-/// another process writing the same account can still race this.
+/// Serialize ordinary replacement and deletion decisions between sessions in this process.
+/// A move additionally requires a store that can atomically claim an empty account.
 static STORE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Keeps the login of `c` on this computer, replacing an earlier one of its own or a damaged
 /// value; whether it was kept. Another connection's or a newer version's value is left unchanged.
 pub fn save(store: Store<'_>, c: &Connection, secret: &str) -> bool {
+    save_login(store, c, secret, true)
+}
+
+/// Moving a pasted token is never consent to replace a stored login, even one left behind
+/// under the same id by an earlier session. Only the store can make this check atomic.
+pub(crate) fn save_new(store: Store<'_>, c: &Connection, secret: &str) -> bool {
+    save_login(store, c, secret, false)
+}
+
+fn save_login(store: Store<'_>, c: &Connection, secret: &str, replace: bool) -> bool {
     let Some(store) = store else { return false };
     if c.id.is_empty() || c.auth.is_empty() {
         return false;
     }
     let Some(origin) = login_origin(c) else { return false };
     let Ok(value) = encode(c, &origin, secret) else { return false };
+    let account = account(&c.id);
+    if !replace {
+        return store.save_new_connection(&account, &value).unwrap_or(false);
+    }
     let _held = STORE_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match store.load(&account(&c.id)) {
+    match store.load(&account) {
         Ok(Some(previous)) if owner(&previous, c, Some(&origin)) == Owner::Other => return false,
         Err(_) => return false,
         _ => {}
     }
-    store.save(&account(&c.id), &value).is_ok()
+    store.save(&account, &value).is_ok()
 }
 
 /// What deleting the login saved for a web connection did.
@@ -1145,11 +1158,14 @@ fn rebind_connection(s: &mut Session, c: &Connection) -> usize {
     };
     for m in &mut s.project.maps {
         for t in m.tiles.iter_mut().filter(|t| !t.anonymous && t.connection == c.id) {
-            rewrite(&mut t.url);
+            // A public date's file takes no login (#5922).
+            if !t.reads_anonymously(&t.url) {
+                rewrite(&mut t.url);
+            }
             if let Some(url) = &mut t.time_url {
                 rewrite(url);
             }
-            for (_, url) in &mut t.time_urls {
+            for (_, url) in t.time_urls.iter_mut().filter(|(d, _)| !rustgis_map::TileLayer::is_public_date(&t.time_public, *d)) {
                 rewrite(url);
             }
             for legend in &mut t.legends {
@@ -1208,7 +1224,7 @@ fn rebind_connection(s: &mut Session, c: &Connection) -> usize {
 fn record_choice(s: &mut Session, origin: &str, old: &str, c: &Connection) {
     for m in &mut s.project.maps {
         for t in &mut m.tiles {
-            if !t.anonymous && t.connection == old && logins::origin(tile_address(&t.url)).as_deref() == Some(origin) {
+            if !t.anonymous && t.connection == old && logins::origin(tile_address(t.login_url())).as_deref() == Some(origin) {
                 t.connection = c.id.clone();
             }
         }
@@ -1249,14 +1265,19 @@ fn reads(s: &Session) -> BTreeMap<(String, String), Reads> {
             // that other origin's saved login. If the connection is gone, only the displayed
             // address is evidence for the request: do not guess which dated origin owned it.
             let origin = if let Some(recorded) = recorded_origin {
-                std::iter::once(t.url.as_str())
+                std::iter::once(t.login_url())
                     .chain(t.time_url.as_deref())
-                    .chain(t.time_urls.iter().map(|(_, url)| url.as_str()))
+                    .chain(
+                        t.time_urls
+                            .iter()
+                            .filter(|(d, _)| !rustgis_map::TileLayer::is_public_date(&t.time_public, *d))
+                            .map(|(_, url)| url.as_str()),
+                    )
                     .any(|url| logins::origin(tile_address(url)).as_deref() == Some(recorded.as_str()))
                     .then_some(recorded)
-                    .or_else(|| logins::origin(tile_address(&t.url)))
+                    .or_else(|| logins::origin(tile_address(t.login_url())))
             } else {
-                logins::origin(tile_address(&t.url))
+                logins::origin(tile_address(t.login_url()))
             };
             let Some(origin) = origin else { continue };
             let r = out.entry((origin, t.connection.clone())).or_default();
@@ -1593,7 +1614,7 @@ pub(crate) fn tag(s: &mut Session, params: &Value, before: Before, out: &Value) 
                 t.connection.clear();
                 continue;
             }
-            let origin = logins::origin(tile_address(&t.url));
+            let origin = logins::origin(tile_address(t.login_url()));
             if let Some(id) = pick(origin.as_ref()) {
                 t.connection = id;
             }
@@ -1641,7 +1662,7 @@ pub(crate) fn tag(s: &mut Session, params: &Value, before: Before, out: &Value) 
             t.connection.clear();
             return Ok(());
         }
-        let origin = logins::origin(tile_address(&t.url));
+        let origin = logins::origin(tile_address(t.login_url()));
         if let Some(id) = pick(origin.as_ref()) {
             t.connection = id;
         }

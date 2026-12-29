@@ -56,7 +56,7 @@ fn geojson_writes_each_vertexs_height_as_its_third_number() {
         g.for_each_coord(|c| expected.push(vec![c.x, c.y, expected.len() as f64 * 0.5]));
         assert_eq!(positions(&written["features"][0]["geometry"]["coordinates"]), expected, "{text}");
         assert_eq!(crate::io::to_geojson(&ds), written);
-        assert_eq!(crate::io::geometry_to_geojson_with(&g, ds.features.zm(0)), written["features"][0]["geometry"]);
+        assert_eq!(crate::io::geometry_to_geojson_with(&g, ds.features.zm(0).as_deref()), written["features"][0]["geometry"]);
         // The kind and the nesting are those of the same geometry in x and y.
         assert_eq!(crate::io::geometry_to_geojson(&g)["type"], written["features"][0]["geometry"]["type"]);
     }
@@ -109,7 +109,7 @@ fn an_export_counts_the_heights_and_measures_it_leaves_out() {
     let notes = |layers: &[&Dataset], format: &str| {
         crate::export_notes_holding(layers.iter().map(|ds| (*ds, ds.extent())), "out", Crs::LonLat, ZmHeld::of(format))
     };
-    for format in ["shp", "csv", "kml", "gpx", "wkt"] {
+    for format in ["csv", "kml", "gpx"] {
         let said = notes(&[&mixed], format);
         assert_eq!(said.len(), 1, "{format}: {said:?}");
         assert_eq!(said[0].loss, Some(LossCode::DroppedZm));
@@ -125,8 +125,8 @@ fn an_export_counts_the_heights_and_measures_it_leaves_out() {
         crate::zm_left_out_note([&mixed, &heights, &flat], "out", ZmHeld::Neither).unwrap().text,
         "out: 3 feature(s) of 2 layers (wells, spots) have Z or M values (heights or measures), which are left out: it holds x and y only"
     );
-    // A GeoPackage and a FlatGeobuf hold both.
-    for format in ["gpkg", "fgb"] {
+    // GeoPackage, FlatGeobuf, Shapefile (zipped or not), and CSV with WKT hold both.
+    for format in ["gpkg", "fgb", "shp", "zip", "wkt"] {
         assert!(notes(&[&mixed, &heights], format).is_empty(), "{format}");
     }
     // GeoJSON holds the heights, under either extension, and so does GeoParquet 1.1: only measures
@@ -193,10 +193,25 @@ fn heights_read_record_their_vertical_system_or_that_it_is_unknown() {
     assert_eq!(position(&named(28992), "[155000,463000,3]").crs_block, Some(CrsBlock::unknown()));
     let nap = position(&named(7415), "[155000,463000,3]").crs_block;
     assert_eq!((nap.is_some(), nap), (true, CrsBlock::of_epsg(5709)));
-    let mut ds = position("", "[1,2,3]");
-    ds.crs = Some(Crs::Epsg(4979));
-    ds.record_vertical(None);
-    assert_eq!(ds.crs_block, None, "its own code gives them");
+    assert_eq!(position(&named(4979), "[1,2,3]").crs_block, Some(CrsBlock::ellipsoidal()));
+    // Not above the ellipsoid of a datum its coordinates aren't in; a geocentric Z is no height.
+    for (own, held_in, block) in [
+        (4979, Crs::LonLat, Some(CrsBlock::ellipsoidal())),
+        (4979, Crs::Epsg(2056), Some(CrsBlock::unknown())),
+        (4978, Crs::Epsg(4978), None),
+        // CGCS2000 and IGS20, with only a ballpark to WGS 84.
+        (4480, Crs::Epsg(4480), None),
+        (10177, Crs::Epsg(10177), None),
+    ] {
+        let mut ds = position("", "[1,2,3]");
+        (ds.crs, ds.held_in) = (Some(Crs::Epsg(own)), held_in);
+        ds.record_vertical(None);
+        assert_eq!(ds.crs_block, block, "{own} {held_in:?}");
+        // Whatever is recorded, it is given in longitude/latitude, as tools take it.
+        if own != 4978 {
+            assert!(ds.in_lonlat().is_ok(), "{own} {held_in:?}");
+        }
+    }
     // Of a collection split by geometry type, for the layers with heights only.
     let mixed = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[1,2,3]},{"type":"LineString","coordinates":[[1,2],[3,4]]}]}}]}"#;
     let (point, report) = crate::io::read_geojson_for_import(mixed, "t").unwrap();
@@ -240,6 +255,9 @@ fn an_export_says_the_vertical_system_it_leaves_out() {
         (of(Some(0.0), nap.clone()), Crs::LonLat, ZmHeld::Both, 0),
         (of(Some(0.0), nap.clone()), Crs::LonLat, ZmHeld::HeightsOrNan, 0),
         (of(Some(0.0), nap.clone()), Crs::from_epsg(28992).unwrap(), ZmHeld::Both, 0),
+        // A Shapefile's `.prj` names one system.
+        (of(Some(0.0), nap.clone()), Crs::from_epsg(28992).unwrap(), ZmHeld::of("shp"), 1),
+        (of(Some(0.0), nap.clone()), rd_nap, ZmHeld::of("shp"), 0),
         // A local system has no place on the Earth for one.
         (of(Some(0.0), nap.clone()), Crs::Engineering, ZmHeld::Both, 1),
         (of(Some(0.0), nap.clone()), Crs::LonLat, ZmHeld::Heights, 1),
@@ -287,8 +305,60 @@ fn an_export_says_the_vertical_system_it_leaves_out() {
     assert_eq!(written(&of(None, navd88), rd_nap, ZmHeld::Both), None);
 }
 
-/// Heights recorded as above the ellipsoid of the layer's own datum are those of EPSG:4979, and of
-/// GeoJSON, where that is WGS 84; on another datum, or written where nothing says so, they are said.
+/// A layer with no system of its own is written in the project's without its vertical part when nothing
+/// says its heights are in that (#6095), and in the whole of it when they are, when it has none, or
+/// when the project's says nothing of heights.
+#[test]
+fn a_default_export_names_no_vertical_system_the_heights_are_not_known_to_be_in() {
+    use crate::crs_block::CrsBlock;
+    let of = |z: Option<f64>, block: Option<CrsBlock>| {
+        let mut ds = Dataset::new("t", GeometryType::Point, vec![]);
+        let at = Geometry::Point(c(5.0, 52.0));
+        ds.push(Some(at.clone()), vec![]);
+        if let Some(z) = z {
+            let shape = Shape::with_zm(at, Zm::new(Some(vec![z]), None).unwrap()).unwrap();
+            ds.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+        }
+        ds.crs_block = block;
+        ds
+    };
+    let unknown = || Some(CrsBlock::unknown());
+    let above = || Some(CrsBlock::ellipsoidal());
+    let (nap, navd88) = (CrsBlock::of_epsg(5709), CrsBlock::of_epsg(5703));
+    assert!(nap.is_some() && navd88.is_some());
+    // As a layer read in place describes its rows before they are read.
+    let unread = Dataset::new("t", GeometryType::Point, vec![]);
+    for (ds, project, written) in [
+        (of(Some(3.0), unknown()), 7415, 28992),
+        (of(Some(3.0), None), 7415, 28992),
+        (of(Some(3.0), navd88), 7415, 28992),
+        (of(Some(3.0), above()), 7415, 28992),
+        (unread, 7415, 28992),
+        (of(Some(3.0), nap.clone()), 7415, 7415),
+        (of(None, None), 7415, 7415),
+        (of(None, unknown()), 7415, 7415),
+        (of(Some(3.0), unknown()), 28992, 28992),
+        // Geographic 3D systems: heights above the ellipsoid are converted to the one written in.
+        (of(Some(3.0), unknown()), 4979, 4326),
+        (of(Some(3.0), nap), 4979, 4326),
+        (of(Some(3.0), above()), 4979, 4979),
+        (of(Some(3.0), unknown()), 4937, 4258),
+    ] {
+        let case = format!("{:?} in {project}", ds.crs_block);
+        for ext in ["gpkg", "fgb", "parquet", "shp"] {
+            let (crs, note) = crate::io::default_export_in(&ds, &format!("a.{ext}"), Crs::from_epsg(project));
+            assert_eq!(Some(crs), Crs::from_epsg(written), "{case}, {ext}");
+            let note = note.unwrap();
+            let part = note.contains(&format!("x and y written in EPSG:{written}")) && note.contains(&format!("(EPSG:{project})"));
+            assert_eq!(part, written != project, "{case}, {ext}: {note}");
+        }
+        assert_eq!(crate::io::default_export_in(&ds, "a.geojson", Crs::from_epsg(project)), (Crs::LonLat, None), "{case}");
+    }
+}
+
+/// Heights recorded as above the ellipsoid of the layer's own datum are written above that of the
+/// target's: those EPSG:4979 and GeoJSON say, whatever the layer's datum. Written where nothing says
+/// so, they are said.
 #[test]
 fn an_export_says_heights_above_the_layers_own_ellipsoid() {
     let written = |held_in: Crs, crs: Crs, held: ZmHeld| {
@@ -308,18 +378,16 @@ fn an_export_says_heights_above_the_layers_own_ellipsoid() {
         let said = written(held_in, Crs::LonLat, ZmHeld::Both).unwrap();
         assert!(said.contains("(heights above the ellipsoid of EPSG:4979) isn't written"), "{said}");
     }
-    // ETRS89 in UTM 32N and in geographic 3D (EPSG:4937): unchanged when exported to EPSG:4937,
-    // not when exported to geocentric ETRS89 (EPSG:4936) or to WGS 84 (EPSG:4979).
+    // ETRS89 in UTM 32N and in geographic 3D (EPSG:4937): what EPSG:4937 says, and converted to
+    // WGS 84's, what EPSG:4979 and GeoJSON say; not what geocentric ETRS89 (EPSG:4936) does.
     let (etrs89, etrs89_3d, etrs89_geocent) = (Crs::Epsg(25832), Crs::Epsg(4937), Crs::Epsg(4936));
     for held_in in [etrs89, etrs89_3d] {
-        assert_eq!(written(held_in, etrs89_3d, ZmHeld::Both), None);
+        for (crs, held) in [(etrs89_3d, ZmHeld::Both), (wgs84_3d, ZmHeld::Both), (Crs::LonLat, ZmHeld::Heights)] {
+            assert_eq!(written(held_in, crs, held), None);
+        }
         let said = written(held_in, etrs89_geocent, ZmHeld::Both).unwrap();
         assert!(said.contains("is heights above the ellipsoid of its own datum, and the one of EPSG:4936"), "{said}");
     }
-    for (crs, held) in [(Crs::LonLat, ZmHeld::Heights), (etrs89, ZmHeld::Both)] {
-        let said = written(etrs89, crs, held).unwrap();
-        assert!(said.contains("(heights above the ellipsoid of its own datum) isn't written"), "{said}");
-    }
-    let said = written(etrs89, wgs84_3d, ZmHeld::Both).unwrap();
-    assert!(said.contains("is heights above the ellipsoid of its own datum, and the one of EPSG:4979"), "{said}");
+    let said = written(etrs89, etrs89, ZmHeld::Both).unwrap();
+    assert!(said.contains("(heights above the ellipsoid of its own datum) isn't written"), "{said}");
 }

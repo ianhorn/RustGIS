@@ -169,6 +169,50 @@ impl Zm {
         (!values.iter().any(|v| v.is_infinite())).then(|| Zm { values: Values::of(values), has, of: 0 })
     }
 
+    /// Concatenates the heights (where every item has heights) and measures (where every item has
+    /// measures) of `all`, in order, into one [`Zm`] reserved fallibly. `Ok(None)` when `all` is
+    /// empty or neither heights nor measures are present on every item (with no allocation).
+    /// Each item is read once in each pass: values built for a row are built again, not kept.
+    pub fn try_join<Z: std::borrow::Borrow<Zm>>(all: impl IntoIterator<Item = Option<Z>> + Clone) -> Result<Option<Zm>, TryReserveError> {
+        let (mut any, mut all_z, mut all_m, mut vertices) = (false, true, true, 0usize);
+        for zm in all.clone() {
+            any = true;
+            let Some(zm) = zm else {
+                return Ok(None);
+            };
+            let zm = zm.borrow();
+            all_z &= zm.z().is_some();
+            all_m &= zm.m().is_some();
+            if !all_z && !all_m {
+                return Ok(None);
+            }
+            vertices = vertices.saturating_add(zm.vertices());
+        }
+        if !any {
+            return Ok(None);
+        }
+        let dims = usize::from(all_z) + usize::from(all_m);
+        let total = vertices.saturating_mul(dims);
+        let mut values = Vec::new();
+        values.try_reserve_exact(total)?;
+        if all_z {
+            for zm in all.clone().into_iter().flatten() {
+                values.extend_from_slice(zm.borrow().z().unwrap_or_default());
+            }
+        }
+        if all_m {
+            for zm in all.into_iter().flatten() {
+                values.extend_from_slice(zm.borrow().m().unwrap_or_default());
+            }
+        }
+        Ok(Zm::of_list(values, all_z, all_m))
+    }
+
+    /// Whether a replacement with `has_z` heights and `has_m` measures drops either kind this has.
+    pub fn lost_kinds(&self, has_z: bool, has_m: bool) -> bool {
+        (self.z().is_some() && !has_z) || (self.m().is_some() && !has_m)
+    }
+
     /// How many vertices it has values for.
     pub fn vertices(&self) -> usize {
         let values = self.values.as_slice().len();
@@ -194,6 +238,16 @@ impl Zm {
             Has::M => Some(self.values.as_slice()),
             Has::Both => self.values.as_slice().get(self.vertices()..),
         }
+    }
+
+    /// These with the heights `z` in place of their own, for the same geometry; `None` when they
+    /// have none, `z` is of another length, or a height is infinite.
+    pub(crate) fn with_heights(&self, z: Vec<f64>) -> Option<Zm> {
+        if z.len() != self.z()?.len() {
+            return None;
+        }
+        let zm = Zm::new(Some(z), self.m().map(<[f64]>::to_vec)).ok()?;
+        Some(Zm { of: self.of, ..zm })
     }
 
     /// These without a list whose every value is missing (NaN), which reads back as none; `None`
@@ -329,6 +383,68 @@ impl std::ops::Deref for Held {
     fn deref(&self) -> &Tall {
         let [tall] = &*self.0;
         tall
+    }
+}
+
+/// How many of a layer's features have something: none, some or all of those with a geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HowMany {
+    #[default]
+    None,
+    Some,
+    All,
+}
+
+impl HowMany {
+    fn of(with: bool, without: bool) -> HowMany {
+        match (with, without) {
+            (false, _) => HowMany::None,
+            (true, true) => HowMany::Some,
+            (true, false) => HowMany::All,
+        }
+    }
+
+    /// Its name for commands and plugins.
+    pub fn code(self) -> &'static str {
+        match self {
+            HowMany::None => "none",
+            HowMany::Some => "some",
+            HowMany::All => "all",
+        }
+    }
+}
+
+/// How many of a layer's features have heights (Z), and how many measures (M)
+/// ([`crate::Features::layer_zm`]). A feature has heights when any of its vertices has one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayerZm {
+    pub z: HowMany,
+    pub m: HowMany,
+}
+
+impl LayerZm {
+    /// A row with no vertices has nothing to give a height, so it counts neither way.
+    pub(crate) fn of<'a>(rows: impl Iterator<Item = crate::RowRef<'a>>) -> LayerZm {
+        // With and without heights, with and without measures.
+        let (mut z, mut no_z, mut m, mut no_m) = (false, false, false, false);
+        for row in rows {
+            let zm = row.zm();
+            let zm = zm.as_deref();
+            // A list can hold only missing values (NaN).
+            let any = |list: Option<&[f64]>| list.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+            let (has_z, has_m) = (any(zm.and_then(Zm::z)), any(zm.and_then(Zm::m)));
+            z |= has_z;
+            m |= has_m;
+            // The vertices are counted only while the answer could change.
+            if (!has_z && !no_z || !has_m && !no_m) && row.coord_count() > 0 {
+                no_z |= !has_z;
+                no_m |= !has_m;
+            }
+            if z && no_z && m && no_m {
+                break;
+            }
+        }
+        LayerZm { z: HowMany::of(z, no_z), m: HowMany::of(m, no_m) }
     }
 }
 
@@ -516,6 +632,11 @@ impl Shape {
     pub(crate) fn held_bytes(&self) -> usize {
         self.heap_bytes(&|bytes| bytes)
     }
+
+    /// The allocator block taken by the boxed [`Tall`] entry of a shape with heights or measures.
+    pub(crate) fn tall_bytes(block: &impl Fn(usize) -> usize) -> usize {
+        block(size_of::<Tall>())
+    }
 }
 
 impl CellBytes for Shape {
@@ -549,6 +670,44 @@ mod tests {
     fn an_entry_of_x_and_y_takes_what_a_geometry_took() {
         assert_eq!(size_of::<Option<Shape>>(), size_of::<Option<Geometry>>());
         assert_eq!(size_of::<Option<Shape>>(), 32);
+    }
+
+    /// Kept with the geometry: a change to one copy is looked at again there, and only there.
+    #[test]
+    fn a_layer_says_how_many_of_its_features_have_heights_and_measures() {
+        let tall = |z: bool, m: bool| {
+            let list = |has: bool| has.then(|| vec![1.0, f64::NAN]);
+            Shape::with_zm(line(2), Zm::new(list(z), list(m)).unwrap()).unwrap()
+        };
+        let of = |shapes: Vec<Option<Shape>>| {
+            let mut rows = Features::from((0..shapes.len()).map(|i| Feature::new(i as u64, None, Vec::new())).collect::<Vec<_>>());
+            for (i, shape) in shapes.into_iter().enumerate() {
+                rows.set_shape(i, shape, &mut ZmDrops::default());
+            }
+            rows
+        };
+        let zm = |z, m| LayerZm { z, m };
+        use HowMany::{All, None as No, Some as Few};
+        assert_eq!(of(Vec::new()).layer_zm(), zm(No, No));
+        assert_eq!(of(vec![Some(Shape::flat(line(2))), None]).layer_zm(), zm(No, No));
+        // A row without a geometry, or with one of no vertices, has nothing to give a height.
+        assert_eq!(of(vec![None, Some(tall(true, false)), Some(Shape::flat(line(0)))]).layer_zm(), zm(All, No));
+        assert_eq!(of(vec![Some(tall(true, true)), Some(tall(false, true))]).layer_zm(), zm(Few, All));
+        assert_eq!(of(vec![Some(tall(true, true)), Some(Shape::flat(line(2))), Some(tall(true, true))]).layer_zm(), zm(Few, Few));
+
+        // Values that are all missing are none; 0 is one.
+        let points = |z: f64| Some(Shape::with_zm(line(2), Zm::new(Some(vec![z, f64::NAN]), Some(vec![f64::NAN; 2])).unwrap()).unwrap());
+        assert_eq!(of(vec![points(f64::NAN)]).layer_zm(), zm(No, No));
+        assert_eq!(of(vec![points(0.0)]).layer_zm(), zm(All, No));
+        assert_eq!(of(vec![points(0.0), points(f64::NAN)]).layer_zm(), zm(Few, No));
+
+        let before = of(vec![Some(tall(true, false)), Some(tall(true, false))]);
+        assert_eq!(before.layer_zm(), zm(All, No));
+        let mut after = before.clone();
+        after.set_shape(0, Some(Shape::flat(line(2))), &mut ZmDrops::default());
+        assert_eq!((after.layer_zm(), before.layer_zm()), (zm(Few, No), zm(All, No)));
+        after.truncate_rows(1);
+        assert_eq!(after.layer_zm(), zm(No, No));
     }
 
     #[test]
@@ -673,8 +832,8 @@ mod tests {
             assert_eq!(r.value(0), ValueRef::Int(key as i64), "row {i}");
             let want = shape_of(key);
             assert_eq!(r.shape(), want, "row {i} (key {key})");
-            assert_eq!(r.geometry(), want.as_ref().map(Shape::geometry));
-            assert_eq!(r.zm(), want.as_ref().and_then(Shape::zm));
+            assert_eq!(r.geometry().as_deref(), want.as_ref().map(Shape::geometry));
+            assert_eq!(r.zm().as_deref(), want.as_ref().and_then(Shape::zm));
             assert_eq!(features.zm(i), r.zm());
             assert_eq!(features.geometry(i), r.geometry());
         }
@@ -747,7 +906,7 @@ mod tests {
         let geometry = shape_of(a).map(|s| s.into_parts().0);
         features.push_parts(0, geometry.clone(), vec![Value::Int(a as i64)]);
         let last = features.row(features.len() - 1).unwrap();
-        assert_eq!((last.geometry(), last.zm()), (geometry.as_ref(), None));
+        assert_eq!((last.geometry().as_deref(), last.zm().as_deref()), (geometry.as_ref(), None));
         // Rows differ when only a height or a measure does.
         let same = |z: f64| {
             let shape = Shape::with_zm(Geometry::Point(Coord::new(1.0, 2.0)), Zm::new(Some(vec![z]), None).unwrap()).unwrap();
@@ -787,13 +946,13 @@ mod tests {
         let mut elsewhere = stored.geometry().clone();
         elsewhere.for_each_coord_mut(|c| *c = Coord::new(c.x + 1000.0, c.y - 3.0));
         assert_eq!(features.move_geometry(3, elsewhere.clone(), &mut drops), Some(()));
-        assert_eq!(features.row(3).unwrap().geometry(), Some(&elsewhere));
-        assert_eq!((features.zm(3), drops.rows()), (stored.zm(), 2));
+        assert_eq!(features.row(3).unwrap().geometry().as_deref(), Some(&elsewhere));
+        assert_eq!((features.zm(3).as_deref(), drops.rows()), (stored.zm(), 2));
         // A geometry laid out otherwise isn't those vertices: dropped, counted once.
         features.move_geometry(3, Geometry::Point(Coord::new(0.0, 0.0)), &mut drops);
         assert_eq!((features.zm(3), drops.rows()), (None, 3));
         features.move_geometry(3, Geometry::Point(Coord::new(5.0, 5.0)), &mut drops);
-        assert_eq!((features.geometry(3), drops.rows()), (Some(&Geometry::Point(Coord::new(5.0, 5.0))), 3));
+        assert_eq!((features.geometry(3).as_deref(), drops.rows()), (Some(&Geometry::Point(Coord::new(5.0, 5.0))), 3));
         assert_eq!(features.move_geometry(99, elsewhere.clone(), &mut drops), None);
 
         // A shape moved on its own counts the same way, once.
@@ -830,7 +989,7 @@ mod tests {
         let geometry = shape_of(a).map(|s| s.into_parts().0);
         assert_eq!(features.set_geometry(1, geometry.clone(), &mut crate::ZmDrops::default()), Some(shape_of(b).map(|s| s.into_parts().0)));
         let flat = features.row(1).unwrap();
-        assert_eq!((flat.geometry(), flat.zm()), (geometry.as_ref(), None));
+        assert_eq!((flat.geometry().as_deref(), flat.zm().as_deref()), (geometry.as_ref(), None));
         assert_eq!(features.set_shape(2, None, &mut crate::ZmDrops::default()), Some(shape_of(a)));
         assert_eq!(features.row(2).unwrap().shape(), None);
         assert_eq!(features.set_shape(3, shape_of(a), &mut crate::ZmDrops::default()), None);
@@ -899,7 +1058,7 @@ mod tests {
         // A tool's new shapes for the same values are in x and y alone.
         let points = vec![Some(Geometry::Point(Coord::new(1.0, 2.0))); n];
         let pointed = features.with_geometry(points).unwrap();
-        assert!(pointed.rows().all(|r| r.zm().is_none() && r.geometry() == Some(&Geometry::Point(Coord::new(1.0, 2.0)))));
+        assert!(pointed.rows().all(|r| r.zm().is_none() && r.geometry().as_deref() == Some(&Geometry::Point(Coord::new(1.0, 2.0)))));
     }
 
     #[test]
@@ -935,5 +1094,34 @@ mod tests {
         assert_eq!(point(Some(vec![7.0]), None).held_bytes(), size_of::<Tall>());
         assert_eq!(point(Some(vec![7.0]), Some(vec![8.0])).held_bytes(), size_of::<Tall>());
         assert_eq!(size_of::<Tall>(), 72);
+    }
+
+    #[test]
+    fn try_join_keeps_common_dimensions_and_skips_flat() {
+        let a = Zm::new(Some(vec![1.0, 2.0]), Some(vec![10.0, 20.0])).unwrap();
+        let b = Zm::new(Some(vec![3.0, 4.0, 5.0]), Some(vec![30.0, 40.0, 50.0])).unwrap();
+        let z_only = Zm::new(Some(vec![6.0]), None).unwrap();
+        let m_only = Zm::new(None, Some(vec![60.0])).unwrap();
+
+        let both = Zm::try_join([Some(&a), Some(&b)]).unwrap().unwrap();
+        assert_eq!(both.z(), Some(&[1.0, 2.0, 3.0, 4.0, 5.0][..]));
+        assert_eq!(both.m(), Some(&[10.0, 20.0, 30.0, 40.0, 50.0][..]));
+
+        let only_z = Zm::try_join([Some(&a), Some(&z_only)]).unwrap().unwrap();
+        assert_eq!(only_z.z(), Some(&[1.0, 2.0, 6.0][..]));
+        assert_eq!(only_z.m(), None);
+
+        let only_m = Zm::try_join([Some(&a), Some(&m_only)]).unwrap().unwrap();
+        assert_eq!(only_m.z(), None);
+        assert_eq!(only_m.m(), Some(&[10.0, 20.0, 60.0][..]));
+
+        assert!(Zm::try_join([Some(&z_only), Some(&m_only)]).unwrap().is_none());
+        assert!(Zm::try_join([Some(&a), None]).unwrap().is_none());
+        assert!(Zm::try_join(std::iter::empty::<Option<&Zm>>()).unwrap().is_none());
+
+        assert!(a.lost_kinds(true, false));
+        assert!(a.lost_kinds(false, true));
+        assert!(!a.lost_kinds(true, true));
+        assert!(!z_only.lost_kinds(true, false));
     }
 }

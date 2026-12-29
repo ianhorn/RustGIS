@@ -39,6 +39,7 @@ pub mod rasterops;
 mod repair;
 pub mod selection;
 pub mod sketch_edit;
+mod source_values;
 mod stats;
 pub mod tissot;
 mod tools;
@@ -58,7 +59,7 @@ pub use tools::{
     DEGREES_HOLD, FieldsRead, PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, area_reads, beyond_degrees, fields_read,
     find_field_case_insensitive, holds_coordinates, in_its_units, layer_raster_crs, max_buffer_bytes, mercator_cut, min_pad, padded_around,
     param_applies, past_pole, points_from, points_held_in_degrees, points_in, projected_crs, raster_crs, raster_crs_in, simplify_geometry,
-    whole_u64, zonal_bands,
+    simplify_shape, whole_u64, zonal_bands,
 };
 
 use rustgis_data::Dataset;
@@ -132,7 +133,7 @@ pub enum ParamKind {
     VectorLayers,
     /// On or off.
     Bool,
-    /// A file path typed by the user (for data RustGIS doesn't open as a layer, such as LiDAR).
+    /// A file path, or the name of a file selected in the browser.
     Path,
     /// A file written by the tool, not an input to read. Native callers supply a destination;
     /// browser callers supply a download name (or use the tool's suggested name).
@@ -290,8 +291,23 @@ pub struct ToolResult {
     pub findings: Option<Box<findings::GeometryFindings>>,
 }
 
+/// A seekable input, such as a browser File read in blocks inside a worker.
+pub trait FileReader: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> FileReader for T {}
+
 /// Access to the map's layers by name.
 pub trait Inputs {
+    /// The id changes on every new selection, even if the file name stays the same.
+    fn file_reader(&self, _key: &str, _name: &str) -> Option<(u64, Box<dyn FileReader>)> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Open a named local input after the host has authorized the tool.
+    fn open_input(&self, _path: &str, what: &str) -> Result<Box<dyn FileReader>, String> {
+        Err(format!("{what} requires local file access"))
+    }
+
     /// A vector layer or table by name, in the system the tool works in: longitude/latitude, or
     /// for a tool that works in its first input's own system ([`ToolSpec::works_in_own_system`]),
     /// that system when it is a projected one. Its outputs are made in the same system.
@@ -429,7 +445,7 @@ pub trait Inputs {
 
     /// Builds a raster tile archive with the layer's existing display style, for the file
     /// `file_name`, which a refusal names.
-    fn raster_to_pmtiles(&self, _layer: &str, _min_zoom: u8, _max_zoom: u8, _file_name: &str) -> Result<Vec<u8>, String> {
+    fn raster_to_pmtiles(&self, _layer: &str, _min_zoom: u8, _max_zoom: u8, _webp: bool, _file_name: &str) -> Result<Vec<u8>, String> {
         Err("raster-to-PMTiles export is unavailable in this input provider".into())
     }
 }
@@ -897,7 +913,7 @@ fn params_for(spec: &ToolSpec, params: &Value, built_in: bool) -> Result<Value, 
     Ok(Value::Object(p))
 }
 
-pub use tools::JOIN_FIELD_ALIASES;
+pub use tools::{JOIN_FIELD_ALIASES, point_inside};
 
 /// Whether a parameter key is declared by `spec` or accepted as a valid parameter alias.
 pub fn is_accepted_param(spec: &ToolSpec, key: &str) -> bool {
@@ -1230,7 +1246,8 @@ fn same_ellipsoid(a: rustgis_data::raster::Crs, b: rustgis_data::raster::Crs) ->
 /// (NaN), up to the first that does. Checks Cancel every 4096 rows, and every 65,536 vertices of a row.
 fn any_height(ds: &Dataset, rows: Option<&[usize]>) -> Result<bool, String> {
     let has = |row: usize| -> Result<bool, String> {
-        for (i, z) in ds.features.zm(row).and_then(|zm| zm.z()).unwrap_or_default().chunks(1 << 16).enumerate() {
+        let zm = ds.features.zm(row);
+        for (i, z) in zm.as_deref().and_then(rustgis_data::Zm::z).unwrap_or_default().chunks(1 << 16).enumerate() {
             if i > 0 {
                 control::check()?;
             }
@@ -1463,6 +1480,13 @@ impl<'a> LoopsRead<'a> {
 }
 
 impl Inputs for LoopsRead<'_> {
+    fn file_reader(&self, key: &str, name: &str) -> Option<(u64, Box<dyn FileReader>)> {
+        self.inner.file_reader(key, name)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_input(&self, path: &str, what: &str) -> Result<Box<dyn FileReader>, String> {
+        self.inner.open_input(path, what)
+    }
     fn dataset(&self, layer: &str) -> Option<&Dataset> {
         let key = layer.to_ascii_lowercase();
         match self.read.iter().find(|(k, _)| *k == key) {
@@ -1598,8 +1622,8 @@ impl Inputs for LoopsRead<'_> {
     ) -> Result<(Vec<u8>, Vec<String>), String> {
         self.inner.vector_to_pmtiles(dataset, rows, min_zoom, max_zoom, source_layer, file_name)
     }
-    fn raster_to_pmtiles(&self, layer: &str, min_zoom: u8, max_zoom: u8, file_name: &str) -> Result<Vec<u8>, String> {
-        self.inner.raster_to_pmtiles(layer, min_zoom, max_zoom, file_name)
+    fn raster_to_pmtiles(&self, layer: &str, min_zoom: u8, max_zoom: u8, webp: bool, file_name: &str) -> Result<Vec<u8>, String> {
+        self.inner.raster_to_pmtiles(layer, min_zoom, max_zoom, webp, file_name)
     }
 }
 

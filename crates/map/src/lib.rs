@@ -44,7 +44,9 @@ mod shared_projection;
 pub mod slots;
 pub mod source;
 pub mod texture_light;
+pub mod themes;
 pub use slots::{LayerRole, Slot, SlotPos, TileRole};
+pub use themes::MapTheme;
 pub mod symbol_by;
 pub mod symbology;
 pub mod tiles;
@@ -382,9 +384,11 @@ pub struct Layer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgis: Option<source::PostgisEdit>,
     /// Server-side PostgreSQL cluster + database identity (`<system_identifier>:<datname>`) observed
-    /// when this layer connected to PostGIS; never saved in project files.
+    /// when this layer's rows were read from PostGIS: `Some(None)` for rows of a server that didn't
+    /// say, `None` for rows not read in this session (reopened from a project). Never saved in
+    /// project files.
     #[serde(skip)]
-    pub postgis_server_id: Option<String>,
+    pub postgis_server_id: Option<Option<String>>,
     /// The GeoPackage table this layer's edits save to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpkg: Option<source::GpkgEdit>,
@@ -529,12 +533,12 @@ pub struct Layer {
     pub stroke_reads: StrokeReads,
 }
 
-/// How many of a layer's fill and outline levels were read as other than saved
-/// ([`fills::de_level`]): all of them, and those in its renderer, which a style taken from it keeps.
+/// What of a layer was read other than saved ([`fills::Unread`]): all of it, and what is in its
+/// renderer, which a style taken from it keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LevelsUnread {
-    pub all: u32,
-    pub in_renderer: u32,
+    pub all: fills::Unread,
+    pub in_renderer: fills::Unread,
 }
 
 /// Saved stroke repairs, with the renderer's share kept for styles imported from this layer.
@@ -548,7 +552,7 @@ thread_local! {
     /// Stroke repairs of the renderer currently read for a layer.
     static RENDERER_STROKES: std::cell::Cell<symbology::StrokeRepairs> = const { std::cell::Cell::new(symbology::StrokeRepairs { dropped: 0, adjusted: 0 }) };
     /// [`LevelsUnread::in_renderer`] of the layer being read, from [`de_renderer_counted`].
-    static RENDERER_LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RENDERER_LEVELS: std::cell::Cell<fills::Unread> = const { std::cell::Cell::new(fills::Unread { levels: 0, settings: 0 }) };
 }
 
 /// A layer's renderer, its levels read as other than saved counted apart too.
@@ -573,8 +577,7 @@ impl<'de> Deserialize<'de> for Layer {
         let renderer_strokes = RENDERER_STROKES.take();
         let in_renderer = RENDERER_LEVELS.take();
         let mut layer = read?;
-        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        layer.levels_unread = LevelsUnread { all: count(all), in_renderer: count(in_renderer) };
+        layer.levels_unread = LevelsUnread { all, in_renderer };
         layer.stroke_reads = StrokeReads { all: strokes, renderer: renderer_strokes };
         Ok(layer)
     }
@@ -1655,11 +1658,13 @@ impl Layer {
         // materialize also puts the typed date diagnostics in messages. Existing consumers
         // give them their own export wording, so preserve only the other messages here.
         let date_notes: Vec<_> = report.unread_dates.iter().chain(&report.rounded_dates).map(|n| format!(": {}", n.as_str())).collect();
+        // The features left out for their geometry are counted in `rows`, so they aren't said again.
+        let left_out = format!(": {}", rustgis_data::io::unreadable_geometry(report.skipped).as_str());
         let mut seen = std::collections::HashSet::new();
         let messages: rustgis_data::loss::Notes = report
             .messages
             .into_iter()
-            .filter(|m| !date_notes.iter().any(|date| m.ends_with(date)))
+            .filter(|m| !date_notes.iter().any(|date| m.ends_with(date)) && !m.ends_with(&left_out))
             .filter(|m| seen.insert(m.clone()))
             .collect();
         // A Z/M note found by this read too, not only one the source said when it opened.
@@ -1939,7 +1944,7 @@ impl Layer {
     pub fn merged_shapes<'g>(
         &self,
         rows: &[usize],
-        geometry: impl Fn(usize) -> Option<&'g Geometry> + Sync,
+        geometry: impl Fn(usize) -> Option<std::borrow::Cow<'g, Geometry>> + Sync,
         shapes: (usize, usize),
         view: String,
         level: Option<i32>,
@@ -2282,14 +2287,14 @@ impl Layer {
                     .rows()
                     .map(|r| {
                         let g = r.geometry()?;
-                        let lonlat = to.geometry(g);
+                        let lonlat = to.geometry(&g);
                         // A place that is a number but isn't once converted couldn't be.
                         let missing = |g: &Geometry| {
                             let mut n = 0usize;
                             g.for_each_coord(|c| n += usize::from(!c.is_finite()));
                             n
                         };
-                        lost += usize::from(missing(&lonlat) > missing(g));
+                        lost += usize::from(missing(&lonlat) > missing(&g));
                         Some(then(lonlat))
                     })
                     .collect();
@@ -2384,7 +2389,7 @@ impl Layer {
         }
         let mut unplaced = None;
         let projected: Vec<Option<Geometry>> = if crs == Crs::LonLat {
-            self.dataset.features.rows().map(|r| r.geometry().map(|g| flat.project(g))).collect()
+            self.dataset.features.rows().map(|r| r.geometry().map(|g| flat.project(&g))).collect()
         } else {
             match flat.held(crs) {
                 // Every place is drawn as it is, those longitude/latitude can't give too: the
@@ -2402,7 +2407,8 @@ impl Layer {
                         .features
                         .rows()
                         .map(|r| {
-                            let (g, lost_here) = held.geometry(r.geometry()?);
+                            let row = r.geometry()?;
+                            let (g, lost_here) = held.geometry(&row);
                             lost += usize::from(lost_here);
                             Some(g)
                         })
@@ -2439,6 +2445,28 @@ impl Layer {
         self.projected_for = key.to_string();
         self.projected_crs = Some(crs);
         self.trim_display_levels(self.lod_budget());
+    }
+
+    /// Takes what [`Layer::projected_in`] worked out for `key` on `copy`, a copy of this layer
+    /// drawn from its own rows: there is no projected copy to share then, only their extents.
+    /// Whether it did.
+    pub fn take_own_extents(&mut self, copy: &Layer, key: &str) -> bool {
+        let crs = self.dataset.coord_crs();
+        if self.is_cached(key)
+            || !copy.projected_own
+            || !copy.is_cached(key)
+            || crs != copy.dataset.coord_crs()
+            || !self.dataset.features.shares_geometry(&copy.dataset.features)
+        {
+            return false;
+        }
+        self.display = None;
+        self.projected_own = true;
+        self.projected = copy.projected.clone();
+        (self.projected_extents, self.projected_vertices) = (copy.projected_extents.clone(), copy.projected_vertices);
+        self.flat_unplaced = Unplaced::new(self, Ok(0));
+        self.after_fill(key, crs);
+        true
     }
 
     /// Web Mercator copies of every geometry (see [`Layer::projected_in`]).
@@ -3135,7 +3163,7 @@ impl Layer {
                 if r % GROUND_CHECK_ROWS == 0 && rustgis_data::progress::check().is_err() {
                     break;
                 }
-                *keep = *keep && self.dataset.features.geometry(r).is_some_and(|g| own.meets(g));
+                *keep = *keep && self.dataset.features.geometry(r).is_some_and(|g| own.meets(&g));
             }
         }
         rows
@@ -3963,6 +3991,9 @@ pub struct Map {
     pub camera: Camera,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
+    /// Saved sets of visible layers and groups (#4887).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<MapTheme>,
     #[serde(default = "yes")]
     pub graticule: bool,
     /// What the graticule draws: latitudes and longitudes, a measured grid, the UTM zones or MGRS.
@@ -4031,6 +4062,10 @@ pub struct Map {
     /// ([`Map::leave_reads`]).
     #[serde(skip)]
     reads_left: bool,
+    /// What the frames of a page being drawn call it, when it is a copy showing a map theme
+    /// ([`Map::is_called`]). None for the project's own maps.
+    #[serde(skip)]
+    drawn_as: Option<String>,
 }
 
 fn earth() -> String {
@@ -4115,6 +4150,7 @@ impl Map {
             tiles: _,
             camera: _,
             bookmarks: _,
+            themes: _,
             graticule: _,
             graticule_type: _,
             graticule_crs: _,
@@ -4136,6 +4172,7 @@ impl Map {
             instance_id: _,
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = self;
         layers.iter().any(|l| l.any_saved_crs(pred))
     }
@@ -4166,6 +4203,7 @@ impl Map {
             tiles: Vec::new(),
             camera: Camera::world(),
             bookmarks: Vec::new(),
+            themes: Vec::new(),
             graticule: true,
             graticule_type: graticule::GraticuleType::Degrees,
             graticule_crs: None,
@@ -4187,6 +4225,7 @@ impl Map {
             instance_id: next_layer_instance(),
             group_instances: Default::default(),
             reads_left: false,
+            drawn_as: None,
         }
     }
 
@@ -4285,8 +4324,12 @@ impl Map {
     /// A nonzero id no layer, service group or layer group has: past the highest in use, or (when ids reach
     /// `u32::MAX`, as a project file may have them) the lowest free one.
     fn next_id(&mut self) -> u32 {
-        let used =
-            || self.layers.iter().map(|l| l.id).chain(self.service_groups.iter().map(|g| g.id)).chain(self.groups.iter().map(|g| g.id));
+        // A theme's ids too, so a new layer never takes a removed one's place in it (#4887).
+        let themed = || self.themes.iter().flat_map(|t| t.layers.iter().chain(&t.groups)).map(|e| e.id);
+        let used = || {
+            let layers = self.layers.iter().map(|l| l.id).chain(self.service_groups.iter().map(|g| g.id));
+            layers.chain(self.groups.iter().map(|g| g.id)).chain(themed())
+        };
         let preferred = self.next_layer_id.max(used().max().unwrap_or(0).saturating_add(1));
         let id = if preferred != 0 && !used().any(|id| id == preferred) {
             preferred
@@ -5390,6 +5433,17 @@ impl Map {
         GroupTidy { parents, anchors }
     }
 
+    /// Takes `other`'s next layer id where it is higher: `other` is this map in another state
+    /// (undo, redo), so no id it handed out is handed out again.
+    pub fn keep_layer_ids(&mut self, other: &Map) {
+        self.next_layer_id = self.next_layer_id.max(other.next_layer_id);
+    }
+
+    /// Never hands out layer id `id`, or one below it, again.
+    pub fn keep_layer_id(&mut self, id: u32) {
+        self.next_layer_id = self.next_layer_id.max(id.saturating_add(1));
+    }
+
     /// The map's layers as they stand (their ids in order, and the next id), cheap to take before
     /// adding several layers that must all go in or none: see [`Map::restore_layers`].
     pub fn layer_mark(&self) -> LayerMark {
@@ -6220,7 +6274,7 @@ impl Map {
         let (boxes, shapes) = (l.projected_extents(), l.projected_cache());
         let mut inside = false;
         for row in l.projected_rows_where(|e| e.contains(p)) {
-            if let Some(Geometry::Polygon(polys)) = shapes.get(row)
+            if let Some(Geometry::Polygon(polys)) = shapes.get(row).as_deref()
                 && boxes.get(row).is_none_or(|e| e.contains(p))
             {
                 for ring in polys.iter().flatten() {
@@ -6334,7 +6388,7 @@ impl Map {
                     let near = |g: &Geometry| matches!(g, Geometry::Point(_)) || boxes.get(*row).is_none_or(|e| box_may_hit(e, p, tol));
                     rows.get(*row) == Some(&true)
                         && groups.moved.binary_search(row).is_err()
-                        && shapes.get(*row).is_some_and(|g| near(g) && g.hit(p, tol))
+                        && shapes.get(*row).is_some_and(|g| near(&g) && g.hit(p, tol))
                 })
                 .map(|row| (id, row));
             out.extend(hits.take(limit.saturating_sub(out.len())));
@@ -6686,7 +6740,8 @@ fn de_no_fill<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NoFill>, 
     }
     Ok(match Option::<Read>::deserialize(d)? {
         Some(Read::Known(how)) => Some(how),
-        Some(Read::Other(_)) | None => None,
+        Some(Read::Other(_)) => fills::kept_or_unread(true, None),
+        None => None,
     })
 }
 
@@ -6694,7 +6749,8 @@ fn de_no_fill<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NoFill>, 
 /// than failing the whole project; Restore Fill then says what it couldn't put back. Fills left
 /// out so count none of their levels.
 fn de_hidden_fills<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<HiddenFills>, D::Error> {
-    Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| fills::counted_if_read(|| serde_json::from_value(v)).ok()))
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| fills::kept_or_unread(true, fills::counted_if_read(|| serde_json::from_value(v)).ok())))
 }
 
 /// [`HiddenFills::class_fills`] read as a layer's own fill stacks are: each stack at most
@@ -6708,6 +6764,7 @@ fn de_class_fills<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(symbolo
 /// Reads a layer's reference scale as `layer.referenceScale` would leave it: one out of
 /// [`REFERENCE_SCALES`] (or not a number) is none. A project file is hostile input.
 fn de_reference_scale<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    // (The engine says it, with the layers it is of: `refused_reference_scales`.)
     let v: Option<f64> = Option::deserialize(d)?;
     Ok(v.filter(|r| (REFERENCE_SCALES.0..=REFERENCE_SCALES.1).contains(r)))
 }
@@ -6726,6 +6783,7 @@ impl Map {
             tiles,
             camera: _,
             bookmarks: _,
+            themes: _,
             graticule: _,
             graticule_type: _,
             graticule_crs: _,
@@ -6747,6 +6805,7 @@ impl Map {
             instance_id: _,
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = self;
         let mut out = Vec::new();
         for (group, g) in service_groups.iter().enumerate() {
@@ -7017,7 +7076,7 @@ impl ExtentCache {
     fn placeless(&self, ds: &Dataset, rev: u64) -> usize {
         let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let record = Self::fitted(&mut kept, ds, rev);
-        *record.placeless.get_or_insert_with(|| ds.features.rows().filter(|r| r.geometry().is_none_or(|g| !has_place(g))).count())
+        *record.placeless.get_or_insert_with(|| ds.features.rows().filter(|r| r.geometry().is_none_or(|g| !has_place(&g))).count())
     }
 }
 
@@ -7255,6 +7314,7 @@ mod tests {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
         let rect = |x0: f64, x1: f64| {
             ground::Ground::from_lonlat(&[(x0, -1.0), (x1, -1.0), (x1, 1.0), (x0, 1.0), (x0, -1.0)].map(|(x, y)| Some(Coord::new(x, y))))
@@ -8186,6 +8246,7 @@ mod tests {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
         let back: Layer = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         let Renderer::Unique { class_strokes, other_strokes, .. } = &back.renderer else { panic!("unique renderer expected") };
@@ -8314,25 +8375,37 @@ mod tests {
         let mut l = Layer::new(1, d);
         let own = projection::Flat::of(&Projection::Custom("EPSG:32632".into()));
         let before = l.view_cache_bytes();
-        let stored = l.dataset.features.geometry(0).cloned();
+        let stored = l.dataset.features.geometry(0).map(std::borrow::Cow::into_owned);
         let drawn = l.projected_in(&own, "utm");
         assert!(matches!(drawn, Shapes::Rows(_)), "its own rows");
-        assert_eq!(drawn.get(0), stored.as_ref());
+        assert_eq!(drawn.get(0).as_deref(), stored.as_ref());
         assert_eq!(l.projected_extents(), &[l.dataset.features.geometry(0).unwrap().extent()]);
         assert!(l.projected.is_empty());
         assert!(l.view_cache_bytes() < before + 64 * 1024, "no copy counted: {} then {}", before, l.view_cache_bytes());
         assert!(l.is_cached("utm"));
         // Thinned from its rows, its ends as held.
-        let thinned = l.thinned_in(&own, "utm", 1_000.0).get(0).cloned().unwrap();
+        let thinned = l.thinned_in(&own, "utm", 1_000.0).get(0).map(std::borrow::Cow::into_owned).unwrap();
         assert!(lod::vertices(&thinned) < n / 40);
         let Geometry::Line(parts) = &thinned else { panic!("a line") };
         assert_eq!((parts[0][0], *parts[0].last().unwrap()), (run[0], *run.last().unwrap()));
+        // A copy's extents, worked out elsewhere, are taken rather than made again (#2008), but not
+        // for another system of the same rows.
+        let mut fresh = Layer::new(2, l.dataset.clone());
+        fresh.take_own_extents(&l, "other");
+        assert!(!fresh.is_cached("utm") && !fresh.is_cached("other"));
+        fresh.take_own_extents(&l, "utm");
+        assert!(fresh.is_cached("utm") && std::sync::Arc::ptr_eq(&fresh.projected_extents, &l.projected_extents));
+        assert!(matches!(fresh.projected_cache(), Shapes::Rows(_)));
+        let mut relabelled = Layer::new(3, l.dataset.clone());
+        relabelled.dataset.held_in = Crs::Epsg(25832);
+        relabelled.take_own_extents(&l, "utm");
+        assert!(!relabelled.is_cached("utm"));
         // An edit: the cache is made again, still its rows.
         l.dataset.features.set_geometry(0, Some(Geometry::Line(vec![run[..2].to_vec()])), &mut rustgis_data::ZmDrops::default());
         l.touch_geometry();
         assert!(!l.is_cached("utm"));
         assert!(l.projected_cache().is_empty(), "the rows aren't paired with extents made before the edit");
-        assert_eq!(l.projected_in(&own, "utm").get(0), Some(&Geometry::Line(vec![run[..2].to_vec()])));
+        assert_eq!(l.projected_in(&own, "utm").get(0).as_deref(), Some(&Geometry::Line(vec![run[..2].to_vec()])));
         // A copy of the layer (an undo snapshot, a drawing off the UI thread) shares it.
         let copy = l.clone();
         assert!(copy.projected_cache().same(l.projected_cache()));
@@ -8340,7 +8413,7 @@ mod tests {
         let other = projection::Flat::of(&Projection::Custom("EPSG:25832".into()));
         let drawn = l.projected_in(&other, "etrs");
         assert!(matches!(drawn, Shapes::Copies(_)));
-        assert_ne!(drawn.get(0), stored.as_ref());
+        assert_ne!(drawn.get(0).as_deref(), stored.as_ref());
         assert!(!l.projected.is_empty());
     }
 
@@ -8441,7 +8514,7 @@ mod tests {
         // Requesting exact positions remains exact and drops the optional display copy.
         assert_eq!(copy.projected().len(), 1);
         assert!(copy.display_cache().is_none());
-        assert_eq!(lod::vertices(copy.projected_cache().get(0).unwrap()), lod::THIN_ABOVE + 1000);
+        assert_eq!(lod::vertices(&copy.projected_cache().get(0).unwrap()), lod::THIN_ABOVE + 1000);
         l.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(11.5, 48.7))), &mut rustgis_data::ZmDrops::default());
         assert!(l.display_cache().is_none());
         assert!(!l.prepare_display(&flat, 24_000.0, false));
@@ -8637,7 +8710,7 @@ mod tests {
             let mut kept = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
             for r in (0..ds.features.len()).filter(|&r| rustgis_data::query::eval(query, &ds, r)) {
                 let f = ds.features.row(r)?;
-                kept.push(f.geometry().cloned(), vec![f.value(0).to_value()]);
+                kept.push(f.geometry().map(std::borrow::Cow::into_owned), vec![f.value(0).to_value()]);
             }
             let bytes = rustgis_data::source::fgb::write(&kept).ok()?;
             let source = Applies(rustgis_data::source::open_bytes("kept.fgb", bytes, None).ok()?, self.1);
@@ -9362,7 +9435,7 @@ mod tests {
             }
         };
         near(&coords(&stored), &[(3513304.512454, 5404737.597295), (3514768.524742, 5406965.390660)]);
-        let on_own = gk.projected_in(&flat("EPSG:31467"), "gk").get(0).cloned().unwrap();
+        let on_own = gk.projected_in(&flat("EPSG:31467"), "gk").get(0).map(std::borrow::Cow::into_owned).unwrap();
         assert_eq!(coords(&on_own), coords(&stored));
         assert_eq!(gk.unplaced(), Some(&Ok(0)), "drawn as it is: none left out");
         // On ETRS89 UTM 32N, the direct operation's result, not the way through WGS 84.
@@ -9370,7 +9443,7 @@ mod tests {
         assert_eq!(utm.direct_system(), Some(Crs::Epsg(25832)));
         let direct = Crs::Epsg(31467).to(Crs::Epsg(25832)).unwrap();
         let to_lonlat = Crs::Epsg(31467).to(Crs::LonLat).unwrap();
-        let drawn = gk.projected_in(&utm, "utm").get(0).cloned().unwrap();
+        let drawn = gk.projected_in(&utm, "utm").get(0).map(std::borrow::Cow::into_owned).unwrap();
         for (d, s) in coords(&drawn).into_iter().zip(coords(&stored)) {
             let want = direct.point(s).unwrap();
             assert!((d.x - want.x).abs() < 1e-6 && (d.y - want.y).abs() < 1e-6, "{d:?} vs {want:?}");
@@ -9383,7 +9456,7 @@ mod tests {
         for (map, key) in [(projection::Flat::Mercator, "mercator"), (flat("ESRI:54030"), "robinson")] {
             assert_eq!(map.direct_system(), None, "{key}");
             let want = map.project(&to_lonlat.geometry(&stored));
-            assert_eq!(gk.projected_in(&map, key).get(0), Some(&want), "{key}");
+            assert_eq!(gk.projected_in(&map, key).get(0).as_deref(), Some(&want), "{key}");
         }
         // A place longitude/latitude can't give is counted where drawing goes through it (Web
         // Mercator), and not on a map in the layer's own system, which draws it as it is.
@@ -9412,14 +9485,14 @@ mod tests {
         // A layer held in Web Mercator is drawn on the Web Mercator map as it is.
         let mut merc = held(Crs::WebMercator);
         let stored_merc = merc.dataset.features[0].geometry.clone().unwrap();
-        let on_merc = merc.projected_in(&projection::Flat::Mercator, "mercator").get(0).cloned().unwrap();
+        let on_merc = merc.projected_in(&projection::Flat::Mercator, "mercator").get(0).map(std::borrow::Cow::into_owned).unwrap();
         assert_eq!(coords(&on_merc), coords(&stored_merc));
         // A place far outside UTM 32N isn't drawn there, and isn't one longitude/latitude lacks.
         let mut d = Dataset::new("far", GeometryType::Point, vec![]);
         d.push(Some(Geometry::Point(Coord::new(50.0, 48.8))), vec![]);
         d.hold_in(Crs::Epsg(31467)).unwrap();
         let mut far = Layer::new(2, d);
-        let drawn = far.projected_in(&utm, "utm").get(0).cloned().unwrap();
+        let drawn = far.projected_in(&utm, "utm").get(0).map(std::borrow::Cow::into_owned).unwrap();
         assert!(coords(&drawn).iter().all(|c| !c.is_finite()), "{drawn:?}");
         assert_eq!(far.unplaced(), Some(&Ok(0)));
     }
@@ -9454,13 +9527,13 @@ mod tests {
     fn a_detailed_layer_draws_from_a_thinned_copy() {
         let flat = projection::Flat::Mercator;
         let mut l = long_line(lod::THIN_ABOVE + 1000);
-        let full = lod::vertices(l.projected().get(0).unwrap());
+        let full = lod::vertices(&l.projected().get(0).unwrap());
         // Seen whole (about 40 km a pixel), one vertex every 8 km (the level under 12 km) is enough.
-        let thinned = lod::vertices(l.thinned_in(&flat, "mercator", 12_000.0).get(0).unwrap());
+        let thinned = lod::vertices(&l.thinned_in(&flat, "mercator", 12_000.0).get(0).unwrap());
         assert!(thinned < full / 40, "{thinned} of {full} vertices drawn");
-        assert_eq!(lod::vertices(l.thinned_cache(12_000.0).get(0).unwrap()), thinned);
+        assert_eq!(lod::vertices(&l.thinned_cache(12_000.0).get(0).unwrap()), thinned);
         // Zoomed in past its vertex spacing, every vertex draws.
-        assert_eq!(lod::vertices(l.thinned_in(&flat, "mercator", 0.001).get(0).unwrap()), full);
+        assert_eq!(lod::vertices(&l.thinned_in(&flat, "mercator", 0.001).get(0).unwrap()), full);
         // Its extents are cached row for row, and a clone shares the caches.
         assert_eq!(l.projected_extents().len(), 1);
         let copy = l.clone();
@@ -10148,6 +10221,7 @@ mod tests {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
         let labels = |l: &Layer, scale| l.shown_legend(scale).map(|v| v.into_iter().map(|e| e.label).collect::<Vec<_>>());
         assert_eq!(labels(l, 1e6), Some(vec!["1".to_string(), "2".to_string()]), "no 9, no <all other values>");
@@ -10372,6 +10446,7 @@ mod tests {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
         let walks = || legend_classes::WALKS.with(|w| w.get());
         let mut before: Vec<String> = Vec::new();

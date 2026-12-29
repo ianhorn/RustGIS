@@ -5,6 +5,7 @@
 //! Field capture round-trips as a crew would run them: packages sent to phones, edited offline,
 //! and brought back to the home project, sometimes by more than one phone, sometimes more than once.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -1015,7 +1016,7 @@ fn raise(s: &mut Session, layer: u32, id: u64, z: f64, m: Option<f64>) {
     let ds = &mut s.map_mut().layer_mut(layer).unwrap().dataset;
     let r = ds.features.iter().position(|f| f.id == id).unwrap();
     let zm = rustgis_data::Zm::new(Some(vec![z]), m.map(|m| vec![m])).unwrap();
-    let shape = rustgis_data::Shape::with_zm(ds.features.geometry(r).unwrap().clone(), zm).unwrap();
+    let shape = rustgis_data::Shape::with_zm(ds.features.geometry(r).unwrap().into_owned(), zm).unwrap();
     ds.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
 }
 
@@ -1024,6 +1025,7 @@ fn height(s: &Session, id: u64) -> (Option<f64>, Option<f64>) {
     let ds = &s.map().layer(layer(s, "Cities")).unwrap().dataset;
     let r = ds.features.iter().position(|f| f.id == id).unwrap();
     let zm = ds.features.zm(r);
+    let zm = zm.as_deref();
     (zm.and_then(|zm| zm.z()).map(|z| z[0]), zm.and_then(|zm| zm.m()).map(|m| m[0]))
 }
 
@@ -1142,7 +1144,7 @@ fn a_sync_compares_heights_and_keeps_those_that_lost() {
     assert_eq!(height(&home, corrected), (Some(0.0), Some(1.5)));
     assert_eq!((value_of(&home, hc, valued, &name).as_deref(), height(&home, valued)), (Some("Crew"), (Some(30.0), None)));
     let features = &home.map().layer(hc).unwrap().dataset.features;
-    let place = features.rows().find(|f| f.id() == valued).and_then(|f| f.geometry().cloned());
+    let place = features.rows().find(|f| f.id() == valued).and_then(|f| f.geometry().map(Cow::into_owned));
     assert_eq!(place, Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))));
     let listed = home.run("offline.conflicts", &json!({"name": "Day"})).unwrap();
     let mut lost: Vec<_> = listed["conflicts"]
@@ -1287,7 +1289,7 @@ fn a_failed_sync_is_undone_whole_and_one_that_writes_nothing_counts_nothing() {
     edited.layers.swap(0, cities);
     for id in [raised, gone] {
         let r = edited.layers[0].dataset.features.iter().position(|f| f.id == id).unwrap();
-        let place = edited.layers[0].dataset.features.geometry(r).unwrap().clone();
+        let place = edited.layers[0].dataset.features.geometry(r).unwrap().into_owned();
         let zm = rustgis_data::Zm::new(Some(vec![20.0]), None).unwrap();
         let shape = rustgis_data::Shape::with_zm(place, zm).unwrap();
         edited.layers[0].dataset.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
@@ -2639,4 +2641,63 @@ fn a_home_projects_offline_map_saved_with_a_table_link_opens_without_it() {
     opened.map_mut().editing.settings.enabled = true;
     assert!(opened.run("gpkg.saveEdits", &json!({"layer": "R"})).is_err());
     assert_eq!(roads(&gpkg), 10);
+}
+
+/// A row deleted and saved after a checkpoint comes back with its own id (#4884), and the restore
+/// names the layer whose file keeps the deletion.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_restored_checkpoint_keeps_row_ids_and_names_what_was_saved() {
+    let temp = Temp::new("checkpoint-save");
+    let gpkg = roads_gpkg(&temp.0);
+    let mut s = Session::new(crate::project::Project::default());
+    s.run("gpkg.addLayer", &json!({"path": gpkg, "table": "roads", "name": "R"})).unwrap();
+    let r = layer(&s, "R");
+    let ids = |s: &Session| s.map().layer(r).unwrap().dataset.features.iter().map(|f| f.id).collect::<Vec<_>>();
+    let before = ids(&s);
+    s.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+    let delete = |s: &mut Session| {
+        s.run("select.rows", &json!({"layer": r, "rows": [0]})).unwrap();
+        s.run("edit.delete", &Value::Null).unwrap();
+    };
+    // Not saved yet: the row is still the file's, and mustn't come back as a new one.
+    delete(&mut s);
+    assert_eq!(s.run("project.restore", &json!({"name": "a"})).unwrap()["savedSince"], json!([]));
+    assert_eq!(ids(&s), before);
+    // Removing the layer and restoring in one script (shared transaction) still keeps row ids.
+    delete(&mut s);
+    let script = "layer.remove {\"layer\": \"R\"}\nproject.restore {\"name\": \"a\"}";
+    s.run("script.run", &json!({"script": script})).unwrap();
+    assert_eq!(ids(&s), before);
+    delete(&mut s);
+    s.run("gpkg.saveEdits", &json!({"layer": "R"})).unwrap();
+    let mark = s.notice_mark();
+    let out = s.run("project.restore", &json!({"name": "a"})).unwrap();
+    assert_eq!(out["savedSince"], json!(["R"]));
+    assert_eq!(ids(&s), before);
+    let said = s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("\n");
+    assert!(said.contains("Saved or read again from their source since: R."), "{said}");
+    // A layer no longer there, or not yet there at the checkpoint, keeps what it saved too. The
+    // restored layer is from before a save, so it is added anew to save again.
+    s.run("layer.remove", &json!({"layer": "R"})).unwrap();
+    s.run("gpkg.addLayer", &json!({"path": gpkg, "table": "roads", "name": "R"})).unwrap();
+    let r = layer(&s, "R");
+    s.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+    let delete = |s: &mut Session| {
+        s.run("select.rows", &json!({"layer": r, "rows": [0]})).unwrap();
+        s.run("edit.delete", &Value::Null).unwrap();
+    };
+    delete(&mut s);
+    s.run("gpkg.saveEdits", &json!({"layer": "R"})).unwrap();
+    s.run("layer.remove", &json!({"layer": "R"})).unwrap();
+    assert_eq!(s.run("project.restore", &json!({"name": "a"})).unwrap()["savedSince"], json!(["R"]));
+    s.run("layer.remove", &json!({"layer": "R"})).unwrap();
+    s.run("project.checkpoint", &json!({"name": "b"})).unwrap();
+    assert_eq!(s.run("project.restore", &json!({"name": "b"})).unwrap()["savedSince"], json!([]));
+    s.run("gpkg.addLayer", &json!({"path": gpkg, "table": "roads", "name": "Later"})).unwrap();
+    let later = layer(&s, "Later");
+    s.run("select.rows", &json!({"layer": later, "rows": [0]})).unwrap();
+    s.run("edit.delete", &Value::Null).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "Later"})).unwrap();
+    assert_eq!(s.run("project.restore", &json!({"name": "b"})).unwrap()["savedSince"], json!(["Later"]));
 }

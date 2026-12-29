@@ -279,7 +279,8 @@ impl Serialize for Print<'_> {
             }
         }
         use serde::ser::SerializeStruct;
-        let (z, m) = PerVertex::lists(self.row.zm());
+        let zm = self.row.zm();
+        let (z, m) = PerVertex::lists(zm.as_deref());
         let mut out = s.serialize_struct("BaseRow", 2 + usize::from(z.is_some()) + usize::from(m.is_some()))?;
         out.serialize_field("geometry", &self.geometry)?;
         out.serialize_field("values", &Values(self))?;
@@ -632,7 +633,7 @@ fn in_system<'a>(
 ) -> Result<Option<std::borrow::Cow<'a, Geometry>>, String> {
     row.geometry()
         .map(|g| {
-            rustgis_data::Dataset::converted_to_lonlat(to, g)
+            rustgis_data::Dataset::converted_row_to_lonlat(to, g)
                 .ok_or_else(|| format!("{layer}: feature {} has a place that can't be given in {}", row.id(), system_name(to.target())))
         })
         .transpose()
@@ -750,7 +751,8 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
                 }
             }
             let now = in_system(&to, row, &layer.name)?;
-            let same = now.as_deref() == was_shape.as_ref().map(Shape::geometry) && row.zm() == was_shape.as_ref().and_then(Shape::zm);
+            let same =
+                now.as_deref() == was_shape.as_ref().map(Shape::geometry) && row.zm().as_deref() == was_shape.as_ref().and_then(Shape::zm);
             let shape = (!same).then_some(was_shape);
             if !values.is_empty() || shape.is_some() {
                 edited.push(Given::new(e.id, values, shape));
@@ -909,7 +911,7 @@ fn apply_counting(
         let lc = if native || listed == Crs::LonLat {
             lc
         } else {
-            in_lonlat = given_in_lonlat(lc, listed).map_err(error)?;
+            in_lonlat = given_in_lonlat(lc, &ol.dataset, listed).map_err(error)?;
             &in_lonlat
         };
         // Converted, a feature with a place that can't be given in longitude/latitude loses its
@@ -936,7 +938,7 @@ fn apply_counting(
         // saved project holds finite): from the layer's own system when it is changed there. One
         // with a place that can't be given there can't be kept, so it refuses the return, naming
         // the feature, and nothing changes (the command puts the project back).
-        let to_lonlat = if native { Some(listed.to(Crs::LonLat).map_err(error)?) } else { None };
+        let to_lonlat = if native { Some(to_lonlat(&ol.dataset, listed).map_err(error)?) } else { None };
         let kept_shape = |id: u64, shape: Option<Option<Shape>>| -> Result<Option<Option<Shape>>, String> {
             let Some(to) = &to_lonlat else { return Ok(shape) };
             let unplaced = || {
@@ -1034,7 +1036,7 @@ fn apply_counting(
         for g in &lc.deleted {
             let Some(row) = at.get(&g.id).and_then(|r| sl.dataset.features.row(*r)) else { continue };
             let same_place = g.shape()?.is_none_or(|was| match was {
-                Some(was) => row.geometry() == Some(was.geometry()) && row.zm() == was.zm(),
+                Some(was) => row.geometry().as_deref() == Some(was.geometry()) && row.zm().as_deref() == was.zm(),
                 None => !row.has_geometry(),
             });
             let same_values =
@@ -1111,19 +1113,37 @@ fn unplaced_touched(own: &rustgis_data::Dataset, lonlat: &rustgis_data::Dataset,
     }
 }
 
-/// `shape` converted by `to`, each vertex keeping its height and measure; `None` when one of its
-/// places can't be, or its heights couldn't stay with it (a conversion only moves vertices, so none
-/// can lose its own).
-fn converted(to: &rustgis_data::raster::Reprojection, shape: Shape) -> Option<Shape> {
-    let moved = |g: Geometry| rustgis_data::Dataset::converted_to_lonlat(to, &g).map(std::borrow::Cow::into_owned).ok_or(());
-    let mut drops = rustgis_data::ZmDrops::default();
-    shape.moved_by(moved, &mut drops).ok().filter(|_| drops.rows() == 0)
+/// What converts a layer's shapes to longitude/latitude, and their heights with them.
+type ToLonLat = (rustgis_data::raster::Reprojection, rustgis_data::raster::heights::HeightsTo);
+
+/// [`ToLonLat`] for shapes in `crs` of the layer `ds`, which says what its heights are in.
+fn to_lonlat(ds: &rustgis_data::Dataset, crs: Crs) -> Result<ToLonLat, String> {
+    use rustgis_data::raster::heights::HeightsTo;
+    let ellipsoidal = ds.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::is_ellipsoidal);
+    // The same system at both ends leaves heights as they are.
+    let heights = HeightsTo::above_ellipsoids(if ellipsoidal { crs } else { Crs::LonLat }, Crs::LonLat);
+    Ok((crs.to(Crs::LonLat)?, heights))
 }
 
-/// `lc` with the shapes it gives put in longitude/latitude from `crs`, the system it gives them in,
-/// for a layer changed there; refused, naming the feature, when one of its places can't be.
-fn given_in_lonlat(lc: &LayerChanges, crs: Crs) -> Result<LayerChanges, String> {
-    let to = crs.to(Crs::LonLat)?;
+/// `shape` converted by `to`, each vertex keeping its measure, and its height but for one above the
+/// ellipsoid, which is above WGS 84's then; `None` when one of its
+/// places can't be, or its heights couldn't stay with it (a conversion only moves vertices, so none
+/// can lose its own).
+fn converted((to, heights): &ToLonLat, shape: Shape) -> Option<Shape> {
+    let moved = |g: Geometry| {
+        rustgis_data::Dataset::converted_to_lonlat(to, &g)
+            .map(std::borrow::Cow::into_owned)
+            .ok_or_else(|| "a place of it can't be converted".to_string())
+    };
+    let mut drops = rustgis_data::ZmDrops::default();
+    heights.moved_by(shape, moved, &mut drops).ok().filter(|_| drops.rows() == 0)
+}
+
+/// `lc` with the shapes it gives of the layer `ds` put in longitude/latitude from `crs`, the system it
+/// gives them in, for a layer changed there; refused, naming the feature, when one of its places can't
+/// be.
+fn given_in_lonlat(lc: &LayerChanges, ds: &rustgis_data::Dataset, crs: Crs) -> Result<LayerChanges, String> {
+    let to = to_lonlat(ds, crs)?;
     let convert = |given: &[Given]| -> Result<Vec<Given>, String> {
         given
             .iter()

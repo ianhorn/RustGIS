@@ -160,6 +160,10 @@ view) as a script that makes the same request without RustGIS. Pick the kind:
 | R (`.R`) | R 4.1 or later, httr2 | one POST |
 | Rust (`.rs`) | `cargo add ureq serde_json` | one POST |
 
+pystac-client first checks that the API's landing page advertises Item Search. On an API that answers
+`/search` without advertising it, the search works in the pane, but the Python script and the notebook stop
+with `DoesNotConformTo` before they search. Export the bash, cmd, R or Rust script there instead.
+
 The script holds the search the pane describes: its body is the one the app posts to the API's
 `/search`. A script always asks with a POST, which a STAC API takes; the pane itself asks with a GET
 for a search with no drawn area, so a server that only answers a GET won't answer the script. The bash, cmd, R and Rust scripts ask for the first page
@@ -321,7 +325,9 @@ band of them as a data cube: a collection's cloud-optimised GeoTIFFs, with one f
 and band, such as INPE's [Brazil Data Cube](https://data.inpe.br/bdc/) or Sentinel-2 on Earth Search.
 
 - **Search:** the collection is searched over the area (the map's, or `"bbox"`) and the period
-  (`"start"`, `"end"`), page after page, up to 2,000 items.
+  (`"start"`, `"end"`), page after page, up to 2,000 items. In the desktop app the search, the range's
+  sample and the files' first headers are read on a thread of their own, with **Cancel**; the cube is
+  added once they are in.
 - **Grouping:** items go by the grid tile they cover (`grid:code`, `s2:mgrs_tile`, Landsat's WRS
   path and row, the Brazil Data Cube's `bdc:tiles`, else their bounding box), and by day.
 - **Layers:** each tile becomes a tile layer read in place, a file per date. The time slider shows
@@ -336,7 +342,11 @@ and band, such as INPE's [Brazil Data Cube](https://data.inpe.br/bdc/) or Sentin
   means one value throughout. It is in the band's own units: its `raster:bands` (or `eo:bands`)
   scale and offset turn it into the files' stored values. Without one, each file is stretched on
   its own, between its 2nd and 98th percentiles.
-- **Saved with the project:** each tile's dates and addresses.
+- **Saved with the project:** each tile's dates and addresses, and which dates are public where a tile
+  mixes them. A project with such a tile needs this release or a later one to open.
+- **Public and private files together:** a tile whose dates are partly public `s3://` files and partly
+  other web addresses reads the public ones without a login, and the others with yours. A file
+  that two dates name, one of them not as public, is read with your login at both.
 - **Files in public buckets:** a collection whose items give their files as `s3://` addresses
   (Digital Earth Australia, Digital Earth Africa, the Copernicus DEM on Earth Search) is read
   from AWS at the files' web addresses. Reads are anonymous unless an S3 connection explicitly

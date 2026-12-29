@@ -675,6 +675,19 @@ impl Crs {
         }
     }
 
+    /// The system in x and y alone of one whose EPSG code also says what heights are in: the
+    /// horizontal part of a compound system (`EPSG:28992` of `EPSG:7415`), or the 2D system of a
+    /// geographic 3D one (`EPSG:4326` of `EPSG:4979`). `None` for any other, or when it isn't known.
+    pub(crate) fn without_heights(self) -> Option<Crs> {
+        let system = terrio_crs::SpatialRef::from_epsg(u32::from(self.epsg())).ok()?;
+        let code = match system.compound_parts() {
+            Some((horizontal, _)) => horizontal,
+            None if system.has_height() && system.is_geographic() => system.geographic_code()?,
+            None => return None,
+        };
+        Crs::from_epsg(code)
+    }
+
     /// Text [`Crs::parse`] reads back as this system: `EPSG:32645`, `ENGINEERING`, or a custom
     /// one's definition.
     pub fn code(self) -> String {
@@ -779,6 +792,40 @@ impl Crs {
         let t = self.transformer().ok();
         let unit = t.as_ref().and_then(|t| t.params().map(|p| p.to_meter)).filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0);
         (unit, t.map_or([(1.0, 0.0), (0.0, 1.0)], |t| t.axis_directions()))
+    }
+
+    /// The system as terrio-crs computes it, for a conversion of its own to build on (heights,
+    /// [`super::heights`]). Refused for a local drawing's, which has no place on the globe.
+    pub(super) fn spatial_ref(self) -> Result<terrio_crs::SpatialRef, String> {
+        let code = match self {
+            Crs::LonLat => 4326,
+            Crs::WebMercator => 3857,
+            Crs::Engineering => return Err(format!("{} has no place on the globe", self.label())),
+            Crs::Epsg(_) | Crs::Custom(_) => match self.transformer()?.kind {
+                Kind::Terrio(live) => return Ok(live.peek().sr.clone()),
+                Kind::LonLat => 4326,
+                Kind::Merc => 3857,
+                Kind::Engineering => return Err(format!("{} has no place on the globe", self.label())),
+            },
+        };
+        terrio_crs::SpatialRef::from_epsg(code).map_err(|e| e.to_string())
+    }
+
+    /// For a system whose coordinates are longitude and latitude, a full turn in their unit (360,
+    /// or 400 in grads) and whether the latitude comes first; `None` for a projected one.
+    pub(super) fn turn(self) -> Option<(f64, bool)> {
+        match self {
+            Crs::LonLat => Some((360.0, false)),
+            Crs::WebMercator | Crs::Engineering => None,
+            Crs::Epsg(_) | Crs::Custom(_) => match self.transformer().ok()?.kind {
+                Kind::Terrio(live) => {
+                    let t = live.peek();
+                    t.geographic.then_some((360.0 / t.unit, t.lat_first))
+                }
+                Kind::LonLat => Some((360.0, false)),
+                Kind::Merc | Kind::Engineering => None,
+            },
+        }
     }
 
     /// Which way its coordinates point ([`Transformer::axis_directions`]): east, then north, for

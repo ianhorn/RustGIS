@@ -13,14 +13,16 @@ pub fn commands() -> Vec<C> {
         C::new("stac.collections", "List STAC Collections", "Home › Add › Web Data › STAC Search", collections).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
             .view()
             .params(r#"{"url"?: "a STAC API (default: Earth Search, https://earth-search.aws.element84.com/v1; Planetary Computer: https://planetarycomputer.microsoft.com/api/stac/v1), or a static catalog's catalog.json or collection.json (its child catalogs and collections are listed)", "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#),
-        C::new("stac.search", "STAC Search", "Home › Add › Web Data › STAC Search", search).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
+        C::new("stac.search", "STAC Search", "Home › Add › Web Data › STAC Search", search).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
+            .scoped_read(crate::ScopedRead::SearchArea).read_ahead("Make Search Area", true, super::stac_area::ahead).params(
             r#"{"url"?: "a STAC API (default: Earth Search), or a static catalog's catalog.json or collection.json (walked from there, at most 400 documents)", "collections"?: id | [ids] (APIs), "bbox"?: [west, south, east, north] | "view" (the map's extent), "intersects"?: GeoJSON (a geometry, a feature or a collection of features, as stac.area returns) | "selection" (the selected features of "layer"): the search area, which replaces bbox; only the highest dimension present is kept (polygons, then lines, then points) and what is left out is reported, "layer"?: the layer (name or id) whose selection "selection" uses (default the active layer), "buffer"?: the distance to widen an intersects point or line into a polygon (default 0), "unit"?: "Meters" | "Feet" | "Kilometers" | "Miles" (the buffer's unit, default Meters), "datetime"?: "2024-06-01" | "2024-06-01/2024-06-30", "limit"?: 1–200 (default 10), "maxCloud"?: percent, "sortby"?: "eo:cloud_cover" | "-datetime" (APIs that sort), "phase"?: "pre" | "post" (static catalogs of events), "properties"?: bool (every property of each item, not only its date and cloud cover; default false), "footprints"?: bool (adds the items' footprints as a layer, default true), "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
         ),
         C::new("stac.addFootprints", "Add STAC Footprints", "Home › Add › Web Data › STAC Search", add_footprints_cmd).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"footprints": GeoJSON FeatureCollection (items' footprints, as STAC Search finds them), "name"?: text}"#),
         C::new("stac.addCube", "Add STAC Data Cube", "Home › Add › Web Data › STAC Search", add_cube).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
             r#"{"url"?: a STAC API (default: Earth Search), or the collection.json of a static collection laid out by date (JAXA Earth's), "collection": id, "asset": key (a band, such as NDVI), "bbox"?: [west, south, east, north] | "view" (default: the map's extent), "start", "end": dates, "maxCloud"?: percent, "range"?: [low, high] (the values shown from black to white, in the asset's own units after its raster:bands scale and offset, the same for every date and tile; default: each file's 2nd–98th percentile) | "auto" (one range for every date and tile, the 2nd–98th percentiles of a sample: the newest file of up to four tiles, read at an overview), "name"?: text, "attribution"?: text, at most 500 characters (the credit its tile layers show, as in tiles.add), "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → a tile layer per tile of the grid the items cover, each a file per date following the time slider, which turns on over their dates when it is off (desktop)"#,
-        ),
+        )
+        .read_ahead(ADDING_CUBE, true, cube_ahead),
         C::new("stac.addAsset", "Add STAC Asset", "Home › Add › Web Data › STAC Search", add_asset).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
             r#"{"item": a STAC item (as stac.search returns it) | "url": an item's address (Planetary Computer assets are signed), "asset"?: key (default: visual, else the first GeoTIFF, else the first data asset), "name"?: text, "connection"?: "as service.add", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
         ),
@@ -645,6 +647,7 @@ impl CubeSearch {
             }
             SearchHow::Api(first) => {
                 let items = stac::pages::pages_blocking(first.clone(), self.max_items, MAX_CUBE_PAGES, move |url| {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
                     crate::render::rustgis_tiles::cache::download_blocking(&crate::service_logins::fetch_url(anonymous, url))
                 })?;
                 Ok((items, 0))
@@ -926,7 +929,7 @@ fn probe_bucket(url: &str) -> Result<(), crate::render::rustgis_tiles::failure::
 /// Where a bucket's files are read on the desktop: AWS's global endpoint, or the bucket's region's
 /// when the global one doesn't reach it (Digital Earth Africa's af-south-1), found by reading one
 /// byte of the bucket's first file with `probe`, anonymously: a connection given the bucket doesn't
-/// sign it (#5897). A build with callbacks gives its `stop`: once it
+/// sign it (#5897). A build with callbacks gives its `stop`: once it, or the run this is in,
 /// is cancelled, no other bucket is probed, nor another probe of the same bucket (its retry or
 /// its region's, #3883); a probe under way ends first.
 #[cfg(not(target_arch = "wasm32"))]
@@ -934,7 +937,13 @@ fn region_finder<'a>(
     stop: Option<&'a Stop>,
     probe: impl Fn(&str) -> Result<(), crate::render::rustgis_tiles::failure::Failure> + 'a,
 ) -> impl Fn(&str) -> Result<Option<String>, String> + 'a {
-    move |href| s3::public_region(href, |url| probe(&s3::anonymous_once(url)), || stop.is_some_and(Stop::is_stopped))
+    move |href| {
+        s3::public_region(
+            href,
+            |url| probe(&s3::anonymous_once(url)),
+            || stop.is_some_and(Stop::is_stopped) || rustgis_data::progress::check().is_err(),
+        )
+    }
 }
 
 /// Where a bucket's files are read in the browser, which can't wait for a probe (#3883): the region
@@ -1134,13 +1143,7 @@ fn cube_plan(s: &mut Session, p: &Value) -> Result<CubePlan, String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
     let plan = cube_plan(s, p)?;
-    let found = plan.search.items_blocking();
-    let built = plan.built(found, &mut |why| s.warn(why), &region_finder(None, probe_bucket))?;
-    let (cube, notes) = read_waiting(BuildSteps { built, made: None }, &uncancelled())?;
-    for note in notes {
-        s.notify(note, false);
-    }
-    Ok(cube)
+    plan.build_waiting(&mut |text, warning| if warning { s.warn(text) } else { s.notify(text, false) })
 }
 
 /// A cube built, and what its build says: each notice's text and whether it is a warning.
@@ -1175,6 +1178,20 @@ pub(crate) fn stac_cube_asked(s: &mut Session, p: &Value) -> Result<CubePlan, St
 }
 
 impl CubePlan {
+    /// The cube, its search and first headers waited for here, the run's Cancel looked at between
+    /// its documents: what it says given to `say`, a warning or not.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn build_waiting(self, say: &mut dyn FnMut(String, bool)) -> Result<StacCube, String> {
+        let found = self.search.items_blocking();
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let built = self.built(found, &mut |why| say(why, true), &region_finder(None, probe_bucket))?;
+        let (cube, notes) = read_waiting(BuildSteps { built, made: None }, &uncancelled())?;
+        for note in notes {
+            say(note, false);
+        }
+        Ok(cube)
+    }
+
     /// The cube built with callbacks: its search, then its first headers, each asked for within
     /// the request context this is called in; `done` given the cube, its notices to say put in
     /// `said` as they are found, so a build that fails or is cancelled after keeps them (#4465).
@@ -1574,8 +1591,8 @@ fn values_header(
     crate::render::rustgis_tiles::cog::window_info_until(href, cancel)
 }
 
-/// The flag given [`values_header`] by a caller with no Cancel to hand: the first read of a
-/// file's header is one step Cancel doesn't interrupt there.
+/// The flag given [`values_header`] by a caller with none to hand: only the Cancel of the run it is
+/// in, if it has one, interrupts the first read of a file's header there.
 #[cfg(not(target_arch = "wasm32"))]
 fn uncancelled() -> std::sync::atomic::AtomicBool {
     std::sync::atomic::AtomicBool::new(false)
@@ -1824,8 +1841,8 @@ trait SliceReads {
     }
 }
 
-/// Reads waited for, as the desktop's readers wait: `stop` heard within each (a header's first
-/// read is a step it doesn't interrupt; see [`values_header`]).
+/// Reads waited for, as the desktop's readers wait: `stop` and the run's Cancel heard within each,
+/// and none asked for once the run is cancelled (a step may read several).
 #[cfg(not(target_arch = "wasm32"))]
 struct Waiting<'a> {
     stop: &'a std::sync::atomic::AtomicBool,
@@ -1834,6 +1851,7 @@ struct Waiting<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 impl SliceReads for Waiting<'_> {
     fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let fetch = crate::service_logins::fetch_url(anonymous, href);
         Ok(values_header(&fetch, self.stop)?)
     }
@@ -1846,6 +1864,7 @@ impl SliceReads for Waiting<'_> {
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss> {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let fetch = crate::service_logins::fetch_url(anonymous, href);
         let read = crate::render::rustgis_tiles::cog::read_values_counted_blocking(info, &fetch, level, 0, cols, rows, self.stop)?;
         Ok(std::sync::Arc::new(read))
@@ -1870,6 +1889,7 @@ trait ReadSteps: Send {
 fn read_waiting<T: ReadSteps>(mut steps: T, stop: &std::sync::atomic::AtomicBool) -> Result<T::Out, String> {
     let mut reads = Waiting { stop };
     for k in 0..steps.count() {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         match steps.step(k, &mut reads) {
             Ok(()) => {}
             Err(Miss::Failed(e)) => return Err(e),
@@ -2707,6 +2727,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
 /// name, else their bounding box) and by day; each tile becomes a tile layer that reads a file
 /// per date in place, the slider showing the last date in its window. A range, when given, is
 /// the same for every date and tile, so a grey means one value throughout.
+/// The desktop app searches and samples on a thread of its own with Cancel ([`cube_ahead`]).
 fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     {
@@ -2715,8 +2736,79 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let bound = crate::service_logins::request_params(s, p)?;
-        let p = bound.as_ref();
+        let read = match super::reads::take::<Result<CubeRead, String>>(s, ADDING_CUBE) {
+            Some(read) => read?,
+            None => CubeAdd::of(s, p)?.read()?,
+        };
+        read.land(s)
+    }
+}
+
+/// What `stac.addCube` is called while it reads on a thread of its own.
+const ADDING_CUBE: &str = "Add STAC Data Cube";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cube_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    let asked = CubeAdd::of(s, p)?;
+    Ok(Some(super::reads::ahead(ADDING_CUBE, ADDING_CUBE.into(), move || asked.read())).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+use super::reads::no_read as cube_ahead;
+
+/// A data cube `stac.addCube` adds, captured from the session before anything is read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct CubeAdd {
+    search: CubeSearch,
+    /// The range given; with `auto`, worked out from a sample.
+    range: Option<(f64, f64)>,
+    auto: bool,
+    name: Option<String>,
+    attribution: Option<String>,
+    connection: Option<Value>,
+    anonymous: bool,
+    /// How many more tile layers the map takes.
+    room: usize,
+    /// The time slider's own dates.
+    slider: Vec<f64>,
+    /// Each tile layer's first file has its header read before it is added: not for a command run
+    /// on the frame, which waits for nothing ([`Session::leave_downloads`]).
+    probes: bool,
+}
+
+/// One tile layer of a cube: a file per date.
+#[cfg(not(target_arch = "wasm32"))]
+struct CubeTile {
+    name: String,
+    first: String,
+    urls: Vec<(f64, String)>,
+    time_public: Vec<f64>,
+    anonymous: bool,
+}
+
+/// A data cube found and checked, its tile layers to be added.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct CubeRead {
+    layers: Vec<CubeTile>,
+    /// The first file of each was found to be a cloud-optimised GeoTIFF.
+    probed: bool,
+    /// The grid tiles found.
+    tiles: usize,
+    dates: Vec<f64>,
+    items: usize,
+    without: usize,
+    duplicates: usize,
+    sampled: Option<[f64; 2]>,
+    attribution: Option<String>,
+    connection: Option<Value>,
+    said: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CubeAdd {
+    pub(crate) fn of(s: &mut Session, p: &Value) -> Result<CubeAdd, String> {
+        let bound = crate::service_logins::request_params(s, p)?.into_owned();
+        let p = &bound;
         // "auto": worked out from a sample of the files once they are found (an entry of the cube
         // catalog that gives none, as JAXA Earth's don't).
         let auto = p.get("range").and_then(Value::as_str).is_some_and(|r| r.trim() == "auto");
@@ -2742,11 +2834,35 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(n) = attribution.as_ref().map(|a| a.chars().count()).filter(|n| *n > 500) {
             return Err(format!("attribution is {n} characters; a tile layer's credit is at most 500"));
         }
+        let search = cube_search(s, p, MAX_CUBE_ITEMS, None, &[])?;
+        Ok(CubeAdd {
+            search,
+            range,
+            auto,
+            name: ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
+            attribution,
+            connection: p.get("connection").cloned(),
+            anonymous: s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true),
+            room: rustgis_map::tiles::MAX_TILE_LAYERS.saturating_sub(s.map().tiles.len()),
+            slider: s.map().time.as_ref().map(|t| t.dates.clone()).unwrap_or_default(),
+            probes: !s.leave_downloads,
+        })
+    }
+
+    /// Searches the collection, checks what it found, samples a range and reads each tile layer's
+    /// first header, waiting for each; Cancel is looked at between them.
+    pub(crate) fn read(self) -> Result<CubeRead, String> {
+        let CubeAdd { search, range, auto, name, attribution, connection, anonymous, room, slider, probes } = self;
+        let check = || rustgis_data::progress::check().map_err(|e| e.to_string());
+        check()?;
+        let mut said: Vec<String> = Vec::new();
+        let found = search.items_blocking();
+        check()?;
         let CubeFiles {
-            tiles,
+            mut tiles,
             scale,
-            scales,
-            nodata,
+            mut scales,
+            mut nodata,
             items,
             named_tiles,
             without,
@@ -2756,17 +2872,19 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             collection,
             asset,
             ..
-        } = cube_files(s, p, MAX_CUBE_ITEMS, None, &[])?;
+        } = search.files(found, &mut |why| said.push(why), &region_finder(None, probe_bucket))?;
+        for by_day in tiles.values_mut() {
+            read_shared_files_one_way(by_day, &mut nodata, &mut scales);
+        }
         // A tile layer's look has no way to name them, so on the map they are values.
         if coded > 0 {
-            s.warn(format!(
+            said.push(format!(
                 "{collection}: {coded} file(s) mark failed retrievals with codes, which the map draws as values (inside its range or stretch); Trend Analysis and cube summaries skip them"
             ));
         }
         // Refused before anything is read for a range. A tile layer per grid tile, each reading its
         // first file's header, within the map's room for tile layers: a catalog without grid tiles
         // (keyed by footprint) could make hundreds.
-        let room = rustgis_map::tiles::MAX_TILE_LAYERS.saturating_sub(s.map().tiles.len());
         if tiles.len() > room {
             // Items naming no grid tile are told apart by footprint, which can differ scene by scene.
             let why = if !named_tiles {
@@ -2792,17 +2910,6 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 bad.chars().take(200).collect::<String>()
             ));
         }
-        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
-        // One TileLayer carries a single anonymous flag: refuse a tile that mixes public `s3://`
-        // dates with other web addresses unless the cube is read anonymously (#5906).
-        if !anonymous
-            && let Some((tile, _)) =
-                tiles.iter().find(|(_, by_day)| by_day.values().any(|(_, pub_s3)| *pub_s3) && by_day.values().any(|(_, pub_s3)| !*pub_s3))
-        {
-            return Err(format!(
-                "{collection}: tile {tile} mixes public s3:// and other web addresses across dates; pass \"anonymous\": true to read the cube anonymously"
-            ));
-        }
         // The cube's dates, all its tiles' (as the slider will step through them), within the
         // slider's steps, its own dates included when it has them: refused before the sample too.
         let mut dates: Vec<f64> = tiles.values().flat_map(|by_day| by_day.keys()).map(|d| *d as f64 * 86_400_000.0).collect();
@@ -2813,8 +2920,8 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
         if dates.len() > rustgis_map::time::MAX_STEPS {
             return Err(format!("{} dates; the time slider takes {} at most", dates.len(), rustgis_map::time::MAX_STEPS));
         }
-        if let Some(t) = s.map().time.as_ref().filter(|t| !t.dates.is_empty()) {
-            let mut all: Vec<f64> = t.dates.iter().chain(&dates).copied().collect();
+        if !slider.is_empty() {
+            let mut all: Vec<f64> = slider.iter().chain(&dates).copied().collect();
             all.sort_by(f64::total_cmp);
             all.dedup();
             if all.len() > rustgis_map::time::MAX_STEPS {
@@ -2830,16 +2937,17 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
         let range = if !auto {
             range
         } else if scales_differ {
-            s.warn(format!(
+            said.push(format!(
                 "the {asset} files don't all have the same scale and offset, so no one range fits them all: each file is stretched on its own"
             ));
             None
         } else if let Some((k, o)) = scale.filter(|(k, o)| *k == 0.0 || !k.is_finite() || !o.is_finite()) {
-            s.warn(format!(
+            said.push(format!(
                 "the {asset} files' metadata gives a scale of {k} and an offset of {o}, so no range in the band's units fits them: each file is stretched on its own"
             ));
             None
         } else {
+            check()?;
             match sample_range(&tiles, &scales, scale, &nodata, anonymous) {
                 Ok(Sample::Range(r)) => {
                     sampled = Some(r);
@@ -2847,15 +2955,19 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 }
                 // Classes drawn in their own colours take no range.
                 Ok(Sample::Classes) => {
-                    s.warn(format!("{collection}: the {asset} files are classes drawn in their own colours, so no range is set for them"));
+                    said.push(format!(
+                        "{collection}: the {asset} files are classes drawn in their own colours, so no range is set for them"
+                    ));
                     None
                 }
                 Ok(Sample::Empty) => {
-                    s.warn(format!("{collection}: the sample of the {asset} files holds no values to set a range by, so each file is stretched on its own"));
+                    said.push(format!("{collection}: the sample of the {asset} files holds no values to set a range by, so each file is stretched on its own"));
                     None
                 }
                 Err(e) => {
-                    s.warn(format!(
+                    // Cancelled, not a sample that failed.
+                    check()?;
+                    said.push(format!(
                         "{collection}: the {asset} files couldn't be sampled for a range ({e}), so each file is stretched on its own"
                     ));
                     None
@@ -2883,20 +2995,9 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             (Some((lo, hi)), None) => format!("#range={lo},{hi}"),
             (None, _) => String::new(),
         };
-        let base = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| format!("{collection} {asset}"), str::to_string);
+        let base = name.unwrap_or_else(|| format!("{collection} {asset}"));
         let many = tiles.len() > 1;
-        let mut added = Vec::new();
-        // What the map had: a cube that can't be added whole puts its tile layers back as they
-        // were (those it replaced, the same cube added before, included) and takes out the layers
-        // it added. The rest (the view a file framed, the slider) comes back with the project
-        // snapshot the command runs under (`Session::guarded`), as for any command that fails.
-        let (tiles_before, layers_before): (Vec<rustgis_map::TileLayer>, Vec<u32>) =
-            (s.map().tiles.clone(), s.map().layers.iter().map(|l| l.id).collect());
-        let undo = |s: &mut Session| {
-            let m = s.map_mut();
-            m.tiles = tiles_before.clone();
-            m.layers.retain(|l| layers_before.contains(&l.id));
-        };
+        let mut layers = Vec::new();
         for (tile, by_day) in &tiles {
             // Each date's file keeps the cube's look, and says it is a data cube's: the map draws
             // it in place in strips too (#2592), at every date the slider shows.
@@ -2909,15 +3010,72 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                     (*d as f64 * 86_400_000.0, crate::render::rustgis_tiles::cog::with_look(&file, &cube))
                 })
                 .collect();
-            let Some((_, first)) = urls.first() else { continue };
+            // Public `s3://` dates keep clean https:// URLs on the tile layer while staying anonymous
+            // when probed and drawn (#5906): the whole layer where every date is, else date by date
+            // beside those a login is for (#5922), one of which the layer is added by, so it takes
+            // that login.
+            let time_public: Vec<f64> = by_day.iter().filter(|(_, (_, pub_s3))| *pub_s3).map(|(d, _)| *d as f64 * 86_400_000.0).collect();
+            let tile_anonymous = anonymous || time_public.len() == urls.len();
+            // (`urls` is a day each, in the days' order.)
+            let first = urls.iter().zip(by_day.values()).find(|(_, (_, pub_s3))| tile_anonymous || !*pub_s3);
+            let Some(first) = first.map(|((_, first), _)| first.clone()) else { continue };
             let name = if many { format!("{base} {tile}") } else { base.clone() };
-            // Public `s3://` cube assets keep clean https:// URLs on the tile layer while staying
-            // anonymous when probed and drawn (#5906).
-            let tile_anonymous = anonymous || by_day.values().all(|(_, pub_s3)| *pub_s3);
-            let mut add = json!({"url": first, "name": name, "cube": true});
+            if probes {
+                use crate::render::rustgis_tiles::cog;
+                check()?;
+                let file = first.split('#').next().unwrap_or(&first);
+                let header = cog::probe_blocking(&crate::service_logins::fetch_url(tile_anonymous, &first));
+                check()?;
+                if !header.map_err(|e| crate::sources::message_with_address(file, &e))? {
+                    return Err(format!("{file}: not a cloud-optimised GeoTIFF read in place; a data cube needs those"));
+                }
+            }
+            layers.push(CubeTile { name, first, urls, time_public, anonymous: tile_anonymous });
+        }
+        Ok(CubeRead {
+            tiles: tiles.len(),
+            probed: probes,
+            layers,
+            dates,
+            items,
+            without,
+            duplicates,
+            sampled,
+            attribution,
+            connection,
+            said,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CubeRead {
+    pub(crate) fn land(self, s: &mut Session) -> CmdResult {
+        let CubeRead { layers, probed, tiles, mut dates, items, without, duplicates, sampled, attribution, connection, said } = self;
+        for why in said {
+            s.warn(why);
+        }
+        let mut added = Vec::new();
+        // What the map had: a cube that can't be added whole puts its tile layers back as they
+        // were (those it replaced, the same cube added before, included) and takes out the layers
+        // it added. The rest (the view a file framed, the slider) comes back with the project
+        // snapshot the command runs under (`Session::guarded`), as for any command that fails.
+        let (tiles_before, layers_before): (Vec<rustgis_map::TileLayer>, Vec<u32>) =
+            (s.map().tiles.clone(), s.map().layers.iter().map(|l| l.id).collect());
+        let undo = |s: &mut Session| {
+            let m = s.map_mut();
+            m.tiles = tiles_before.clone();
+            m.layers.retain(|l| layers_before.contains(&l.id));
+        };
+        for CubeTile { name, first, urls, time_public, anonymous: tile_anonymous } in layers {
+            let mut add = json!({"url": &first, "name": name, "cube": true});
+            // Its header read, it is a GeoTIFF whatever its address says.
+            if probed {
+                add["cog"] = json!(true);
+            }
             if tile_anonymous {
                 add["anonymous"] = json!(true);
-            } else if let Some(connection) = p.get("connection") {
+            } else if let Some(connection) = connection.as_ref() {
                 add["connection"] = connection.clone();
             }
             let r = match super::layer::add_url(s, &add) {
@@ -2927,7 +3085,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                     return Err(e);
                 }
             };
-            let file = first.split('#').next().unwrap_or(first);
+            let file = first.split('#').next().unwrap_or(&first);
             // A file left to the app to download (a plugin's command in the app, whose address
             // doesn't name a GeoTIFF) added nothing yet, and would come as a file read whole.
             if r.get("pending").and_then(Value::as_bool) == Some(true) {
@@ -2944,11 +3102,13 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             match at.and_then(|i| m.tiles.get_mut(i)).filter(|t| t.url.split('#').next() == Some(file)) {
                 Some(t) => {
                     t.time_urls = urls;
+                    t.time_public = time_public;
                     t.name = name;
                     if tile_anonymous {
                         t.anonymous = true;
                         t.connection.clear();
                     }
+                    t.settle_public_dates();
                     if let Some(a) = &attribution {
                         t.attribution = a.clone();
                     }
@@ -2964,7 +3124,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             undo(s);
             return Err(e);
         }
-        let mut out = json!({"items": items, "tiles": tiles.len(), "dates": dates.len(), "layers": added.len()});
+        let mut out = json!({"items": items, "tiles": tiles, "dates": dates.len(), "layers": added.len()});
         if let Some(r) = sampled {
             out["range"] = json!(r);
             out["rangeFrom"] = json!("sample");
@@ -3057,6 +3217,33 @@ const SAMPLE_FILES: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const SAMPLE_SIDE: u32 = 512;
 
+/// A file another date gives by its web address is read with that date's login at both, so it isn't
+/// public ([`rustgis_map::TileLayer::settle_public_dates`]), nor for the sample of the cube's range.
+/// `by_day` holds each date's address and whether it is public.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_shared_files_one_way(
+    by_day: &mut std::collections::BTreeMap<i64, (String, bool)>,
+    nodata: &mut std::collections::HashMap<String, Vec<f64>>,
+    scales: &mut std::collections::HashMap<String, (f64, f64)>,
+) {
+    use rustgis_map::tiles::file_of;
+    let private: std::collections::HashMap<String, String> =
+        by_day.values().filter(|(_, s3)| !*s3).map(|(u, _)| (file_of(u).to_string(), u.clone())).collect();
+    for file in by_day.values_mut().filter(|(_, s3)| *s3) {
+        // (By that date's own address, which holds the login it is bound to.)
+        if let Some(bound) = private.get(file_of(&file.0)) {
+            // What its item said of the file goes with it, unless the other date's said its own.
+            if let Some(own) = nodata.get(&file.0).cloned() {
+                nodata.entry(bound.clone()).or_insert(own);
+            }
+            if let Some(own) = scales.get(&file.0).copied() {
+                scales.entry(bound.clone()).or_insert(own);
+            }
+            *file = (bound.clone(), false);
+        }
+    }
+}
+
 /// A band's range from a sample of a cube's files (`"range": "auto"`), as GeoLibre's JAXA Earth
 /// panel sets one: the newest file of up to four of its tiles (spread over them), each read at its
 /// finest overview no larger than 512 pixels a side (the middle of its coarsest one otherwise),
@@ -3077,6 +3264,7 @@ fn sample_range(
     let picked: Vec<&(String, bool)> = (0..n.min(SAMPLE_FILES)).filter_map(|i| newest.get(i * n / n.min(SAMPLE_FILES))).copied().collect();
     let mut values = Vec::new();
     for (href, public_s3) in picked {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let fetch_href = crate::service_logins::fetch_url(anonymous || *public_s3, href);
         let info = values_header(&fetch_href, &uncancelled())?;
         let l = &info.layout;
@@ -3114,6 +3302,38 @@ enum Sample {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use rustgis_data::raster::GeoTransform;
+
+    /// Once the run is cancelled, no header or window is asked for: a step may read several.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn no_read_is_asked_for_once_the_run_is_cancelled() {
+        use super::{Miss, SliceReads as _, Waiting, uncancelled};
+        let _cancelled = rustgis_data::progress::also_stop_when(std::sync::Arc::new(true.into()));
+        let said = rustgis_data::progress::check().unwrap_err().to_string();
+        let stop = uncancelled();
+        let Err(Miss::Failed(e)) = (Waiting { stop: &stop }).header("https://headers.invalid/a.tif", true) else { panic!("read") };
+        // Not a wait given up, which names the file it asked for.
+        assert_eq!(e, said);
+    }
+
+    /// Nor is a bucket probed again, or another one, for a run cancelled during a probe.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn no_bucket_is_probed_once_the_run_is_cancelled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let _run = rustgis_data::progress::also_stop_when(cancel.clone());
+        let probes = AtomicUsize::new(0);
+        let region_of = super::region_finder(None, |_| {
+            probes.fetch_add(1, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
+            Err("no answer".into())
+        });
+        for bucket in ["one", "two"] {
+            assert!(region_of(&format!("s3://{bucket}/a.tif")).is_err());
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+    }
 
     /// Only the Planetary Computer's own Azure files are signed, so only its cubes and trends are refused for it (#3752).
     #[cfg(not(target_arch = "wasm32"))]
@@ -3251,6 +3471,19 @@ mod tests {
         s3::disconnect(bucket);
         assert_eq!(region, Ok(Some("af-south-1".to_string())));
         assert_eq!(*signed.lock().unwrap(), [false, false]);
+    }
+
+    /// A public date whose file another date reads with a login is read as that one is, by the
+    /// address its login is bound to; the others stay public.
+    #[test]
+    fn a_file_shared_with_a_private_date_is_read_with_its_login() {
+        let (file, own) = ("https://b.s3.amazonaws.com/a.tif", "https://b.s3.amazonaws.com/b.tif");
+        let bound = rustgis_data::login_address::bind("0123456789abcdef", "https://b.s3.amazonaws.com", file).unwrap();
+        let mut by_day = [(1, (bound.clone(), false)), (2, (file.to_string(), true)), (3, (own.to_string(), true))].into();
+        let mut nodata = [(file.to_string(), vec![255.0])].into();
+        super::read_shared_files_one_way(&mut by_day, &mut nodata, &mut [].into());
+        assert_eq!(nodata.get(&bound), Some(&vec![255.0]), "what the public date's item said of the file");
+        assert_eq!(by_day.into_values().collect::<Vec<_>>(), [(bound.clone(), false), (bound, false), (own.to_string(), true)]);
     }
 
     /// A connection given a public bucket doesn't sign `stac.addCube` or `StacCube` file reads for
@@ -3406,9 +3639,8 @@ mod tests {
         assert!(!add_cube_reads.is_empty(), "stac.addCube must read bucket files during sample/probe");
         assert!(add_cube_reads.iter().all(|(_, signed)| !*signed), "addCube reads must be unsigned: {add_cube_reads:?}");
 
-        // A tile mixing a public `s3://` date with a non-public HTTPS date is refused unless the
-        // cube is explicitly read anonymously, so private credentials are never silently dropped
-        // and no duplicate overlapping tile layers are created.
+        // A tile mixing a public `s3://` date with a non-public HTTPS date is one layer reading each
+        // as it is (#5922), or anonymous throughout when the cube is asked for so.
         let mixed_body = serde_json::json!({
             "type": "FeatureCollection",
             "features": [
@@ -3452,7 +3684,7 @@ mod tests {
             })
             .unwrap();
         let mut mixed_session = crate::Session::new(crate::Project::default());
-        let mixed_err = mixed_session
+        let mixed = mixed_session
             .run(
                 "stac.addCube",
                 &serde_json::json!({
@@ -3464,8 +3696,30 @@ mod tests {
                     "end": "2024-06-03"
                 }),
             )
-            .unwrap_err();
-        assert!(mixed_err.contains("mixes public s3://"), "{mixed_err}");
+            .unwrap();
+        assert_eq!(mixed["layers"], 1, "{mixed}");
+        let text = serde_json::to_string(&mixed_session.project).unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["requires"].as_array().unwrap().contains(&"tile-public-dates".into())
+        );
+        let mut again = crate::Session::new(crate::Project::default());
+        again.run("project.openText", &serde_json::json!({"text": text})).unwrap();
+        for s in [&mut mixed_session, &mut again] {
+            for (date, file, signed) in [("2024-06-01", "/pub.tif", false), ("2024-06-02", "/priv.tif", true)] {
+                s.run("time.set", &serde_json::json!({"date": date})).unwrap();
+                let tile = &s.map().tiles[0];
+                assert!(!tile.anonymous && tile.url.contains(file), "{date}: {}", tile.url);
+                let prepared = s3::prepare(&crate::render::tile_spec(tile).url).unwrap();
+                assert_eq!((prepared.signed, prepared.anonymous), (signed, !signed), "{file}");
+                super::values_header(&crate::render::tile_spec(tile).url, &super::uncancelled()).unwrap();
+            }
+        }
+        // Each date's file was read, as it is.
+        let reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
+        for (file, signed) in [("/pub.tif", false), ("/priv.tif", true)] {
+            let of: Vec<bool> = reads.iter().filter(|(u, _)| u.contains(file)).map(|(_, s)| *s).collect();
+            assert!(!of.is_empty() && of.iter().all(|s| *s == signed), "{file}: {reads:?}");
+        }
         let mixed_anon = mixed_session
             .run(
                 "stac.addCube",
@@ -3483,6 +3737,9 @@ mod tests {
         mixed_server.join().unwrap();
         assert_eq!(mixed_anon["layers"], 1, "{mixed_anon}");
         assert!(mixed_session.map().tiles[0].anonymous);
+        // (The public date's file was read above, as this cube reads it.)
+        mixed_session.run("time.set", &serde_json::json!({"date": "2024-06-02"})).unwrap();
+        super::values_header(&crate::render::tile_spec(&mixed_session.map().tiles[0]).url, &super::uncancelled()).unwrap();
         let mixed_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
         assert!(!mixed_reads.is_empty());
         assert!(mixed_reads.iter().all(|(_, signed)| !*signed), "anonymous mixed cube reads must be unsigned: {mixed_reads:?}");

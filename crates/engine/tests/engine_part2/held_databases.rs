@@ -143,7 +143,9 @@ fn postgis_time_zone_live() {
     copy.attrs[key] = rustgis_data::Value::Int(9);
     copy.attrs[short] = rustgis_data::Value::parse("2026-01-05T08:00:00", rustgis_data::FieldType::DateTime);
     s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(copy);
+    let mark = s.notice_mark();
     s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")), "{:?}", texts(&s, mark));
     assert_eq!(ds(&s).value(row, short).to_string(), "2026-01-05T20:30:01Z");
     assert_eq!(ds(&s).value(ds(&s).features.len() - 1, short).to_string(), "2026-01-05T14:00:00Z");
     assert!(ds(&s).features.iter().any(|f| f.id == 9));
@@ -410,7 +412,8 @@ fn a_geopackage_layer_held_in_a_third_system_saves_twice_in_place() {
         if let Some(g) = l.gpkg.as_mut() {
             g.versions = rustgis_map::source::versions_of(l.dataset.features.rows(), &g.versions, &Default::default());
         }
-        let Some(Geometry::Point(c)) = l.dataset.features.geometry(0) else { panic!() };
+        let Some(shape) = l.dataset.features.geometry(0) else { panic!() };
+        let Geometry::Point(c) = &*shape else { panic!() };
         *c
     };
     let blob = || -> Vec<u8> {
@@ -642,7 +645,8 @@ fn postgis_add_layer_says_what_opening_lost_live() {
             // The table's SRID gives no vertical system.
             let block = (name == "Heights").then(rustgis_data::crs_block::CrsBlock::unknown);
             assert_eq!(layer.dataset.crs_block, block, "{command} {name}");
-            let heights: Vec<_> = layer.dataset.features.rows().map(|row| row.zm().and_then(|zm| zm.z()).map(<[f64]>::to_vec)).collect();
+            let heights: Vec<_> =
+                layer.dataset.features.rows().map(|row| row.zm().as_deref().and_then(|zm| zm.z()).map(<[f64]>::to_vec)).collect();
             assert!(heights.iter().skip(1).all(Option::is_none), "{command} {name}: {heights:?}");
             assert_eq!(heights.first().cloned().flatten(), (name == "Heights").then(|| vec![7.0]), "{command} {name}");
         }
@@ -698,6 +702,575 @@ fn postgis_heights_kept_and_loaded_again_live() {
         .unwrap();
     s.run("pg.discardEdits", &json!({"layer": "Again"})).unwrap();
     assert_eq!(block(&s), Some(CrsBlock::unknown()));
+}
+
+/// Adding a table says the codes for missing values its numbers hold, and nothing for ordinary ones.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_add_layer_says_missing_codes_live() {
+    /// Drops the test's tables, however the test ends.
+    struct Cleanup(String, String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(mut c) = postgres::Client::connect(&self.0, postgres::NoTls) {
+                let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS public.{0}; DROP TABLE IF EXISTS public.{0}_clean", self.1));
+            }
+        }
+    }
+    let Some(url) = test_postgis_url() else { return };
+    let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let table = format!("rustgis_codes_test_{}", std::process::id());
+    let _cleanup = Cleanup(url.clone(), table.clone());
+    for (name, v) in [(table.clone(), "-99997"), (format!("{table}_clean"), "5")] {
+        db.batch_execute(&format!(
+            "CREATE TABLE public.{name} (id int PRIMARY KEY, v int, geom geometry(Point, 4326));
+             INSERT INTO public.{name} SELECT n, CASE WHEN n < 4 THEN {v} ELSE 7 END, ST_SetSRID(ST_MakePoint(n, n), 4326)
+             FROM generate_series(1, 4) n;"
+        ))
+        .unwrap();
+    }
+    let said = |name: &str| {
+        let mut s = crate::common::new_session(Project::default());
+        s.run("pg.connect", &json!({"connection": url})).unwrap();
+        let mark = s.notice_mark();
+        s.run("pg.addLayer", &json!({"table": format!("public.{name}"), "name": "T"})).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.text.contains("missing values")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    let lossy = said(&table);
+    assert_eq!(lossy.len(), 1, "{lossy:?}");
+    assert!(lossy[0].starts_with("T: ") && lossy[0].contains("-99997 in 'v' (3 rows)"), "{lossy:?}");
+    let clean = said(&format!("{table}_clean"));
+    assert!(clean.is_empty(), "{clean:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_postgis_readback(case: &str, trigger: Option<&str>, expected: (f64, f64, &str)) {
+    let Some(mut live) = ExportDb::open(&[case]) else { return };
+    let table = format!("public.{}", live.tables[0]);
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, name text, geom geometry(Point, 3826));
+             INSERT INTO {table} VALUES (1, 'seed', ST_SetSRID(ST_MakePoint(305990, 2769990), 3826))"
+        ))
+        .unwrap();
+    if let Some(body) = trigger {
+        live.db
+            .batch_execute(&format!(
+                "CREATE FUNCTION pg_temp.adjust() RETURNS trigger LANGUAGE plpgsql AS $$
+                   BEGIN {body}; RETURN NEW; END $$;
+                 CREATE TRIGGER adjust BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.adjust()"
+            ))
+            .unwrap();
+    }
+    let mut s = live.session();
+    let layer = json!({"layer": "T"});
+    s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    if expected.2 == "seed" {
+        s.run("edit.vertex", &json!({"layer":"T", "row":0, "index":0, "action":"move", "x":306000.4, "y":2770000.6})).unwrap();
+    } else {
+        s.run("edit.setValue", &json!({"layer":"T", "row":0, "field":"name", "value":"Maple"})).unwrap();
+    }
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 1);
+    let mark = s.notice_mark();
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["updated"], 1);
+    let sql = format!("SELECT ST_X(geom), ST_Y(geom), name, xmin::text::int8 FROM {table} WHERE id = 1");
+    let stored = live.db.query_one(sql.as_str(), &[]).unwrap();
+    let actual = (stored.get::<_, f64>(0), stored.get::<_, f64>(1), stored.get::<_, &str>(2));
+    assert_eq!(actual, expected);
+    let check = |s: &mut Session| {
+        let l = s.map().layers.iter().find(|l| l.name == "T").unwrap();
+        let ds = &l.dataset;
+        assert_eq!(ds.coord_crs().epsg(), 3826);
+        let rustgis_data::Geometry::Point(p) = *ds.features.geometry(0).unwrap() else { panic!() };
+        let name = ds.value(0, ds.field_index("name").unwrap()).as_str().unwrap();
+        assert_eq!((p.x, p.y, name), actual);
+        assert_eq!(l.postgis.as_ref().unwrap().versions.get(1).unwrap().version, stored.get::<_, i64>(3));
+        assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+    };
+    check(&mut s);
+    let notices = s.notices_since(mark);
+    let changed: Vec<_> = notices.iter().filter(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")).collect();
+    assert_eq!(changed.len(), usize::from(trigger.is_some()), "{notices:?}");
+    if let Some(n) = changed.first() {
+        assert!(n.text.contains("1 feature") && n.text.contains(&live.tables[0]), "{n:?}");
+    }
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["saved"], false);
+    s.run("pg.discardEdits", &layer).unwrap();
+    check(&mut s);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_snapped_point_live() {
+    check_postgis_readback("xy_snap", Some("NEW.geom := ST_SnapToGrid(NEW.geom, 1)"), (306000.0, 2770001.0, "seed"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_plain_point_live() {
+    check_postgis_readback("xy_plain", None, (306000.4, 2770000.6, "seed"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_normalized_text_live() {
+    check_postgis_readback("attr_upper", Some("NEW.name := upper(NEW.name)"), (305990.0, 2769990.0, "MAPLE"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_plain_text_live() {
+    check_postgis_readback("attr_plain", None, (305990.0, 2769990.0, "Maple"));
+}
+
+/// RETURNING sees the BEFORE trigger's value, while a subsequent AFTER trigger sets the final
+/// stored moment. Covers an unzoned timestamp changed by BEFORE+AFTER, an unzoned timestamp
+/// restored by AFTER to the submitted UTC instant, and a BEFORE-only shift on an unzoned timestamp.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_final_moment_live() {
+    let Some(mut live) = ExportDb::open(&["final_moment"]) else { return };
+    let table = format!("public.{}", live.tables[0]);
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, seen timestamptz, geom geometry(Point, 3826)); \
+             INSERT INTO {table} VALUES (1, '2026-01-01T00:00:00Z', ST_SetSRID(ST_MakePoint(305990, 2769990), 3826)); \
+             CREATE FUNCTION pg_temp.before_moment() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF pg_trigger_depth() = 1 THEN NEW.seen := NEW.seen + interval '1 hour'; END IF; RETURN NEW; END $$; \
+             CREATE FUNCTION pg_temp.after_moment() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF pg_trigger_depth() = 1 THEN UPDATE {table} SET seen = '2026-01-02T00:00:00Z' WHERE id = NEW.id; END IF; RETURN NULL; END $$; \
+             CREATE TRIGGER before_moment BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.before_moment(); \
+             CREATE TRIGGER after_moment AFTER UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.after_moment();"
+        ))
+        .unwrap();
+    let mut s = live.session();
+    let result = s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+    let id = result["layers"][0].as_u64().unwrap() as u32;
+    let layer = json!({"layer": "T"});
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+
+    // Unzoned 2026-01-03T00:00:00 -> RETURNING has +1h, AFTER replaces with 2026-01-02T00:00:00Z.
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-01-03T00:00:00"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let table_time = |db: &mut postgres::Client| -> String {
+        db.query_one(format!("SELECT to_char(seen AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM {table}").as_str(), &[])
+            .unwrap()
+            .get(0)
+    };
+    let stored = table_time(&mut live.db);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    assert_eq!(stored, "2026-01-02T00:00:00Z");
+    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), stored);
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")),
+        "{:?}",
+        s.notices_since(mark)
+    );
+
+    // Unzoned 2026-01-02T00:00:00 -> RETURNING has +1h, AFTER restores the submitted UTC instant.
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-01-02T00:00:00"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let stored = table_time(&mut live.db);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    assert_eq!(stored, "2026-01-02T00:00:00Z");
+    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), stored);
+    assert!(s.notices_since(mark).iter().all(|n| !n.loss().is_some_and(|c| c.spec().id == "changed.database")));
+
+    // Drop AFTER trigger: BEFORE trigger adds +1h to an unzoned timestamp and must report changed.database.
+    live.db.batch_execute(&format!("DROP TRIGGER after_moment ON {table}")).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-01-04T00:00:00"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let stored = table_time(&mut live.db);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    assert_eq!(stored, "2026-01-04T01:00:00Z");
+    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), stored);
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")),
+        "{:?}",
+        s.notices_since(mark)
+    );
+
+    // Drop BEFORE trigger: an offset-valued timestamp stored as the same UTC instant must update
+    // the layer to UTC without emitting a false changed.database notice (the offset notice covers it).
+    live.db.batch_execute(&format!("DROP TRIGGER before_moment ON {table}")).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-01-05T10:00:00+02:00"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let stored = table_time(&mut live.db);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    assert_eq!(stored, "2026-01-05T08:00:00Z");
+    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), stored);
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+    assert!(
+        s.notices_since(mark).iter().all(|n| !n.loss().is_some_and(|c| c.spec().id == "changed.database")),
+        "{:?}",
+        s.notices_since(mark)
+    );
+}
+
+/// Edge cases for PostGIS save readback: attribute-only insert into a nullable geometry column
+/// (plus later drawing a shape onto it), unchanged float8 NaN attribute, and attribute-only update
+/// keeping table Z/M.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_edge_cases_live() {
+    let Some(mut live) = ExportDb::open(&["readback_edges"]) else { return };
+    let table = format!("public.{}", live.tables[0]);
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} ( \
+                 id int PRIMARY KEY, \
+                 name text DEFAULT 'from_db', \
+                 score float8, \
+                 geom geometry(PointZ, 3826) \
+             ); \
+             INSERT INTO {table} VALUES (1, 'seed', 'NaN'::float8, ST_SetSRID(ST_MakePoint(305990, 2769990, 42), 3826));"
+        ))
+        .unwrap();
+    let mut s = live.session();
+    let result = s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+    let id = result["layers"][0].as_u64().unwrap() as u32;
+    let layer = json!({"layer": "T"});
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+
+    // 1. Attribute-only update with unchanged NaN score and stripped local Z: table Z is kept
+    //    (zm_kept notice), and neither NaN nor table Z produces a false changed.database notice.
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let geom = l.dataset.features.geometry(0).unwrap().into_owned();
+        l.dataset.features.set_shape(0, Some(rustgis_data::Shape::flat(geom)), &mut rustgis_data::ZmDrops::default());
+    }
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "oak"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().all(|n| !n.loss().is_some_and(|c| c.spec().id == "changed.database")), "{notices:?}");
+    assert!(notices.iter().any(|n| n.text.contains("without heights or measures") && n.text.contains("were kept")), "{notices:?}");
+
+    // 2. Attribute-only insert (geometry: None) into a nullable geometry column succeeds and reads
+    //    back database defaults; drawing a shape on that NULL-geometry row later saves cleanly too.
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let fields = l.dataset.fields.clone();
+        let mut attrs = vec![rustgis_data::Value::Null; fields.len()];
+        attrs[fields.iter().position(|f| f.name == "id").unwrap()] = rustgis_data::Value::Int(2);
+        l.dataset.features.push_row(rustgis_data::Feature::new(2, None, attrs));
+    }
+    let mark = s.notice_mark();
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["inserted"], 1);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    let row2 = ds.features.iter().position(|f| f.id == 2).unwrap();
+    assert!(ds.features.geometry(row2).is_none());
+    assert_eq!(ds.value(row2, ds.field_index("name").unwrap()).as_str(), Some("from_db"));
+    assert!(s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")));
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let pt = rustgis_data::Geometry::Point(rustgis_geom::Coord::new(305995.0, 2769995.0));
+        let zm = rustgis_data::Zm::new(Some(vec![10.0]), None).unwrap();
+        let shape = rustgis_data::Shape::with_zm(pt, zm).unwrap();
+        l.dataset.features.set_shape(row2, Some(shape), &mut rustgis_data::ZmDrops::default());
+    }
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["updated"], 1);
+    let stored: String = live.db.query_one(format!("SELECT ST_AsText(geom) FROM {table} WHERE id = 2").as_str(), &[]).unwrap().get(0);
+    assert_eq!(stored, "POINT Z (305995 2769995 10)");
+    let ds = &s.map().layer(id).unwrap().dataset;
+    let rustgis_data::Geometry::Point(p2) = *ds.features.geometry(row2).unwrap() else { panic!() };
+    assert_eq!((p2.x, p2.y), (305995.0, 2769995.0));
+    assert_eq!(ds.features.row(row2).unwrap().zm().as_deref().and_then(|z| z.z()), Some([10.0].as_slice()));
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+}
+
+/// A deferred constraint trigger writes the saved rows as the save commits, with the version the
+/// save gave them: the layer takes what it stored, a later edit of another field doesn't write the
+/// old value over it, and a row it deleted is said and conflicts. Without one nothing is said.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_deferred_trigger_live() {
+    let Some(mut live) = ExportDb::open(&["deferred"]) else { return };
+    let table = format!("public.{}", live.tables[0]);
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, name text, n int, geom geometry(Point, 3826)); \
+             INSERT INTO {table} SELECT i, 'seed', i, ST_SetSRID(ST_MakePoint(305990 + i, 2769990), 3826) FROM generate_series(1, 3) i;"
+        ))
+        .unwrap();
+    let mut s = live.session();
+    let result = s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+    let id = result["layers"][0].as_u64().unwrap() as u32;
+    let layer = json!({"layer": "T"});
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    let set = |s: &mut Session, row: usize, field: &str, value: serde_json::Value| {
+        s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": field, "value": value})).unwrap();
+    };
+    let changed = |s: &Session, mark| {
+        let notices = s.notices_since(mark);
+        notices.iter().filter(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+
+    // Nothing runs at commit: nothing is said.
+    set(&mut s, 0, "name", json!("plain"));
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    assert!(changed(&s, mark).is_empty(), "{:?}", s.notices_since(mark));
+
+    live.db
+        .batch_execute(&format!(
+            "CREATE FUNCTION pg_temp.at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.name = 'gone' THEN DELETE FROM {table} WHERE id = NEW.id; \
+               ELSIF NEW.name <> upper(NEW.name) THEN \
+                 UPDATE {table} SET name = upper(name), geom = ST_Translate(geom, 0, 10) WHERE id = NEW.id; \
+               END IF; RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER at_commit AFTER INSERT OR UPDATE ON {table} \
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.at_commit();"
+        ))
+        .unwrap();
+    let stored = |db: &mut postgres::Client, key: i32| {
+        let r = db.query_one(format!("SELECT name, n, ST_Y(geom), xmin::text::int8 FROM {table} WHERE id = $1").as_str(), &[&key]).unwrap();
+        (r.get::<_, String>(0), r.get::<_, i32>(1), r.get::<_, f64>(2), r.get::<_, i64>(3))
+    };
+    let held = |s: &Session, key: u64| {
+        let l = s.map().layer(id).unwrap();
+        let ds = &l.dataset;
+        let row = ds.features.iter().position(|f| f.id == key).unwrap();
+        let rustgis_data::Geometry::Point(p) = *ds.features.geometry(row).unwrap() else { panic!() };
+        let name = ds.value(row, ds.field_index("name").unwrap()).as_str().unwrap().to_string();
+        let n = ds.value(row, ds.field_index("n").unwrap()).as_f64().unwrap() as i32;
+        (name, n, p.y, l.postgis.as_ref().unwrap().versions.get(key).unwrap().version)
+    };
+
+    // An updated and an inserted row, both written again at commit.
+    set(&mut s, 0, "name", json!("oak"));
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let mut attrs = vec![rustgis_data::Value::Null; l.dataset.fields.len()];
+        attrs[l.dataset.field_index("id").unwrap()] = rustgis_data::Value::Int(9);
+        attrs[l.dataset.field_index("name").unwrap()] = rustgis_data::Value::Text("elm".into());
+        attrs[l.dataset.field_index("n").unwrap()] = rustgis_data::Value::Int(9);
+        let at = rustgis_data::Geometry::Point(rustgis_geom::Coord::new(306000.0, 2770000.0));
+        l.dataset.features.push_row(rustgis_data::Feature::new(9, Some(at), attrs));
+    }
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    for (key, name, y) in [(1, "OAK", 2770000.0), (9, "ELM", 2770010.0)] {
+        let now = stored(&mut live.db, key);
+        assert_eq!((now.0.as_str(), now.2), (name, y));
+        assert_eq!(held(&s, key as u64), now);
+    }
+    let said = changed(&s, mark);
+    assert!(said.len() == 1 && said[0].contains("2 feature(s)"), "{said:?}");
+    let pending = s.run("pg.pendingEdits", &layer).unwrap();
+    assert_eq!((&pending["updates"], &pending["inserts"]), (&json!(0), &json!(0)));
+
+    // The next edit writes only its own field.
+    set(&mut s, 0, "n", json!(50));
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let now = stored(&mut live.db, 1);
+    assert_eq!((now.0.as_str(), now.1, now.2), ("OAK", 50, 2770000.0));
+    assert_eq!(held(&s, 1), now);
+    assert!(changed(&s, mark).is_empty(), "{:?}", s.notices_since(mark));
+
+    // Deleted at commit: said, and a later edit of it is a conflict.
+    set(&mut s, 1, "name", json!("gone"));
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let said = changed(&s, mark);
+    assert!(said.len() == 1 && said[0].contains("1 saved feature(s) couldn't be read back"), "{said:?}");
+    set(&mut s, 1, "n", json!(7));
+    let refused = s.run("pg.saveEdits", &layer).unwrap_err().to_string();
+    assert!(refused.contains("row 2 was deleted"), "{refused}");
+
+    // Changed at commit to a polygon, which the layer of points doesn't read back: said, and never written over.
+    live.db
+        .batch_execute(&format!(
+            "ALTER TABLE {table} ALTER COLUMN geom TYPE geometry(Geometry, 3826); \
+             CREATE OR REPLACE FUNCTION pg_temp.at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.name = 'curve' THEN UPDATE {table} SET name = 'at commit', \
+                 geom = ST_Buffer(geom, 5) WHERE id = NEW.id; \
+               END IF; RETURN NULL; END $$;"
+        ))
+        .unwrap();
+    // (Changing the column's type wrote every row again.)
+    s.run("pg.discardEdits", &layer).unwrap();
+    let row = s.map().layer(id).unwrap().dataset.features.iter().position(|f| f.id == 3).unwrap();
+    set(&mut s, row, "name", json!("curve"));
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let said = changed(&s, mark);
+    assert!(said.len() == 1 && said[0].contains("couldn't be read back"), "{said:?}");
+    set(&mut s, row, "n", json!(8));
+    let refused = s.run("pg.saveEdits", &layer).unwrap_err().to_string();
+    assert!(refused.contains("row 3 was changed"), "{refused}");
+    let name: String = live.db.query_one(format!("SELECT name FROM {table} WHERE id = 3").as_str(), &[]).unwrap().get(0);
+    assert_eq!(name, "at commit");
+}
+
+/// A key that a table inheriting from the layer's holds too rolls the save back, whether the layer
+/// would show that row or not. One that gets there as the save commits is said, and a later edit of
+/// it isn't written over either row.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_twice_the_key_live() {
+    // (The child first, to be dropped first.)
+    let Some(mut live) = ExportDb::open(&["key_child", "key_parent"]) else { return };
+    let (child, table) = (format!("public.{}", live.tables[0]), format!("public.{}", live.tables[1]));
+    // When the child's row gets there: with the layer's own, so at the same version (an empty shape,
+    // which the layer leaves out), as the row is written, or as the save commits.
+    for when_made in ["before", "written", "commit"] {
+        let at_commit = when_made == "commit";
+        let (kind, when) = if at_commit { ("CONSTRAINT", "DEFERRABLE INITIALLY DEFERRED") } else { ("", "") };
+        let word = if when_made == "before" { "never" } else { "oak" };
+        let empty = "ST_GeomFromText('POINT EMPTY', 4326)";
+        let first = if when_made == "before" { format!("INSERT INTO {child} VALUES (1, 'child', {empty});") } else { String::new() };
+        live.db
+            .batch_execute(&format!(
+                "DROP TABLE IF EXISTS {child}; DROP TABLE IF EXISTS {table}; \
+                 CREATE TABLE {table} (id int PRIMARY KEY, name text, geom geometry(Geometry, 4326)); \
+                 INSERT INTO {table} VALUES (1, 'seed', ST_SetSRID(ST_MakePoint(1, 1), 4326)); \
+                 CREATE TABLE {child} () INHERITS ({table}); {first} \
+                 CREATE OR REPLACE FUNCTION pg_temp.copied() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                   IF NEW.name = '{word}' THEN INSERT INTO {child} VALUES (NEW.id, 'child', NEW.geom); END IF; RETURN NULL; END $$; \
+                 CREATE {kind} TRIGGER copied AFTER UPDATE ON {table} {when} FOR EACH ROW EXECUTE FUNCTION pg_temp.copied();"
+            ))
+            .unwrap();
+        let mut s = live.session();
+        s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        let set = |s: &mut Session, name: &str| {
+            s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": name})).unwrap();
+        };
+        set(&mut s, "oak");
+        let mark = s.notice_mark();
+        let saved = s.run("pg.saveEdits", &json!({"layer": "T"}));
+        let mut names = || -> Vec<String> {
+            live.db.query(format!("SELECT name FROM {table} ORDER BY 1").as_str(), &[]).unwrap().iter().map(|r| r.get(0)).collect()
+        };
+        if !at_commit {
+            let refused = saved.unwrap_err().to_string();
+            assert!(refused.contains("more than one row has the key 1") && refused.contains("Nothing was saved"), "{when_made}: {refused}");
+            assert_eq!(names(), if when_made == "before" { vec!["child", "seed"] } else { vec!["seed"] });
+            continue;
+        }
+        saved.unwrap();
+        let notices = s.notices_since(mark);
+        assert_eq!(notices.iter().filter(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")).count(), 1, "{notices:?}");
+        set(&mut s, "elm");
+        let refused = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap_err().to_string();
+        assert!(refused.contains("row 1 was changed"), "{refused}");
+        assert_eq!(names(), ["child", "oak"]);
+    }
+}
+
+/// A new row's key given to a second row as it is written, and a key to delete that two rows have,
+/// roll the save back too, though a trigger keeps another row so that as many go as were asked.
+/// (Both of the second rows have an empty shape, which the layer leaves out.)
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_twice_the_key_inserted_or_deleted_live() {
+    let Some(mut live) = ExportDb::open(&["twice_child", "twice_parent"]) else { return };
+    let (child, table) = (format!("public.{}", live.tables[0]), format!("public.{}", live.tables[1]));
+    let empty = "ST_GeomFromText('POINT EMPTY', 4326)";
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id serial PRIMARY KEY, name text, geom geometry(Geometry, 4326)); \
+             INSERT INTO {table} (name, geom) SELECT 'seed', ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(1, 2) i; \
+             CREATE TABLE {child} () INHERITS ({table}); INSERT INTO {child} VALUES (1, 'child', {empty}); \
+             CREATE FUNCTION pg_temp.copied() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               INSERT INTO {child} VALUES (NEW.id, 'child', {empty}); RETURN NULL; END $$; \
+             CREATE TRIGGER copied AFTER INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.copied(); \
+             CREATE FUNCTION pg_temp.keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF OLD.id = 2 THEN RETURN NULL; END IF; RETURN OLD; END $$; \
+             CREATE TRIGGER keep BEFORE DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.keep();"
+        ))
+        .unwrap();
+    let rows = |live: &mut ExportDb| -> i64 { live.db.query_one(format!("SELECT count(*) FROM {table}").as_str(), &[]).unwrap().get(0) };
+    let edits = [
+        (
+            "edit.addFeature",
+            json!({"layer": "T", "geometry": {"type": "Point", "coordinates": [5.0, 5.0]}}),
+            "more than one row has the key 3",
+        ),
+        ("edit.delete", json!({}), "more than one row has the key 1"),
+    ];
+    for (command, args, why) in edits {
+        let mut s = live.session();
+        s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        s.run("select.byAttributes", &json!({"layer": "T", "where": "name = 'seed'"})).unwrap();
+        s.run(command, &args).unwrap();
+        let refused = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap_err().to_string();
+        assert!(refused.contains(why) && refused.contains("Nothing was saved"), "{refused}");
+        assert_eq!(rows(&mut live), 3, "{command}");
+    }
+}
+
+/// When the rows can't be checked after the commit, the save stands and says so, and none of them
+/// is written over later: what the trigger stored isn't known.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table and role creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_unchecked_after_commit_live() {
+    let Some(mut live) = ExportDb::open(&["unchecked", "unchecked_pid"]) else { return };
+    let (table, pids) = (format!("public.{}", live.tables[0]), format!("public.{}", live.tables[1]));
+    let role = format!("{}_role", live.tables[0]);
+    // At commit the trigger leaves the connection as a role that can't read the table.
+    live.db
+        .batch_execute(&format!(
+            "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} NOLOGIN; GRANT {role} TO CURRENT_USER; CREATE TABLE {pids} (pid int); \
+             CREATE TABLE {table} (id int PRIMARY KEY, name text, n int, geom geometry(Point, 4326)); \
+             INSERT INTO {table} SELECT i, 'seed', i, ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(1, 2) i; \
+             CREATE FUNCTION pg_temp.at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.name <> upper(NEW.name) THEN UPDATE {table} SET name = upper(name) WHERE id = NEW.id; \
+                 INSERT INTO {pids} VALUES (pg_backend_pid()); PERFORM set_config('role', '{role}', false); \
+               END IF; RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER at_commit AFTER UPDATE ON {table} \
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.at_commit();"
+        ))
+        .unwrap();
+    // A connection of its own: sessions of one address share theirs, and this one's changes role and
+    // is ended.
+    let more = if !live.url.contains("://") {
+        ' '
+    } else if live.url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    live.url.push_str(&format!("{more}application_name={role}"));
+    let mut s = live.session();
+    s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "oak"})).unwrap();
+    let mark = s.notice_mark();
+    let saved = s.run("pg.saveEdits", &json!({"layer": "T"}));
+    let ended = live.db.batch_execute(&format!("SELECT pg_terminate_backend(pid) FROM {pids}; DROP ROLE {role};"));
+    assert_eq!(saved.unwrap()["saved"], json!(true));
+    ended.unwrap();
+    let notices = s.notices_since(mark);
+    let said: Vec<_> = notices.iter().filter(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")).collect();
+    assert!(said.len() == 1 && said[0].text.contains("1 feature(s) couldn't be checked"), "{notices:?}");
+
+    // The layer holds `oak` and the table `OAK`: another field's edit doesn't write over it.
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "n", "value": 5})).unwrap();
+    let refused = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap_err().to_string();
+    assert!(refused.contains("row 1 was changed"), "{refused}");
+    let row = live.db.query_one(format!("SELECT name, n FROM {table} WHERE id = 1").as_str(), &[]).unwrap();
+    assert_eq!((row.get::<_, String>(0).as_str(), row.get::<_, i32>(1)), ("OAK", 1));
 }
 
 /// A layer `name` of `rows` squares, each with a text value for `field`, added to `s`.
@@ -890,7 +1463,7 @@ fn postgis_export_layer_filters_and_guards_mid_flight_loads_live() {
     dataset.crs_block = rustgis_data::crs_block::CrsBlock::of_epsg(5709);
     let features = &mut dataset.features;
     for row in 0..features.len() {
-        let geometry = features.geometry(row).unwrap().clone();
+        let geometry = features.geometry(row).unwrap().into_owned();
         let zm = rustgis_data::Zm::new(Some(vec![5.0; geometry.coord_count()]), None).unwrap();
         let shape = rustgis_data::Shape::with_zm(geometry, zm).unwrap();
         features.set_shape(row, Some(shape), &mut rustgis_data::ZmDrops::default());

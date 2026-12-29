@@ -247,16 +247,6 @@ pub fn merge(geoms: &[Geometry]) -> Result<(Geometry, usize), (&'static str, Opt
     }
 }
 
-/// The parts of a multipart geometry as separate geometries.
-pub fn explode(g: &Geometry) -> Vec<Geometry> {
-    match g {
-        Geometry::MultiPoint(v) => v.iter().map(|c| Geometry::Point(*c)).collect(),
-        Geometry::Line(parts) => parts.iter().map(|p| Geometry::Line(vec![p.clone()])).collect(),
-        Geometry::Polygon(polys) => polys.iter().map(|p| Geometry::Polygon(vec![p.clone()])).collect(),
-        Geometry::Point(_) => vec![g.clone()],
-    }
-}
-
 /// Maximum Web Mercator bow (metres) tolerated on a longitude/latitude polygon edge before
 /// [`overlaps`] and [`gaps`] split it: well under [`SLIVER_WIDTH_M`] so long or steep sloping edges
 /// with differing vertex densities stay within a sliver's width of one another (#4503).
@@ -353,7 +343,8 @@ fn ring_needs_densify(r: &[Coord]) -> bool {
 }
 
 fn needs_densify(ds: &Dataset, row: usize) -> bool {
-    let Some(Geometry::Polygon(polys)) = ds.features.geometry(row) else { return false };
+    let Some(shape) = ds.features.geometry(row) else { return false };
+    let Geometry::Polygon(polys) = &*shape else { return false };
     polys.iter().flatten().any(|r| ring_needs_densify(r))
 }
 
@@ -376,7 +367,8 @@ fn densified_ring(r: &[Coord], budget: &mut SplitBudget) -> geo::LineString<f64>
 }
 
 fn densified_multipolygon_budget(ds: &Dataset, row: usize, budget: &mut SplitBudget) -> Option<geo::MultiPolygon<f64>> {
-    let Geometry::Polygon(polys) = ds.features.geometry(row)? else { return None };
+    let g = ds.features.geometry(row)?;
+    let Geometry::Polygon(polys) = &*g else { return None };
     let mp = geo::MultiPolygon::new(
         polys
             .iter()
@@ -394,7 +386,7 @@ fn densified_multipolygon_budget(ds: &Dataset, row: usize, budget: &mut SplitBud
 fn polygons(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>, geo::Rect<f64>)> {
     rows.iter()
         .filter_map(|r| {
-            let mp = ds.features.geometry(*r).and_then(to_multipolygon)?.orient(Direction::Default);
+            let mp = ds.features.geometry(*r).and_then(|g| to_multipolygon(&g))?.orient(Direction::Default);
             let bb = mp.bounding_rect()?;
             Some((*r, mp, bb))
         })
@@ -403,7 +395,7 @@ fn polygons(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>,
 
 /// The rows whose coordinates are all finite, which the overlay can take, and how many aren't.
 fn usable(ds: &Dataset, rows: &[usize]) -> (Vec<usize>, usize) {
-    let whole = |r: &usize| !ds.features.geometry(*r).is_some_and(polygon_not_finite);
+    let whole = |r: &usize| !ds.features.geometry(*r).is_some_and(|g| polygon_not_finite(&g));
     let usable: Vec<usize> = rows.iter().copied().filter(whole).collect();
     let skipped = rows.len().saturating_sub(usable.len());
     (usable, skipped)
@@ -569,7 +561,7 @@ fn gaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Checke
         let mp = if analysis && needs_densify(ds, r) {
             densified_multipolygon_budget(ds, r, &mut budget)
         } else {
-            ds.features.geometry(r).and_then(to_multipolygon).map(|m| m.orient(Direction::Default))
+            ds.features.geometry(r).and_then(|g| to_multipolygon(&g)).map(|m| m.orient(Direction::Default))
         };
         if !budget.complete {
             // Stop without running the union on partially densified polygons so un-split chords
@@ -677,7 +669,7 @@ pub fn self_intersections(ds: &Dataset, rows: &[usize]) -> Checked {
         }
         crate::control::reached(i);
         let Some(g) = ds.features.geometry(*r) else { continue };
-        let paths: Vec<(Vec<Coord>, bool)> = match g {
+        let paths: Vec<(Vec<Coord>, bool)> = match &*g {
             Geometry::Line(parts) => parts.iter().map(|p| (p.clone(), false)).collect(),
             Geometry::Polygon(polys) => polys.iter().flatten().map(|r| (r.clone(), true)).collect(),
             _ => Vec::new(),
@@ -723,7 +715,7 @@ pub fn self_intersections(ds: &Dataset, rows: &[usize]) -> Checked {
 pub fn dangles(ds: &Dataset, rows: &[usize], tol_m: f64) -> Checked {
     let lines: Vec<(usize, Vec<Vec<Coord>>)> = rows
         .iter()
-        .filter_map(|r| match ds.features.geometry(*r)? {
+        .filter_map(|r| match &*ds.features.geometry(*r)? {
             Geometry::Line(parts) => Some((*r, parts.iter().map(|p| p.iter().map(|c| to_plane(*c)).collect()).collect())),
             _ => None,
         })
@@ -1503,7 +1495,7 @@ pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
     // Geo can't orient a ring with a coordinate missing, so one with it can't be tested.
     let missing = |r: &usize| {
         let no_number = |c: &Coord| c.x.is_nan() || c.y.is_nan();
-        matches!(by.features.geometry(*r), Some(Geometry::Polygon(parts)) if parts.iter().flatten().flatten().any(no_number))
+        matches!(by.features.geometry(*r).as_deref(), Some(Geometry::Polygon(parts)) if parts.iter().flatten().flatten().any(no_number))
     };
     let whole: Vec<usize> = all.iter().copied().filter(|r| !missing(r)).collect();
     let polys = polygons(by, &whole);
@@ -1514,7 +1506,7 @@ pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
     let (mut holds_north, mut holds_south): (Holds, Holds) = (None, None);
     let with_skipped = |c: Checked, north: &Holds, south: &Holds| {
         let mut left_out: Vec<usize> = north.iter().chain(south).flat_map(|(_, rows)| rows.iter().copied()).collect();
-        let bad = |r: &usize| by.features.geometry(*r).is_some_and(polygon_not_finite);
+        let bad = |r: &usize| by.features.geometry(*r).is_some_and(|g| polygon_not_finite(&g));
         left_out.extend(all.iter().copied().filter(bad));
         left_out.sort_unstable();
         left_out.dedup();
@@ -1528,7 +1520,7 @@ pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
             return with_skipped(Checked::partial(out), &holds_north, &holds_south);
         }
         crate::control::reached(i);
-        let pts: Vec<Coord> = match ds.features.geometry(*r) {
+        let pts: Vec<Coord> = match ds.features.geometry(*r).as_deref() {
             Some(Geometry::Point(c)) => vec![*c],
             Some(Geometry::MultiPoint(v)) => v.clone(),
             _ => continue,
@@ -2164,7 +2156,6 @@ mod tests {
         // Merging two overlapping squares makes one polygon.
         let m = merge(&[square(0.0, 0.0, 1.0), square(0.5, 0.0, 1.0)]);
         assert!(matches!(&m, Ok((Geometry::Polygon(p), 0)) if p.len() == 1), "{m:?}");
-        assert_eq!(explode(&Geometry::MultiPoint(vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)])).len(), 2);
     }
 
     #[test]

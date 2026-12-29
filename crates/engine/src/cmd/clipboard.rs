@@ -72,8 +72,13 @@ pub fn commands() -> Vec<C> {
 /// The layer whose selection is copied: the active layer if it has one, else the first layer
 /// with selected features.
 fn source(s: &Session) -> Option<u32> {
+    source_from(s, s.active_layer)
+}
+
+/// The layer a copy or cut takes from with `active` as the active layer.
+pub(crate) fn source_from(s: &Session, active: Option<u32>) -> Option<u32> {
     let m = s.map();
-    s.active_layer
+    active
         .and_then(|id| m.layer(id))
         .filter(|l| !l.selection.is_empty())
         .or_else(|| m.layers.iter().find(|l| !l.selection.is_empty()))
@@ -116,7 +121,7 @@ fn copied_text(data: &Dataset) -> Result<(String, usize, usize), String> {
     }
     let (lonlat, unplaced) = data.in_lonlat_leaving_out()?;
     let changing = if data.polygon_on_left {
-        (0..lonlat.features.len()).filter_map(|i| lonlat.features.geometry(i)).map(side_changing_rings).sum()
+        (0..lonlat.features.len()).filter_map(|i| lonlat.features.geometry(i)).map(|g| side_changing_rings(&g)).sum()
     } else {
         0
     };
@@ -137,6 +142,7 @@ fn copy(s: &mut Session) -> CmdResult {
     data.crs = l.dataset.crs;
     // What the import lost, Define Projection can't recover in a layer pasted from it either.
     data.crs_incomplete = l.dataset.crs_incomplete;
+    data.zm_dropped = l.dataset.zm_dropped;
     // And the vertical system of its heights.
     data.crs_block = l.dataset.crs_block.clone();
     data.polygon_on_left = l.dataset.polygon_on_left;
@@ -248,6 +254,7 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
     // Into Web Mercator by way of longitude/latitude, where the latitudes it can't hold are found;
     // refused across the line between a local engineering drawing and the globe (#1971).
     let steps = super::clipboard_source::operations(from, own)?;
+    let heights = src.placed_in(own, super::clipboard_source::ellipsoidal(&l.dataset));
     let mut placed = Vec::with_capacity(src.features.len());
     // Converted vertex for vertex, so a copied feature keeps its heights and measures; one that
     // didn't would be counted and said.
@@ -260,7 +267,7 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
                 continue;
             };
             // Taken out, not copied: a row left out below has no shape to keep.
-            match shape.moved_by(|g| super::clipboard_source::place(g, &steps), &mut drops) {
+            match super::clipboard_source::placed(shape, &steps, &heights, &mut drops) {
                 Ok(shape) => {
                     src.features.set_shape(r, Some(shape), &mut drops);
                     placed.push(true);
@@ -475,6 +482,24 @@ fn copy_path(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy of a layer whose Z or M values were dropped when it was read keeps that mark, so its
+    /// export says so (#2008); a copy of a whole one has none.
+    #[test]
+    fn a_copy_keeps_the_mark_of_dropped_heights() {
+        for lost in [true, false] {
+            let mut s = Session::new(crate::sample::world_project());
+            let mut ds = Dataset::new("wells", GeometryType::Point, Vec::new());
+            ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+            ds.zm_dropped = lost;
+            let id = crate::cmd::layer::add_dataset(&mut s, ds);
+            s.run("select.rows", &json!({"layer": id, "rows": [0]})).unwrap();
+            s.run("edit.copy", &Value::Null).unwrap();
+            assert_eq!(s.clipboard.as_ref().map(|c| c.data.zm_dropped), Some(lost));
+            s.run("select.layerFromSelection", &json!({"layer": id})).unwrap();
+            assert_eq!(s.map().layers.iter().filter(|l| l.dataset.zm_dropped).count(), if lost { 2 } else { 0 });
+        }
+    }
 
     /// Copied features' text has their properties in the layer's fields' order, so what reads it
     /// (a paste as a new layer, GDAL) has them in that order (#4196).

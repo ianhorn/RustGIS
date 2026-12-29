@@ -361,7 +361,7 @@ pub mod sample_data {
         if built_in.is_empty() || sorted(names(&ds)) != sorted(built_in.clone()) {
             return Err("its fields aren't the built-in countries'".into());
         }
-        if !ds.features.rows().all(|f| matches!(f.geometry(), Some(Geometry::Polygon(_)))) {
+        if !ds.features.rows().all(|f| matches!(f.geometry().as_deref(), Some(Geometry::Polygon(_)))) {
             return Err("not every country is a polygon".into());
         }
         Ok(ds)
@@ -422,6 +422,7 @@ pub mod sample_data {
     }
 }
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 pub use block::{FlatWalls, flat_walls};
@@ -722,8 +723,8 @@ pub enum RenderOutput {
 
 /// Renders the map for the screen in the chosen backend. `Backend::Cpu` is exactly
 /// [`render`]; `Backend::Gpu` draws what it can as tessellated meshes and everything else
-/// (basemap, tiles, rasters, masked/blended/transparent layers) as CPU-rasterized images in
-/// the same z-order.
+/// (basemap, tiles, rasters, masked/transparent layers) as CPU-rasterized images in the same
+/// z-order. A frame with a blended layer is the CPU's ([`blends`]).
 /// A pass spanning a linked archive reload returns `None`; redraw against the new source.
 pub fn render_backend(map: &mut Map, view: &View, backend: Backend) -> Option<RenderOutput> {
     raster::with_screen_tiles(true, || render_with_backend(map, view, false, backend))
@@ -3758,6 +3759,8 @@ fn render_tilted(
     let mut kept: Vec<(View, (f64, f64), Pixmap)> = Vec::new();
     let last = bands_of.len().saturating_sub(1);
     let _whole = TiltedView::set(view, &bands_of);
+    // Each tile layer's fetch status is the whole view's, not its last band's.
+    let _status = rustgis_tiles::status::frame();
     let (mut attribution, mut tiles_pending, mut tile_errors) = (Vec::<String>::new(), false, Vec::<String>::new());
     let (mut partial, mut pending_in_place) = (Vec::<(u32, String)>::new(), Vec::<u32>::new());
     let mut absences = tile_errors::Bands::default();
@@ -4374,6 +4377,8 @@ fn gpu_turned(
     let mut plain = true;
     let last = bands.len().saturating_sub(1);
     let _whole = TiltedView::set(view, &bands);
+    // Each tile layer's fetch status is the whole view's, not its last band's.
+    let _status = rustgis_tiles::status::frame();
     // Each band's frame cuts its layers into tiles of its own ground, the bands sharing the
     // scene's budget (`GpuBand`).
     let _held = GpuBandHeld::hold();
@@ -4557,6 +4562,26 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
     let (fixed, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|c| c.key == GRAPHIC_TEXT_KEY);
     let fixed = fixed.into_iter().map(|c| c.label).collect();
     place_labels_with_previews(groups, fixed, obstacles, w, h, false, map.label_display.show_unplaced)
+}
+
+/// Whether a layer or web tile layer `view` shows blends with what is beneath it: then the map is
+/// drawn on the CPU. The GPU's scene has nothing to blend it with: what is beneath may be in
+/// meshes, tiles or the paper, which the picture it is drawn on doesn't hold.
+pub fn blends(map: &Map, view: &View) -> bool {
+    let normal = rustgis_map::effects::Blend::Normal;
+    if map.tiles.iter().any(|t| t.blend != normal && t.draws() && t.opacity > 0.0) {
+        return true;
+    }
+    if map.layers.iter().all(|l| l.blend == normal || !l.visible) {
+        return false;
+    }
+    // At any scale the frame draws at: a tilted view's bands have their own.
+    drawn_scales(map, view).into_iter().any(|scale| {
+        let held = map.held_by_group(scale);
+        map.layers
+            .iter()
+            .any(|l| l.blend != normal && l.visible && l.in_scale_range(scale) && !held.contains(&l.id) && map.layer_opacity(l) > 0.0)
+    })
 }
 
 /// Whether a turned or tilted `view` of `map` may be drawn on the GPU ([`gpu_turned`]): only
@@ -4797,7 +4822,7 @@ fn extruded_shapes_with(map: &mut Map, view: &View, standing: &Standing, env: &E
         let extents = layer.projected_extents();
         let columns = x.columns(&layer.dataset);
         for (row, g) in layer.thinned_cache(tol).iter().enumerate() {
-            let Some(Geometry::Polygon(polys)) = g else { continue };
+            let Some(Geometry::Polygon(polys)) = g.as_deref() else { continue };
             if rows.get(row) != Some(&true) {
                 continue;
             }
@@ -5070,9 +5095,13 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: us
     out
 }
 
+/// A feature waiting to be drawn in symbol levels: its geometry, its marker's turn, its row, and
+/// whether one of its levels left marks out.
+type LevelEntry<'g> = (Cow<'g, Geometry>, f32, usize, bool);
+
 /// What a feature waiting to be drawn in symbol levels holds at most: its entry, and a turn for
 /// each of up to [`rustgis_map::symbology::MAX_STROKES`] levels, twice over for the lists' growth.
-const LEVEL_FEATURE_BYTES: u64 = 2 * (24 + 16 * rustgis_map::symbology::MAX_STROKES as u64);
+const LEVEL_FEATURE_BYTES: u64 = 2 * (std::mem::size_of::<LevelEntry<'static>>() as u64 + 16 * rustgis_map::symbology::MAX_STROKES as u64);
 
 /// A polygon's levels as it waits to be drawn in them: each of its stacked fills' (level 0 for
 /// its single fill, with none) and its outline's, the layer's outline level or else its top
@@ -5164,7 +5193,7 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
             if rows.get(row) != Some(&true) {
                 continue;
             }
-            let pts: &[Coord] = match g {
+            let pts: &[Coord] = match g.as_deref() {
                 Some(Geometry::Point(c)) => std::slice::from_ref(c),
                 Some(Geometry::MultiPoint(v)) => v,
                 _ => continue,
@@ -5189,8 +5218,12 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
                     reason = "View Clipping's draw distance, tested for each feature every frame: a cut-off, not a measurement, within 0.6% of the ellipsoid's at its edge; the renderer and the map view test it alike"
                 )]
                 if let (Some((centre, d)), Some(e)) = (clip, lonlat) {
+                    // (Before the clamp, which an extent of no place would crash.)
+                    if e.is_empty() {
+                        continue;
+                    }
                     let near = Coord::new(centre.x.clamp(e.min_x, e.max_x), centre.y.clamp(e.min_y, e.max_y));
-                    if e.is_empty() || rustgis_geom::haversine_m(centre, near) > d {
+                    if rustgis_geom::haversine_m(centre, near) > d {
                         continue;
                     }
                 }
@@ -5525,7 +5558,7 @@ fn standing(
             if i % cancel::EVERY == 0 && cancel::requested() {
                 return None;
             }
-            at.push(g.and_then(footprint_middle).map_or(u8::MAX, band_of));
+            at.push(g.as_deref().and_then(footprint_middle).map_or(u8::MAX, band_of));
         }
         shown.resize(n, false);
         reads.push((*id, at, shown));
@@ -5569,7 +5602,7 @@ fn standing(
                 if *a != bi {
                     continue;
                 }
-                let Some(p) = g.and_then(footprint_middle) else { continue };
+                let Some(p) = g.as_deref().and_then(footprint_middle) else { continue };
                 let (sx, sy) = v.camera.to_screen(p, v.width, v.height);
                 let (px, py) = (sx * f64::from(w) / v.width.max(1e-9), sy * f64::from(h) / v.height.max(1e-9));
                 if !(px.is_finite() && py.is_finite()) {
@@ -5670,7 +5703,7 @@ fn extrusions_tilted(
         let layer: &rustgis_map::Layer = layer;
         let styler = layer.styler_with(env.at_scale(Some(scale)));
         let geoms = layer.projected_cache();
-        // Below 1, `extrude_tilted_with_opacity` renders onto a pixmap sized to the layer's
+        // Below 1, or blended, `extrude_tilted_with_opacity` renders onto a pixmap sized to the layer's
         // clamped screen box and composites it once so back walls don't show through roofs.
         effects::extrude_tilted_with_opacity(
             pm,
@@ -5681,7 +5714,7 @@ fn extrusions_tilted(
             &x,
             |c| if engineering { 1.0 } else { flat.ground_per_unit(c) } * body,
             fog,
-            opacity,
+            (opacity, blend_mode(layer.blend)),
             |r| styler.symbol(r),
         );
     }
@@ -6110,10 +6143,9 @@ fn frame_water(map: &Map, view: &View, labels_to: &Labels) -> Option<(std::sync:
 }
 
 /// The see-through layers a GPU scene draws as pictures of their own, which the GPU places at
-/// the layer's opacity: those of normal blend and no mask, the first this many in the drawing
-/// order, on a map with no layer or tile layer of another blend (which blends with the picture
-/// being drawn under it). The others are composited into the picture being drawn, as a blended
-/// or masked layer is. A layer of its own is drawn once while only its transparency changes (`frame_cache`), but
+/// the layer's opacity: those with no mask, the first this many in the drawing order (one of
+/// another blend is never in a GPU scene: [`blends`]). The others are composited into the picture
+/// being drawn, as a masked layer is. A layer of its own is drawn once while only its transparency changes (`frame_cache`), but
 /// each is a picture of the whole view to upload and keep on the GPU, and it can split the
 /// picture under and over it in two; so a few, not every one.
 const GPU_ALONE: usize = 2;
@@ -6347,7 +6379,8 @@ fn draw_frame_attempt(
     let gpu = backend.is_gpu()
         && globe.is_none()
         && map.view.effects.is_none()
-        && map.view.color_vision == rustgis_map::view::ColorVision::Normal;
+        && map.view.color_vision == rustgis_map::view::ColorVision::Normal
+        && !blends(map, view);
     // The effective backend: the Gpu arm at the end only runs when the frame is compatible.
     let backend = if gpu { backend } else { Backend::Cpu };
     // GPU draw commands; between them, tiny-skia-only content accumulates in `pm` and is
@@ -6390,11 +6423,7 @@ fn draw_frame_attempt(
     // The worldview read once: the frame's key, the outline and its level must be of the same
     // one, though another thread may switch it mid-frame.
     let worldview = sample_data::view();
-    // Whether see-through layers may be drawn as pictures of their own (see `GPU_ALONE`): not on a
-    // map with a layer or tile layer of another blend, which blends with the picture under it,
-    // which must then hold what a see-through layer drew there.
     let normal = rustgis_map::effects::Blend::Normal;
-    let alone_allowed = gpu && !map.layers.iter().any(|l| l.blend != normal) && !map.tiles.iter().any(|t| t.blend != normal);
     // A screen frame starts from the picture kept of the last one, under its first changed layer
     // (see `frame_cache`), and keeps its own: a GPU scene's, with its commands so far.
     let mut cached = (!pm.is_recording()
@@ -6405,7 +6434,7 @@ fn draw_frame_attempt(
     .then(|| {
         let frame = frame_cache::Frame {
             backend,
-            alone: alone_allowed,
+            alone: gpu,
             map: rustgis_map::look::MapLook::of(map),
             view: *view,
             tile_detail: rustgis_tiles::template::detail(view.pixels_per_point as f32),
@@ -6558,7 +6587,7 @@ fn draw_frame_attempt(
     let mut runs = Runs::default();
     // The see-through layers drawn as pictures of their own so far (see `GPU_ALONE`); none unless
     // `alone_allowed`.
-    let mut gpu_alone = if alone_allowed { 0 } else { GPU_ALONE };
+    let mut gpu_alone = if gpu { 0 } else { GPU_ALONE };
     // A GPU frame standing in for a turned or tilted view ([`gpu_turned`]) is of no use with a
     // picture in it: that view is then drawn on the CPU whole. So it stops at the first layer
     // that would leave one, rather than draw the rest (#2540).
@@ -6758,8 +6787,11 @@ fn draw_frame_attempt(
                 let recording = pm.is_recording();
                 // The lowest of them masked or toned.
                 let lowest = which.iter().rev().find(|i| mask_of(i).is_some() || tone_of(i).is_some());
-                if lowest.is_some() || (recording && which.iter().any(blended)) {
-                    // A recording's pixels hold nothing of the vectors under them, so a blended
+                // On the globe and in another projection, tiles are warped from a mosaic, which
+                // holds nothing of what is under them.
+                let blends_alone = recording || globe.is_some() || !matches!(flat, rustgis_map::projection::Flat::Mercator);
+                if lowest.is_some() || (blends_alone && which.iter().any(blended)) {
+                    // Nor do a recording's pixels hold the vectors under them. So there a blended
                     // tile layer is drawn alone (over nothing its blend leaves it as it is) and
                     // placed with its blend; the others go on the pixels in their turn. A masked
                     // one (#2530) is drawn alone too, on the CPU, cut by its mask, as a masked
@@ -6769,7 +6801,7 @@ fn draw_frame_attempt(
                     // over any drawn alone is too: in a mosaic without that one it would blend with
                     // nothing and cover it.
                     let alone = |i: &usize| {
-                        mask_of(i).is_some() || tone_of(i).is_some() || (blended(i) && (recording || lowest.is_some_and(|l| i < l)))
+                        mask_of(i).is_some() || tone_of(i).is_some() || (blended(i) && (blends_alone || lowest.is_some_and(|l| i < l)))
                     };
                     let mut run: Vec<usize> = Vec::new();
                     for next in which.iter().rev().map(Some).chain([None]) {
@@ -7311,6 +7343,10 @@ fn draw_frame_attempt(
                     Some(g) => raster::Place::Globe(g),
                     None => raster::Place::Flat(&flat, &key),
                 };
+                // The turn is the flat map's, about the raster's centre on it.
+                if globe.is_some() && opacity > 0.0 && raster::turned(rl.style.rotation) && raster::reaches_view(data, view, place) {
+                    approximations::raster_not_turned(&layer.name);
+                }
                 let stats = rl.masked_stats();
                 let stats = stats.as_ref().map(|s| s.as_slice());
                 // Its cast shadows, sky and texture, never waited for here (an export waits before it draws,
@@ -7358,6 +7394,36 @@ fn draw_frame_attempt(
                     turns: turns.as_deref().map(Vec::as_slice),
                     z_pixel_m: None,
                 };
+                // Its rock hachures (#5195), worked out here to be drawn over the relief. A raster
+                // read in place draws without them, its grid here being coarser than the ground
+                // they are traced on, and said. A raster still being read draws them once it lands.
+                let hachured = matches!(rl.style.renderer, rustgis_map::RasterRenderer::ShadedRelief { rock_hachures: Some(_), .. });
+                let strokes = if hachured && address.is_none() && !preview {
+                    match raster::hachures(
+                        data,
+                        &rl.style,
+                        view,
+                        place,
+                        lake_light.as_deref(),
+                        raster::threads_for(w as usize * h as usize),
+                        raster::MAX_SEEDS,
+                    ) {
+                        Ok(s) => s,
+                        Err(()) => {
+                            approximations::hachures_out_of_memory(&layer.name);
+                            None
+                        }
+                    }
+                } else {
+                    if hachured && address.is_some() {
+                        approximations::hachures_left_out(&layer.name);
+                    }
+                    None
+                };
+                if let Some((asked, drawn)) = strokes.as_ref().and_then(|s| s.widened) {
+                    approximations::hachures_widened(&layer.name, asked, drawn);
+                }
+                let ppp = (f64::from(w) / view.width.max(1e-9)) as f32;
                 let mut draw_it = |pm: &mut Pixmap, opacity: f32| match address.as_deref() {
                     // Drawn from less than the view needs (a coarser level, tiles that couldn't be
                     // read): shown, and said with the tile errors.
@@ -7405,6 +7471,21 @@ fn draw_frame_attempt(
                 if offscreen {
                     let mut target = Pixmap::new(w, h)?;
                     draw_it(&mut target, 1.0);
+                    // A PDF or SVG keeps the strokes as vectors, grouped with the relief so the
+                    // layer composites as on screen; under a mask or a tone curve they are drawn
+                    // into its picture, and said.
+                    let mut group = None;
+                    if let Some(s) = &strokes {
+                        if pm.is_recording() && mask.is_none() && tone.is_none() {
+                            group = pm.sub(w, h);
+                        }
+                        if group.is_none() {
+                            if pm.is_recording() {
+                                approximations::hachures_in_picture(&layer.name);
+                            }
+                            s.draw_pixels(&mut target, ppp);
+                        }
+                    }
                     if let Some(t) = tone {
                         t.pixels(&mut target, tone_share(layer.tone.as_ref()));
                     }
@@ -7412,6 +7493,11 @@ fn draw_frame_attempt(
                     if gpu_own {
                         place_alone(pm.pixels(), &mut cmds, &mut cpu_dirty, &mut runs, std::sync::Arc::clone(&target), opacity)?;
                         gpu_alone += 1;
+                    } else if let (Some(mut child), Some(s)) = (group, &strokes) {
+                        child.draw_pixmap(0, 0, (*target).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                        s.draw(&mut child, ppp);
+                        pm.place(child, Transform::identity(), opacity, layer_blend, None);
+                        cpu_dirty = true;
                     } else {
                         composite(&mut pm, &target);
                         cpu_dirty = true;
@@ -7424,6 +7510,9 @@ fn draw_frame_attempt(
                     }
                 } else {
                     draw_it(pm.pixels(), opacity);
+                    if let Some(s) = &strokes {
+                        s.draw(&mut pm, ppp);
+                    }
                     cpu_dirty = true;
                 }
             }
@@ -7896,9 +7985,9 @@ fn draw_frame_attempt(
                 // Projected and thinned at once from longitude/latitude rows; from any other
                 // system, the projected geometry is thinned.
                 if matches!(flat, rustgis_map::projection::Flat::Mercator) && ds_ptr.coord_crs() == rustgis_data::raster::Crs::LonLat {
-                    ds_ptr.features.rows().map(|f| f.geometry().map(|g| rustgis_map::lod::project_thinned(g, &flat, tolerance))).collect()
+                    ds_ptr.features.rows().map(|f| f.geometry().map(|g| rustgis_map::lod::project_thinned(&g, &flat, tolerance))).collect()
                 } else {
-                    geoms.iter().map(|g| g.map(|g| rustgis_map::lod::thin(g, tolerance))).collect()
+                    geoms.iter().map(|g| g.map(|g| rustgis_map::lod::thin(&g, tolerance))).collect()
                 }
             } else {
                 Vec::new()
@@ -7999,11 +8088,16 @@ fn draw_frame_attempt(
                     // Merged from the projected shapes at full detail (`geoms`), then thinned for the
                     // level drawn when the drawing is thinned: thinned each on its own, neighbours
                     // would no longer share their edges.
-                    let at =
-                        |g: rustgis_map::Shapes<'_>| g.iter().flatten().next().map_or(0, |g| std::ptr::from_ref::<Geometry>(g) as usize);
-                    let level = (at(unmerged) != at(geoms)).then(|| rustgis_map::lod::level(thin_tol)).flatten();
-                    let made =
-                        layer.merged_shapes(&kept, |r| geoms.get(r), (at(geoms), geoms.len()), key.to_string(), level, &class_env, &styler);
+                    let level = (!unmerged.same(geoms)).then(|| rustgis_map::lod::level(thin_tol)).flatten();
+                    let made = layer.merged_shapes(
+                        &kept,
+                        |r| geoms.get(r),
+                        (geoms.key(), geoms.len()),
+                        key.to_string(),
+                        level,
+                        &class_env,
+                        &styler,
+                    );
                     if made.is_none() {
                         approximations::merged_past_memory(&layer.name);
                     }
@@ -8015,10 +8109,14 @@ fn draw_frame_attempt(
                 // layer apart, unsaid, once there is room.
                 shadow_left_out = true;
             }
+            // The layer's points beside the merged polygons, borrowed where they are kept.
+            let merged_points: Vec<Option<Cow<'_, Geometry>>> = match &merged {
+                Some(_) => unmerged.iter().map(|g| g.filter(|g| matches!(**g, Geometry::Point(_) | Geometry::MultiPoint(_)))).collect(),
+                None => Vec::new(),
+            };
             let (merged_drawn, merged_extents): (Vec<Option<&Geometry>>, Vec<Extent>) = match &merged {
                 Some(shapes) => {
-                    let point = |g: &&Geometry| matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_));
-                    let mut d: Vec<Option<&Geometry>> = unmerged.iter().map(|g| g.filter(point)).collect();
+                    let mut d: Vec<Option<&Geometry>> = merged_points.iter().map(Option::as_deref).collect();
                     let mut e: Vec<Extent> = (0..unmerged.len())
                         .map(|r| extents.get(r).copied().unwrap_or_else(|| d[r].map_or(Extent::EMPTY, Geometry::extent)))
                         .collect();
@@ -8076,16 +8174,18 @@ fn draw_frame_attempt(
                 .flatten();
             // A row of another kind (a point or line in a layer of polygons) draws as it is, after
             // the fills: drawn in `in_order` after the hosts.
+            // Those rows, borrowed where they are kept.
+            let inverted_others: Vec<Option<Cow<'_, Geometry>>> = match &inverted {
+                Some(_) => drawn.iter().map(|g| g.filter(|g| !matches!(**g, Geometry::Polygon(_)))).collect(),
+                None => Vec::new(),
+            };
             let (inverted_drawn, inverted_extents, others): (Vec<Option<&Geometry>>, Vec<Extent>, Vec<usize>) = match &inverted {
                 Some(inv) => {
-                    let polygon = |g: &Option<&Geometry>| matches!(g, Some(Geometry::Polygon(_)));
-                    let others: Vec<usize> = (0..drawn.len()).filter(|&r| drawn.get(r).is_some() && !polygon(&drawn.get(r))).collect();
-                    let mut d = vec![None; drawn.len()];
+                    let others: Vec<usize> = inverted_others.iter().enumerate().filter_map(|(r, g)| g.as_ref().map(|_| r)).collect();
+                    let mut d: Vec<Option<&Geometry>> = inverted_others.iter().map(Option::as_deref).collect();
                     let mut e = vec![Extent::EMPTY; drawn.len()];
                     for &r in &others {
-                        let g = drawn.get(r);
-                        d[r] = g;
-                        e[r] = drawn_extents.get(r).copied().unwrap_or_else(|| g.map_or(Extent::EMPTY, Geometry::extent));
+                        e[r] = drawn_extents.get(r).copied().unwrap_or_else(|| d[r].map_or(Extent::EMPTY, Geometry::extent));
                     }
                     for (shape, &host) in inv.shapes.iter().zip(&inv.hosts) {
                         if let (Some(g), Some(x)) = (d.get_mut(host), e.get_mut(host)) {
@@ -8263,8 +8363,8 @@ fn draw_frame_attempt(
                     return None;
                 }
                 let anchor = match layer_anchors.as_ref() {
-                    Some(anchors) => anchors.get_or_compute(row, g)?,
-                    None => diagrams::anchor(g)?,
+                    Some(anchors) => anchors.get_or_compute(row, &g)?,
+                    None => diagrams::anchor(&g)?,
                 };
                 let (x, y) = ctx.px(anchor);
                 let total = d.values_into(ds_ptr, row, fields, values)?;
@@ -8321,7 +8421,9 @@ fn draw_frame_attempt(
                     // Stood up in perspective over the tilted view (`render_tilted`); its labels still
                     // come from here.
                     drawn_here = false;
-                } else if upright_layer && drawn.iter().all(|g| matches!(g, None | Some(Geometry::Point(_) | Geometry::MultiPoint(_)))) {
+                } else if upright_layer
+                    && drawn.iter().all(|g| matches!(g.as_deref(), None | Some(Geometry::Point(_) | Geometry::MultiPoint(_))))
+                {
                     // Stood up facing the viewer over the tilted view (`upright_markers`); its labels
                     // still come from here. Non-point features in a mixed Point layer fall through so
                     // they still draw on the ground.
@@ -8371,8 +8473,8 @@ fn draw_frame_attempt(
                     let has_fills = layer.has_fills();
                     // Each with its marker's turn (a point's), its row, and whether it left marks out
                     // at any of its levels: its style is looked up again as each of its levels goes
-                    // down, so a feature waiting holds 24 bytes, not its symbol and marks.
-                    let mut stacked: Vec<(&Geometry, f32, usize, bool)> = Vec::new();
+                    // down, so a feature waiting holds its entry (`LevelEntry`), not its symbol and marks.
+                    let mut stacked: Vec<LevelEntry<'_>> = Vec::new();
                     // A turn per waiting feature and level it has strokes at (one however many of its
                     // strokes share it; a point with no marks has its marker at level 0), taken as it
                     // is styled for the wait.
@@ -8383,7 +8485,7 @@ fn draw_frame_attempt(
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     // A layer filled outside its polygons draws its classes in their order.
-                    let in_order: Box<dyn Iterator<Item = (usize, Option<&Geometry>)>> = match &inverted {
+                    let in_order: Box<dyn Iterator<Item = (usize, Option<Cow<'_, Geometry>>)>> = match &inverted {
                         Some(inv) => Box::new(inv.hosts.iter().chain(&others).filter(|&&r| r < drawn.len()).map(|&r| (r, drawn.get(r)))),
                         None => Box::new(drawn.iter().enumerate()),
                     };
@@ -8397,7 +8499,8 @@ fn draw_frame_attempt(
                         }
                         #[cfg(test)]
                         cancel::DRAWN.set(cancel::DRAWN.get() + 1);
-                        let Some(g) = g else { continue };
+                        let Some(shape) = g else { continue };
+                        let g: &Geometry = &shape;
                         if upright_layer && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
                             continue;
                         }
@@ -8527,12 +8630,12 @@ fn draw_frame_attempt(
                             turns.extend(its.iter().map(|l| (*l, f)));
                         }
                         match g {
-                            Geometry::Point(_) | Geometry::MultiPoint(_) if waits && room => stacked.push((g, turn, row, false)),
+                            Geometry::Point(_) | Geometry::MultiPoint(_) if waits && room => stacked.push((shape, turn, row, false)),
                             Geometry::Point(c) if !point_marks::plain(&marks, turn) => ctx.marks(dest, *c, &sym, &marks, turn, None),
                             Geometry::MultiPoint(v) if !point_marks::plain(&marks, turn) => {
                                 v.iter().for_each(|c| ctx.marks(dest, *c, &sym, &marks, turn, None))
                             }
-                            Geometry::Line(_) | Geometry::Polygon(_) if waits && room => stacked.push((g, 0.0, row, false)),
+                            Geometry::Line(_) | Geometry::Polygon(_) if waits && room => stacked.push((shape, 0.0, row, false)),
                             Geometry::Line(parts) if !strokes.is_empty() => {
                                 if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
                                     approximations::marks_capped();
@@ -8577,6 +8680,7 @@ fn draw_frame_attempt(
                             since_look = 0;
                         }
                         let Some((g, turn, row, capped)) = stacked.get_mut(f) else { continue };
+                        let g: &Geometry = g;
                         since_look += rustgis_map::lod::vertices(g);
                         let e = drawn_extents.get(*row).copied().unwrap_or_else(|| g.extent());
                         let splat =
@@ -8769,6 +8873,7 @@ fn draw_frame_attempt(
                 if let Some(g) = geoms.get(*row)
                     && rows.get(*row) == Some(&true)
                 {
+                    let g: &Geometry = &g;
                     if upright.contains(&layer.id) && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
                         continue;
                     }
@@ -8892,6 +8997,7 @@ fn draw_frame_attempt(
                         break;
                     }
                     let Some(g) = g else { continue };
+                    let g: &Geometry = &g;
                     if upright_layer && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
                         continue;
                     }
@@ -8921,6 +9027,7 @@ fn draw_frame_attempt(
                         // (An extrusion is drawn from the whole copy.)
                         let raised = roofs.as_ref().filter(|_| matches!(g, Geometry::Polygon(_)));
                         let Some(shape) = (if raised.is_some() { geoms.get(row) } else { unmerged.get(row) }) else { continue };
+                        let shape: &Geometry = &shape;
                         // Its stretches near the view, as far as its stroke reaches. Once the frame is
                         // full, it is only checked for a stretch near the view, to count it.
                         let (sym, strokes, fills) = if has_fills && matches!(shape, Geometry::Polygon(_)) {
@@ -9324,6 +9431,7 @@ fn draw_frame_attempt(
                         return Ok(());
                     }
                     let Some(g) = g else { continue };
+                    let g: &Geometry = &g;
                     if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
                         continue;
                     }
@@ -9353,7 +9461,7 @@ fn draw_frame_attempt(
                             Some(raw) => {
                                 // A large layer's projection looks for a stop every few thousand features
                                 // or vertices, as the drawing does.
-                                since_look += rustgis_map::lod::vertices(raw);
+                                since_look += rustgis_map::lod::vertices(&raw);
                                 if since_look >= cancel::EVERY_VERTICES || (row % cancel::EVERY == 0 && row > 0) {
                                     since_look = 0;
                                     if cancel::requested() {
@@ -9371,7 +9479,7 @@ fn draw_frame_attempt(
                                         }
                                     });
                                 }
-                                exact = flat.project(raw);
+                                exact = flat.project(&raw);
                                 // (Kept only when a later frame may read it.)
                                 let point = exact.label_point();
                                 if let Some(kept) = (!shape_needed && matches!(exact, Geometry::Polygon(_)))
@@ -9974,7 +10082,8 @@ fn draw_frame_attempt(
                             // The box round it is the whole one's, which the search inside thins first.
                             let rings: [std::cell::OnceCell<_>; 2] = Default::default();
                             // (As it is drawn, also while a selection has the exact shapes at hand.)
-                            let shape = if shape_needed { g } else { unmerged.get(row).unwrap_or(drawn) };
+                            let kept = (!shape_needed).then(|| unmerged.get(row)).flatten();
+                            let shape = kept.as_deref().unwrap_or(if shape_needed { g } else { drawn });
                             let ringed = |clip: bool| {
                                 rings[usize::from(clip)].get_or_init(|| area_labels::shown_rings(ctx, shape, shown, clip)).as_ref()
                             };
@@ -11190,6 +11299,7 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
         Blend::Normal => tiny_skia::BlendMode::SourceOver,
         Blend::Multiply => tiny_skia::BlendMode::Multiply,
         Blend::Screen => tiny_skia::BlendMode::Screen,
+        Blend::Add => tiny_skia::BlendMode::Plus,
         Blend::Overlay => tiny_skia::BlendMode::Overlay,
         Blend::Darken => tiny_skia::BlendMode::Darken,
         Blend::Lighten => tiny_skia::BlendMode::Lighten,
@@ -11290,12 +11400,12 @@ fn polygon_mask(
             if ctx.globe.is_some() {
                 // In longitude/latitude: its copy there when it is held in another system.
                 if ml.lonlat_in().is_empty() {
-                    ml.dataset.features.rows().filter_map(|f| f.geometry()).for_each(&mut add);
+                    ml.dataset.features.rows().filter_map(|f| f.geometry()).for_each(|g| add(&g));
                 } else {
                     ml.lonlat_cache().iter().flatten().for_each(&mut add);
                 }
             } else {
-                ml.projected_in(flat, key).iter().flatten().for_each(&mut add);
+                ml.projected_in(flat, key).iter().flatten().for_each(|g| add(&g));
             }
         }
         entry.insert(pb.finish());
@@ -12113,7 +12223,7 @@ fn guides_of(
             if !extents.get(row).is_some_and(|e| e.intersects(&ctx.cull)) {
                 continue;
             }
-            let Some(Geometry::Line(parts)) = g else { continue };
+            let Some(Geometry::Line(parts)) = g.as_deref() else { continue };
             let pieces = parts
                 .iter()
                 .flat_map(|part| {
@@ -12134,7 +12244,7 @@ fn guides_of(
             continue;
         }
         let Some(g) = r.geometry() else { continue };
-        let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, g) else { continue };
+        let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, &g) else { continue };
         let Geometry::Line(parts) = &*g else { continue };
         add(row, parts.iter().flat_map(|part| screen_pieces(ctx, flat, part)).collect());
     }
@@ -12239,7 +12349,7 @@ fn square_lines(
                 // counts ([`note_held_read`]); one the map doesn't show breaks the line here, as
                 // the map's own drawing leaves it out, uncounted there too.
                 let drawn =
-                    if drawing.is_identity() { std::borrow::Cow::Borrowed(g) } else { std::borrow::Cow::Owned(drawing.geometry(g).0) };
+                    if drawing.is_identity() { std::borrow::Cow::Borrowed(&*g) } else { std::borrow::Cow::Owned(drawing.geometry(&g).0) };
                 for part in outline_parts(&drawn) {
                     let points: Vec<Option<(f32, f32)>> =
                         part.iter().map(|m| m.is_finite().then(|| ctx.view.to_screen(*m)).map(|(x, y)| (x as f32, y as f32))).collect();
@@ -12254,7 +12364,8 @@ fn square_lines(
         // Else read in longitude/latitude; a feature that can't be given there squares nothing
         // (nor any, in a system that can't be converted), as the map draws none of it.
         let Ok(to) = layer.dataset.shown_conversion() else { continue };
-        for g in layer.dataset.features.rows().filter_map(|f| rustgis_data::Dataset::converted_to_lonlat(&to, f.geometry()?)) {
+        for row in layer.dataset.features.rows().filter_map(|f| f.geometry()) {
+            let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, &row) else { continue };
             let (parts, rings): (Vec<&Vec<Coord>>, bool) = match &*g {
                 Geometry::Line(parts) => (parts.iter().collect(), false),
                 Geometry::Polygon(polys) => (polys.iter().flatten().collect(), true),
@@ -15058,6 +15169,31 @@ pub fn render_png_within(map: &mut Map, view: &View, limit: &Limit) -> Result<Ve
     revisions.finish(map, None, Some(png), "could not encode the image")
 }
 
+/// The Z factor `layer`'s Shaded Relief is lit with in `view`, where it is adjusted to the scale
+/// (`raster.symbology`'s `"zScaling"`): `None` for any other layer or when scale adjustment is off.
+pub fn relief_z_factor(map: &Map, layer: &rustgis_map::Layer, view: &View) -> Option<f64> {
+    let rl = layer.raster.as_ref()?;
+    let (flat, key) = (map.flat(), map.projection.code());
+    let mut camera = view.camera;
+    camera.bearing = rustgis_map::camera::normalize_bearing(camera.bearing);
+    camera.pitch = rustgis_map::camera::normalize_pitch(camera.pitch);
+    // Match `render_pass`: the globe tilts and turns itself, a tilted flat map is lit at the
+    // scale of the view before the tilt (`raster::ScaleView`), and an unpitched turned flat map
+    // is drawn from `turned_north`.
+    let view = if map.projection.is_globe() {
+        View { camera, ..*view }
+    } else if camera.pitch != 0.0 {
+        View { camera: Camera { pitch: 0.0, ..camera }, ..*view }
+    } else if camera.bearing != 0.0 {
+        turned_north(&View { camera, ..*view })
+    } else {
+        View { camera, ..*view }
+    };
+    let globe = map.projection.is_globe().then(|| Globe::new(&view.camera, view.width, view.height));
+    let place = globe.as_ref().map_or(raster::Place::Flat(&flat, &key), raster::Place::Globe);
+    raster::adjusted_z(rl.drawing_grid()?, &rl.style, &view, place)
+}
+
 /// The picture [`render_png`] encodes, for a caller that puts its pixels elsewhere. Refuses an
 /// archive changed during rendering.
 pub fn render_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
@@ -15516,6 +15652,41 @@ mod tests {
         let _installed = rustgis_data::progress::install(Some(probe.clone()));
         assert!(render_drawing(&mut map, &view).is_err());
         assert_eq!(probe.0.load(Ordering::Relaxed), 128);
+    }
+
+    /// The globe draws a raster without its rotation, and says so; a flat map turns it, and a
+    /// raster with no turn has nothing to say.
+    #[test]
+    fn a_turned_raster_on_the_globe_is_said_to_be_unturned() {
+        use rustgis_data::loss::LossCode;
+        let r = crate::testing::grid(rustgis_data::raster::Crs::WebMercator, (-150.0, 150.0), 10.0, (30, 30), |x, _| x).unwrap();
+        let view = View { width: 100.0, height: 100.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 5.0), sky: false };
+        // The last is on the far side, so not drawn at all.
+        for (projection, rotation, lon, said) in [
+            (rustgis_map::Projection::Globe, 30.0, 0.0, true),
+            (rustgis_map::Projection::Globe, 360.0, 0.0, false),
+            (rustgis_map::Projection::WebMercator, 30.0, 0.0, false),
+            (rustgis_map::Projection::Globe, 30.0, 180.0, false),
+        ] {
+            let mut view = view;
+            view.camera.center = rustgis_geom::lonlat_to_merc(Coord::new(lon, 0.0));
+            let mut map = Map::new("Map");
+            map.basemap = rustgis_map::Basemap::Blank;
+            map.projection = projection.clone();
+            let mut layer = rustgis_map::RasterLayer::from_path(r.clone(), "unused.tif");
+            layer.style.rotation = rotation;
+            map.add_raster("relief", layer.clone());
+            map.add_raster("slope", layer);
+            approximations::take();
+            assert!(render(&mut map, &view).is_some());
+            let notes = approximations::take();
+            let told: Vec<_> = notes.iter().filter(|n| n.loss == Some(LossCode::ApproximatedRasterTurn)).collect();
+            assert_eq!(told.len(), usize::from(said), "{projection:?} at {rotation}, {lon}: {notes:?}");
+            assert!(
+                told.iter().all(|n| n.text.starts_with("the rotation of 2 raster layer(s) isn't drawn on the globe: relief, slope; ")),
+                "{told:?}"
+            );
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -19141,21 +19312,21 @@ mod tests {
     }
 
     #[test]
-    fn gpu_backend_interleaves_cpu_image_for_blended_layer() {
+    fn gpu_backend_interleaves_cpu_image_for_masked_layer() {
         let mut m = Map::new("Map");
         // Layers draw bottom-up: the last one in the list first.
         square_layer(&mut m, "a", 0.0, 0.0, 10.0);
         let b = square_layer(&mut m, "b", 20.0, 0.0, 10.0);
         square_layer(&mut m, "c", 40.0, 0.0, 10.0);
         if let Some(l) = m.layer_mut(b) {
-            l.blend = rustgis_map::effects::Blend::Multiply;
+            l.mask = Some("a".into());
         }
         let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera: Camera::world(), sky: false };
         let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("gpu scene") };
         let kinds = cmd_kinds(&scene);
-        let last_image = kinds.iter().rposition(|k| *k == "image").expect("the blended layer's cpu image");
-        assert!(kinds[..last_image].contains(&"mesh"), "a mesh below the blended layer: {kinds:?}");
-        assert!(kinds[last_image + 1..].contains(&"mesh"), "a mesh above the blended layer: {kinds:?}");
+        let last_image = kinds.iter().rposition(|k| *k == "image").expect("the masked layer's cpu image");
+        assert!(kinds[..last_image].contains(&"mesh"), "a mesh below the masked layer: {kinds:?}");
+        assert!(kinds[last_image + 1..].contains(&"mesh"), "a mesh above the masked layer: {kinds:?}");
     }
 
     /// On the GPU too a tile layer draws at its place among the map's layers (#808).
@@ -19613,6 +19784,22 @@ mod tests {
         }
     }
 
+    /// View Clipping passes over a feature of no place (an empty multipoint, whose extent is none)
+    /// rather than crash on it, and keeps the markers near the centre.
+    #[test]
+    fn an_empty_multipoint_stands_no_marker_under_view_clipping() {
+        let mut data = rustgis_data::Dataset::new("points", GeometryType::Point, vec![]);
+        for g in [Geometry::MultiPoint(Vec::new()), Geometry::MultiPoint(vec![Coord::new(0.0, 0.0)])] {
+            data.push(Some(g), vec![]);
+        }
+        let mut map = Map::new("m");
+        map.add_dataset(data);
+        map.view.clip_distance = Some(1000.0);
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 1000.0, bearing: 0.0, pitch: 50.0 };
+        let view = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
+        assert_eq!(upright_markers(&mut map, &view, 0.0).len(), 1);
+    }
+
     /// A marker past the view's reach (the sky band, where `place` draws none) isn't kept for its
     /// size, however large: the GPU path draws every marker the list holds.
     #[test]
@@ -20010,6 +20197,191 @@ mod tests {
         assert!((x - 400.0).abs() < 4.0 && (y - 140.0).abs() < 4.0, "450°: {x},{y}");
     }
 
+    /// Rock hachures (#5195) are paths over the relief in a drawing and in the picture, grouped
+    /// with a see-through relief; under a tone curve they are part of its picture, and said.
+    #[test]
+    fn rock_hachures_are_drawn_over_the_relief_as_vectors() {
+        fn strokes(items: &[vector::Item]) -> usize {
+            items
+                .iter()
+                .map(|i| match i {
+                    vector::Item::Stroke { .. } => 1,
+                    vector::Item::Group(g) => strokes(&g.items),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 800.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 300.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        let mut m = hill_map();
+        let id = m.layers.iter().find(|l| l.raster.is_some()).unwrap().id;
+        m.layer_mut(id).unwrap().visible = true;
+        let relief = |m: &mut Map, hachures| {
+            let style = &mut m.layer_mut(id).unwrap().raster.as_mut().unwrap().style;
+            let mut value = serde_json::to_value(&style.renderer).unwrap();
+            if value.get("ShadedRelief").is_none() {
+                value = serde_json::json!({"ShadedRelief": {"band": 0, "ramp": null, "azimuth": 315.0, "altitude": 45.0, "z_factor": 1.0}});
+            }
+            value["ShadedRelief"]["rock_hachures"] = serde_json::to_value(hachures).unwrap();
+            style.renderer = serde_json::from_value(value).unwrap();
+        };
+        let hachures = rustgis_map::raster::RockHachures { from: Some(1.0), ..rustgis_map::raster::RockHachures::DEFAULT };
+        relief(&mut m, None);
+        let bare = render(&mut m, &view).unwrap().pixmap;
+        let others = strokes(&render_drawing(&mut m, &view).unwrap().finish().2);
+        relief(&mut m, Some(hachures));
+        assert_ne!(render(&mut m, &view).unwrap().pixmap.data(), bare.data());
+        let _ = approximations::take();
+        assert!(strokes(&render_drawing(&mut m, &view).unwrap().finish().2) > others);
+        m.layer_mut(id).unwrap().transparency = 50.0;
+        assert!(strokes(&render_drawing(&mut m, &view).unwrap().finish().2) > others, "see-through, still vectors");
+        assert!(approximations::take().is_empty());
+        let curve = serde_json::from_value(serde_json::json!({"contrast": 0.3})).unwrap();
+        m.layer_mut(id).unwrap().tone = Some(curve);
+        assert_eq!(strokes(&render_drawing(&mut m, &view).unwrap().finish().2), others);
+        let said = approximations::take();
+        assert!(
+            said.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedRockHachures)
+                && n.text.contains("rock hachures are part of the layer's picture")),
+            "{said:?}"
+        );
+    }
+
+    /// A raster read in place drops rock hachures with `dropped.rock-hachures`; without them it
+    /// emits no notice (Never silent, both ways).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rock_hachures_on_an_in_place_raster_are_dropped_with_a_notice() {
+        use rustgis_data::loss::LossCode;
+        use rustgis_data::raster::cog::{Example, example_with};
+        use rustgis_tiles::cog::raster::overview_blocking;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        std::fs::write(&path, example_with(&Example { size: 512, bands: 1, photometric: 1, ..Example::default() })).unwrap();
+        let address = path.to_str().unwrap();
+        let overview = overview_blocking(address).unwrap();
+        let mut rl = rustgis_map::RasterLayer::from_path(overview, address);
+        rl.in_place = true;
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let id = m.add_raster("dem", rl);
+        let view = View {
+            width: 64.0,
+            height: 64.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(lonlat_to_merc(Coord::new(10.15, 45.85)), 50.0),
+            sky: false,
+        };
+        let set = |m: &mut Map, hachures| {
+            let style = &mut m.layer_mut(id).unwrap().raster.as_mut().unwrap().style;
+            let value = serde_json::json!({
+                "ShadedRelief": {
+                    "band": 0, "ramp": null, "azimuth": 315.0, "altitude": 45.0, "z_factor": 1.0,
+                    "rock_hachures": hachures,
+                }
+            });
+            style.renderer = serde_json::from_value(value).unwrap();
+        };
+        set(&mut m, None);
+        let _ = approximations::take();
+        render(&mut m, &view).unwrap();
+        assert!(approximations::take().iter().all(|n| n.loss != Some(LossCode::DroppedRockHachures)));
+
+        set(&mut m, Some(rustgis_map::raster::RockHachures::DEFAULT));
+        render(&mut m, &view).unwrap();
+        let notes = approximations::take();
+        assert!(notes.iter().any(|n| n.loss == Some(LossCode::DroppedRockHachures) && n.text.contains("read in place")), "{notes:?}");
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
+    /// [`relief_z_factor`] is the number the map is lit with: the relief drawn with it as a plain Z
+    /// factor is the one drawn adjusted, on flat, turned, tilted and globe views (#5183).
+    #[test]
+    fn the_z_factor_told_for_a_view_is_the_one_its_relief_is_lit_with() {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_map::Projection;
+        use rustgis_map::raster::{RasterRenderer, ZAdjust};
+        let gt = GeoTransform { origin_x: -40.0, origin_y: 40.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let z = (0..160 * 160).map(|i| ((i % 160) as f32 * 0.3).sin() * 9000.0 + ((i / 160) as f32 * 0.2).cos() * 9000.0).collect();
+        let dem = Raster::new("dem", 160, 160, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let cases = [
+            (Projection::WebMercator, 0.0, 0.0),
+            (Projection::WebMercator, 55.0, 0.0),
+            (Projection::Custom("robinson".into()), 0.0, 45.0),
+            (Projection::Custom("robinson".into()), 55.0, 45.0),
+            (Projection::Globe, 0.0, 0.0),
+            (Projection::Globe, 55.0, 45.0),
+        ];
+        for (projection, pitch, bearing) in cases {
+            let mut m = Map::new("relief");
+            m.projection = projection.clone();
+            let id = m.add_raster("dem", rustgis_map::RasterLayer::from_path(dem.clone(), "dem.tif"));
+            let camera = Camera { center: Coord::new(0.0, 0.0), res: 90_000.0, bearing, pitch };
+            let view = View { width: 200.0, height: 160.0, pixels_per_point: 1.0, camera, sky: false };
+            let mut lit = |factor: f64, adjust: Option<ZAdjust>| {
+                let style = &mut m.layer_mut(id).unwrap().raster.as_mut().unwrap().style;
+                style.renderer = raster::tests::grey_relief(315.0, 45.0, factor, 0.0, 0.0);
+                if let RasterRenderer::ShadedRelief { z_adjust, .. } = &mut style.renderer {
+                    *z_adjust = adjust;
+                }
+                let told = relief_z_factor(&m, m.layer(id).unwrap(), &view);
+                (render_pixmap(&mut m, &view).unwrap(), told)
+            };
+            let (adjusted, told) = lit(1.0, Some(ZAdjust::DEFAULT));
+            let told = told.unwrap();
+            assert!(told > 2.0, "{projection:?} {pitch} {bearing}: {told}");
+            let (plain, none) = lit(told, None);
+            assert_eq!(none, None);
+            assert!(
+                adjusted.data() == plain.data(),
+                "{projection:?}, pitch {pitch}, bearing {bearing}: lit with another Z factor than {told}"
+            );
+            assert!(lit(told * 1.2, None).0.data() != plain.data(), "the pictures tell Z factors apart");
+        }
+    }
+
+    /// A frame whose view exceeds the seed cap widens the spacing and emits
+    /// `approximated.rock-hachures`; a sparser spacing emits no notice.
+    #[test]
+    fn rock_hachures_widened_spacing_is_reported_by_the_frame() {
+        use rustgis_data::loss::LossCode;
+
+        let mut m = hill_map();
+        let id = m.layers.iter().find(|l| l.raster.is_some()).unwrap().id;
+        m.layer_mut(id).unwrap().visible = true;
+        let view = View {
+            width: 1100.0,
+            height: 1100.0,
+            pixels_per_point: 0.25,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 100.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let set = |m: &mut Map, spacing| {
+            let h = rustgis_map::raster::RockHachures { spacing, ..rustgis_map::raster::RockHachures::DEFAULT };
+            let style = &mut m.layer_mut(id).unwrap().raster.as_mut().unwrap().style;
+            let value = serde_json::json!({
+                "ShadedRelief": {
+                    "band": 0, "ramp": null, "azimuth": 315.0, "altitude": 45.0, "z_factor": 1.0,
+                    "rock_hachures": h,
+                }
+            });
+            style.renderer = serde_json::from_value(value).unwrap();
+        };
+        set(&mut m, 5.0);
+        let _ = approximations::take();
+        render(&mut m, &view).unwrap();
+        assert!(approximations::take().iter().all(|n| n.loss != Some(LossCode::ApproximatedRockHachures)));
+
+        set(&mut m, 0.5);
+        render(&mut m, &view).unwrap();
+        let notes = approximations::take();
+        assert!(
+            notes.iter().any(|n| n.loss == Some(LossCode::ApproximatedRockHachures) && n.text.contains("seeded 1 mm apart, not 0.5 mm")),
+            "{notes:?}"
+        );
+    }
+
     /// A hill of a DEM 3000 m high in the middle of a 2° square around (0, 0).
     pub(super) fn hill_map() -> Map {
         use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
@@ -20065,6 +20437,7 @@ mod tests {
                 adapt: 0.0,
                 z_adjust: None,
                 tones: None,
+                rock_hachures: None,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -20113,6 +20486,7 @@ mod tests {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -20172,6 +20546,7 @@ mod tests {
                 adapt: 0.0,
                 z_adjust: None,
                 tones: None,
+                rock_hachures: None,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -22389,6 +22764,7 @@ mod tests {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let dem = map.layer_by_name("dem").unwrap().id;
         map.layer_mut(dem).unwrap().visible = false;
@@ -22490,7 +22866,7 @@ mod tests {
         let (mut none, _) = build(None, false);
         let (mut out, id) = build(Some(0.0), false);
         let (flat, key) = (out.flat(), out.projection.code());
-        let middle = out.layer_mut(id).and_then(|l| l.projected_in(&flat, &key).iter().next().flatten().and_then(footprint_middle));
+        let middle = out.layer_mut(id).and_then(|l| l.projected_in(&flat, &key).iter().next().flatten().and_then(|g| footprint_middle(&g)));
         let sy = view.camera.to_screen(middle.unwrap(), view.width, view.height).1;
         assert!((300.0..330.0).contains(&sy), "just below the view's edge: {sy}");
         assert!(bytes(&mut out) == bytes(&mut none), "the masked-out block stands up");
@@ -22542,7 +22918,8 @@ mod tests {
         }
         let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, true, false, &mut None).unwrap().remove(&id).unwrap();
         // The middles on the map's projection, as `standing` reads them.
-        let middles: Vec<Coord> = m.layer(id).unwrap().projected_cache().iter().map(|g| g.and_then(footprint_middle).unwrap()).collect();
+        let middles: Vec<Coord> =
+            m.layer(id).unwrap().projected_cache().iter().map(|g| g.and_then(|g| footprint_middle(&g)).unwrap()).collect();
         assert_eq!(middles.len(), 900);
         let (w, h) = (flat.width() as i64, flat.height() as i64);
         let (mut checked, mut wrong) = (0, Vec::new());
@@ -24586,6 +24963,7 @@ mod tests {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
         l.line_strokes = vec![stroke(green, 3.0)];
         // 0.3° is about 22 px from the centre at this resolution.
@@ -25995,6 +26373,9 @@ mod heat_tests;
 
 #[cfg(test)]
 mod layer_tone_tests;
+
+#[cfg(test)]
+mod additive_blend_tests;
 
 #[cfg(test)]
 mod transparent_tests;

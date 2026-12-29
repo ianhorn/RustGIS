@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{
-    CONTENT_H, Dragged, FilterOf, LABEL_H, big, big_form_menu, big_menu, big_split_form_menu, big_split_menu, choice_button, choice_row,
-    col, filter_submenu, filter_submenu_row, group, holds_settings, menu_item, picked, small, small_form_menu, small_menu, submenu,
-    submenu_row, text_w,
+    CONTENT_H, Dragged, FilterOf, LABEL_H, big, big_form_menu, big_lit_form_menu, big_menu, big_split_form_menu, big_split_menu,
+    choice_button, choice_row, col, filter_submenu, filter_submenu_row, group, holds_settings, menu_item, picked, small, small_form_menu,
+    small_menu, submenu, submenu_row, text_w,
 };
 use crate::{RightPane, RustGisApp, icons};
 
@@ -679,26 +679,28 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
         });
     });
     group(ui, "Inspect", |ui| {
-        big_menu(ui, app, "measure", "Measure", "Measure geodesic distances and areas on the map.", |ui, app| {
-            if ui.button(tl!("Measure Distance")).clicked() {
-                let _ = app.run("tool.set", json!({"tool": "measure"}));
-                app.map.cancel_sketch();
-                ui.close();
-            }
-            if ui.button(tl!("Measure Area")).clicked() {
-                let _ = app.run("tool.set", json!({"tool": "measureArea"}));
-                app.map.cancel_sketch();
-                ui.close();
+        let active = matches!(app.session.tool, Tool::Measure | Tool::MeasureArea);
+        // The tool and the units are two settings, so a pick leaves the menu open.
+        let menu = holds_settings(|ui, app| {
+            for tool in [Tool::Measure, Tool::MeasureArea] {
+                let row = ui.radio(app.session.tool == tool, tl!(tool.label()));
+                if row.clicked() {
+                    let _ = app.run("tool.set", json!({"tool": tool.code()}));
+                    app.map.cancel_sketch();
+                }
+                picked(ui, &row);
             }
             ui.separator();
             ui.label(tl!("Measurement units"));
             for (imperial, units, label) in [(false, "metric", "Metric"), (true, "imperial", "Imperial")] {
-                if choice_row(ui, app.ui.measurement_imperial == imperial, tl!(label)).clicked() {
+                let row = ui.radio(app.ui.measurement_imperial == imperial, tl!(label));
+                if row.clicked() {
                     let _ = app.run("ui.measurementUnits", json!({"units": units}));
-                    ui.close();
                 }
+                picked(ui, &row);
             }
         });
+        big_lit_form_menu(ui, app, "measure", "Measure", "Measure geodesic distances and areas on the map.", active, menu);
         small(
             ui,
             app,
@@ -1266,6 +1268,8 @@ fn feature_cache_group(app: &mut RustGisApp, ui: &mut Ui) {
 fn map_labeling_group(app: &mut RustGisApp, ui: &mut Ui) {
     group(ui, "Map Labeling", |ui| {
         let d = app.session.map().label_display;
+        // A tilted map places its labels afresh, lock or not; the globe holds the lock.
+        let locked = d.locked && (app.session.map().projection.is_globe() || app.session.map().camera.pitch == 0.0);
         col(ui, |ui| {
             small(
                 ui,
@@ -1278,16 +1282,15 @@ fn map_labeling_group(app: &mut RustGisApp, ui: &mut Ui) {
                 d.locked,
             );
             small(ui, app, "label_pause", "Pause", "Stop drawing labels, for faster navigation.", "labels.pause", Value::Null, d.paused);
-            small(
-                ui,
-                app,
-                "label_unplaced",
-                "View Unplaced",
-                "Show the labels that don't fit, in red.",
-                "labels.viewUnplaced",
-                Value::Null,
-                d.show_unplaced,
-            );
+            let (icon, label, desc, id) =
+                ("label_unplaced", "View Unplaced", "Show the labels that don't fit, in red.", "labels.viewUnplaced");
+            if locked {
+                // A locked map draws the labels it locked and no others, the red ones included.
+                let why = "Turn off Lock to see the labels that don't fit.";
+                crate::widgets::small_for(ui, app, icon, label, desc, id, Value::Null, Some(why));
+            } else {
+                small(ui, app, icon, label, desc, id, Value::Null, d.show_unplaced);
+            }
         });
         big(
             ui,
@@ -1653,6 +1656,17 @@ fn notebook_group(app: &mut RustGisApp, ui: &mut Ui) {
                 "ui.pane.notebook",
                 Value::Null,
                 app.ui.right == Some(RightPane::Notebook),
+            );
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            small(
+                ui,
+                app,
+                "python",
+                "Open in JupyterLab",
+                "Python notebooks that work on this project: starts JupyterLab and lets it control RustGIS while it runs.",
+                "ui.jupyterLab",
+                Value::Null,
+                false,
             );
         });
     });
@@ -5356,6 +5370,7 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
         }
         let (id, shadow, glow) = (layer.id, layer.shadow, layer.glow);
         col(ui, |ui| {
+            blend_menu(ui, app, layer);
             small_form_menu(ui, app, "drop_shadow", "Drop Shadow", "A soft shadow under the layer's features.", move |ui, app| {
                 shadow_controls(app, ui, id, shadow)
             });
@@ -5450,6 +5465,19 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
             });
         }
     }
+}
+
+/// How the active layer, a raster or feature layer, blends with what is beneath it (`layer.blend`).
+fn blend_menu(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Layer) {
+    let cur = layer.blend;
+    small_menu(ui, app, "transparency", "Layer Blend", "How the layer's colours combine with what's beneath.", move |ui, app| {
+        for b in rustgis_engine::map::effects::Blend::ALL {
+            if choice_row(ui, cur == b, tl!(b.label())).clicked() {
+                let _ = app.run("layer.blend", json!({"mode": b.code()}));
+                ui.close();
+            }
+        }
+    });
 }
 
 /// A feature layer's drop shadow (#3734): on or off, then its offset, blur, opacity and colour,
@@ -6463,15 +6491,7 @@ fn raster_style_groups(app: &mut RustGisApp, ui: &mut Ui) {
     });
     group(ui, "Raster Effects", |ui| {
         col(ui, |ui| {
-            let cur = layer.blend;
-            small_menu(ui, app, "transparency", "Layer Blend", "How the layer's colours combine with what's beneath.", move |ui, app| {
-                for b in rustgis_engine::map::effects::Blend::ALL {
-                    if choice_row(ui, cur == b, tl!(b.label())).clicked() {
-                        let _ = app.run("layer.blend", json!({"mode": b.code()}));
-                        ui.close();
-                    }
-                }
-            });
+            blend_menu(ui, app, &layer);
             mask_menu(ui, app, &layer);
             let mut a = style.rotation;
             ui.horizontal(|ui| {
@@ -8245,6 +8265,32 @@ mod tests {
         assert!(!has(&tab_harness(cities(), view_tab), "View Unplaced"), "View keeps no label groups");
     }
 
+    /// Lock hides the unplaced labels, so View Unplaced is unavailable under it (#6169).
+    #[test]
+    fn view_unplaced_is_unavailable_while_labels_are_locked() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut app = cities();
+        app.run("labels.viewUnplaced", json!({"on": true})).unwrap();
+        app.run("labels.lock", json!({"on": true})).unwrap();
+        let mut h = tab_harness(app, labeling_tab);
+        let button = h.get_by_role_and_label(Role::Button, "View Unplaced");
+        assert!(button.accesskit_node().is_disabled());
+        button.click();
+        h.run();
+        assert!(h.state().session.map().label_display.show_unplaced, "the setting is kept");
+        // Tilted, a lock doesn't apply and the unplaced labels are drawn.
+        h.state_mut().session.map_mut().camera.pitch = 30.0;
+        h.run();
+        assert!(!h.get_by_role_and_label(Role::Button, "View Unplaced").accesskit_node().is_disabled());
+        h.state_mut().session.map_mut().camera.pitch = 0.0;
+        h.run();
+        assert!(h.get_by_role_and_label(Role::Button, "View Unplaced").accesskit_node().is_disabled());
+        h.state_mut().run("labels.lock", json!({"on": false})).unwrap();
+        h.run();
+        assert!(!h.get_by_role_and_label(Role::Button, "View Unplaced").accesskit_node().is_disabled());
+    }
+
     /// The Drawing group for the selected layer (Cities), as the Style tab draws it.
     fn drawing_harness() -> egui_kittest::Harness<'static, RustGisApp> {
         let mut fonts = false;
@@ -9922,48 +9968,54 @@ mod tests {
         assert!(h.query_by_label("DEM A (not in the map)").is_some(), "the mask's raster still shows");
     }
 
+    /// One vector layer and no rasters, its mask as given.
+    fn one_vector_layer(mask: Option<ValueMask>) -> (RustGisApp, u32) {
+        use rustgis_engine::data::Dataset;
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let id = app.session.map_mut().add_dataset(Dataset::new("Cities", GeometryType::Point, vec![]));
+        app.session.map_mut().layer_mut(id).unwrap().raster_mask = mask;
+        app.run("layer.select", json!({"layer": id})).unwrap();
+        (app, id)
+    }
+
+    /// A mask whose raster is not in the map.
+    fn missing_mask() -> Option<ValueMask> {
+        Some(ValueMask { raster: "DEM A".into(), min: Some(250.0), max: None, inside: true, feather: 0.0 })
+    }
+
+    /// The layer's mask in the Masking menu, or in a plain Ui as Layer Properties shows it.
+    fn mask_form_harness(app: RustGisApp, id: u32, in_menu: bool) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 400.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                if in_menu {
+                    mask_menu(ui, app, &layer);
+                } else {
+                    raster_mask_form(ui, app, &layer);
+                }
+            },
+            app,
+        );
+        h.run();
+        h
+    }
+
     /// When no rasters remain in the map, a layer whose `raster_mask` names a missing raster
-    /// still shows `{name} (not in the map)` in both the Masking menu and a plain Ui (Layer
-    /// Properties), without an empty ComboBox, and "No mask" stays reachable (#5375). With no
-    /// mask and no rasters, only the hint shows.
+    /// still shows `{name} (not in the map)` in the Masking menu, without an empty ComboBox, and
+    /// "No mask" stays reachable (#5375).
     #[test]
     fn a_missing_raster_mask_still_shows_when_no_rasters_remain() {
         use egui::accesskit::Role;
-        use rustgis_engine::data::Dataset;
 
-        let one_vector_layer = |mask: Option<ValueMask>| {
-            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
-            let id = app.session.map_mut().add_dataset(Dataset::new("Cities", GeometryType::Point, vec![]));
-            app.session.map_mut().layer_mut(id).unwrap().raster_mask = mask;
-            app.run("layer.select", json!({"layer": id})).unwrap();
-            (app, id)
-        };
-        let missing_mask = || Some(ValueMask { raster: "DEM A".into(), min: Some(250.0), max: None, inside: true, feather: 0.0 });
-        let form_harness = |app: RustGisApp, id: u32, in_menu: bool| {
-            let mut fonts = false;
-            let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 400.0)).build_ui_state(
-                move |ui, app: &mut RustGisApp| {
-                    if !fonts {
-                        crate::theme::install_fonts(ui.ctx(), &[], None);
-                        fonts = true;
-                        return;
-                    }
-                    let layer = app.session.map().layer(id).unwrap().clone();
-                    if in_menu {
-                        mask_menu(ui, app, &layer);
-                    } else {
-                        raster_mask_form(ui, app, &layer);
-                    }
-                },
-                app,
-            );
-            h.run();
-            h
-        };
-
-        // Case 1a: Masking menu with a missing raster mask and no rasters in the map.
         let (app, id) = one_vector_layer(missing_mask());
-        let mut h = form_harness(app, id, true);
+        let mut h = mask_form_harness(app, id, true);
         h.get_by_label("Masking").click();
         h.run_steps(3);
         assert!(
@@ -9975,18 +10027,28 @@ mod tests {
         h.get_by_label("No mask").click();
         h.run_steps(3);
         assert!(h.state().session.map().layer(id).unwrap().raster_mask.is_none(), "No mask clears the missing raster mask");
+    }
 
-        // Case 1b: Plain Ui (Layer Properties path) with a missing raster mask and no rasters.
+    /// As in the Masking menu, in a plain Ui (#5375).
+    #[test]
+    fn a_missing_raster_mask_still_shows_in_a_plain_ui() {
+        use egui::accesskit::Role;
+
         let (app, id) = one_vector_layer(missing_mask());
-        let h = form_harness(app, id, false);
+        let h = mask_form_harness(app, id, false);
         assert!(
             h.query_by_role_and_label(Role::Label, "Raster: DEM A (not in the map)").is_some(),
             "the missing raster's name still shows in a plain Ui"
         );
         assert!(h.query_by_label("Add a raster to mask by its values.").is_some());
         assert!(h.query_all_by_role(Role::ComboBox).next().is_none(), "no empty ComboBox in a plain Ui");
+    }
 
-        // Case 1c: Full Layer Properties Display tab keeps "No mask" reachable to clear it.
+    /// Layer Properties' Display tab keeps "No mask" reachable to clear a missing raster (#5375).
+    #[test]
+    fn layer_properties_clears_a_missing_raster_mask() {
+        use egui::accesskit::Role;
+
         let (mut app, id) = one_vector_layer(missing_mask());
         app.ui.layer_properties_tab = crate::layerprops::Topic::Display;
         let mut fonts = false;
@@ -10016,11 +10078,16 @@ mod tests {
             h.state().session.map().layer(id).unwrap().raster_mask.is_none(),
             "No mask in Layer Properties clears the missing raster mask"
         );
+    }
 
-        // Case 2: No mask and no rasters still shows only the hint in both paths.
+    /// With no mask and no rasters, only the hint shows, in the menu and in a plain Ui (#5375).
+    #[test]
+    fn no_mask_and_no_rasters_show_only_the_hint() {
+        use egui::accesskit::Role;
+
         for in_menu in [true, false] {
             let (app, id) = one_vector_layer(None);
-            let mut h = form_harness(app, id, in_menu);
+            let mut h = mask_form_harness(app, id, in_menu);
             if in_menu {
                 h.get_by_label("Masking").click();
                 h.run_steps(3);

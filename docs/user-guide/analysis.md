@@ -150,8 +150,8 @@ exports to files. The zone is read only where a date-time has to be one moment:
 - comparing it with a date-time that has a zone, in a query, an expression or a join;
 - on the time slider, so layers from different zones line up;
 - in statistics, grouping and dissolving, when the field has values both with and without a zone;
-- saving to a PostGIS `timestamptz` column. The layer then shows the moment saved, in UTC, so another
-  zone set later doesn't move it.
+- saving or exporting to a PostGIS `timestamptz` column. After saving, the layer shows the moment
+  saved, in UTC, so another zone set later doesn't move it.
 
 With none set, such values are taken as UTC. The zone is stored by name in the project, and its rules
 come with RustGIS, so a project gives the same answer on every computer. Where the clocks change,
@@ -508,7 +508,10 @@ in the plane (the overlays, joins, containment, zone, buffer and distance tools,
 To Point, Count Points and Tabulate Intersection) read it instead as the same polygon cut at ±180°
 and closed along the pole, so they give what they give for that polygon. Its inside is the smaller
 of its two sides, with its edges straight in longitude and latitude: a ring along 80° N, written
-either way round, is the Arctic cap north of it. Where the source says each polygon lies on the
+either way round, is the Arctic cap north of it. Calculate
+Geometry, Summarize Within, `$area` and `$perimeter` measure such a ring of a layer in a projected
+system with its edges straight in that system instead, except an edge that crosses from one side of
+the map to the other, as in Web Mercator. Where the source says each polygon lies on the
 left of its rings (a GeoParquet file whose `geo` metadata gives `"orientation": "counterclockwise"`,
 or a SQL Server `geography` column, by its left-hand rule), the side on the ring's left is inside
 (the side on a hole's right is cut out), so a ring running west along 80° N is everything south of
@@ -610,6 +613,10 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Service Area | `serviceArea` | Analysis › Network |
 | Trace Network | `traceNetwork` | Analysis › Network |
 | OD Cost Matrix | `odCostMatrix` | Analysis › Network |
+| Streets From OpenStreetMap | `streetsFromOsm` | Analysis › Network |
+| Transit Isochrones | `transitIsochrone` | Analysis › Network |
+| Transit Travel Times | `transitTravelTimes` | Analysis › Network |
+| Transit Access | `transitAccess` | Analysis › Network |
 | Clip | `clip` | Analysis › Extract |
 | Split | `split` | Analysis › Extract |
 | Erase | `erase` | Analysis › Overlay |
@@ -675,21 +682,27 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
   are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
   runs through (where several are at one place, the first's), and the one hull of a whole layer has
   them when every feature in it does.
-- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry, Clip, Erase
-  and Bend Lines. A repaired, cut or bent feature has none, nor has one written without its
-  geometry, with a notice.
+- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry and Bend
+  Lines. A repaired or bent feature has none, nor has one written without its geometry, with a
+  notice.
+- *Keeps source values and interpolates along source edges*: Clip, Erase, Intersect, Identity,
+  Union, Symmetrical Difference, Update and Split. Where both layers give a value the input
+  feature's value takes precedence. A cut vertex can use the other layer's value when both layers
+  record the same vertical system. A vertex without a source value is left empty. The run counts
+  interpolated and missing values.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
 - *Drops them*, with a notice: every other tool that makes features from its input's, such as
-  Buffer, Intersect and Dissolve, which work in x and y.
+  Buffer and Dissolve, which work in x and y.
 
 No tool makes up a height, and one the data doesn't give is never written as 0. A result's heights
 are recorded in the vertical system of the layer they came from. Heights are not converted: when
 a tool such as Merge reads heights in different ones, the result's vertical system is unknown, with
 a notice.
 
-**Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator PNG tiles using the raster's current
-bands, colors, mask and resampling. Set the minimum and maximum zoom from 0 to 16 and choose a
+**Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator tiles using the raster's current
+bands, colors, mask and resampling. Choose **Tile Format**: PNG (the default) or lossless WebP
+(`"format": "WebP"`). Both keep transparency. Set the minimum and maximum zoom from 0 to 16 and choose a
 `.pmtiles` output; without one it uses the last component of the layer name. Layer and group
 transparency are included. The raster must be georeferenced and fit
 within one world. Turn off dynamic range adjustment and display rotation first. The in-memory
@@ -761,9 +774,11 @@ share, is kept; the run says how many vertices it kept. A shared border keeps it
 than being simplified once for both, and the vertices kept are the input's own (but for latitudes
 past a pole, taken as the pole). Borders whose vertices are only near each other aren't shared:
 they keep vertices where they would cross. Where parts or features already cross or overlap
-before simplifying, the vertices around that are kept and they still cross. The work grows with
-the square of a ring's kept vertices: in a script, the Assistant or the web app, a layer that needs
-more than those take is refused, and the desktop app shows its progress and can cancel it. Lines
+before simplifying, the vertices around that are kept and they still cross. Each simplified edge is
+checked against the kept vertices and edges near it, found through an index of each ring, so the
+work grows most where long edges have many vertices near them, or a polygon has very many rings or
+neighbours: in a script, the Assistant or the web app, a layer that needs more than those take is
+refused, and the desktop app shows its progress and can cancel it. Lines
 are simplified as without it. A polygon feature that was valid and is
 invalid after simplifying (a part now covering another, say) is counted in the run's messages
 under `changed.invalid-geometry`, with the kinds of problem as Check Geometry names them; Repair
@@ -930,7 +945,8 @@ from the leg it lies on at that leg's length on the ellipsoid, so over level gro
 distance. Where the line has no elevation, off the raster or on no-data, the ground is taken as
 level, and a notice says at how many of its points; with no elevation at any of them there is no
 distance along the surface. A volume leaves out cells with no data, and says how many; it doesn't
-count the part of its polygon that lies off the raster. It still takes one cell size for the whole
+count the part of its polygon that lies off the raster. On the desktop, a volume, and the part of a
+file a distance or a height reads, are worked out in the background, with Cancel. A volume still takes one cell size for the whole
 raster, at its centre's latitude. The Radius tools still measure a local Mercator distance, so those can differ from the numbers above.
 
 For an ambiguous area, the `raster.measure` command with `kind: "area"` returns an error without a measurement object. To request its finite closed-ring perimeter, use `kind: "distance"` and repeat the first point at the end. The on-map Measure overlay continues to show perimeter alongside the area refusal.
@@ -1888,7 +1904,7 @@ network, as the Network Analysis workflow's route does: lines join [where their 
 line's length is measured on the WGS 84 ellipsoid, and a **Cost Field** multiplies it (a line with
 no number there costs its length, and one costing 0 or less is closed; each is counted in a
 notice). If multiplying by a positive cost overflows, the tool closes the line and reports
-`dropped.feature`. Every line can be travelled both ways. The network's selection is honoured, and the graph
+`dropped.feature`. Every line can be travelled both ways unless a [One-Way Field](#travel-times-and-one-way-lines) says otherwise. The network's selection is honoured, and the graph
 is reused while the lines don't change, shared with routes: a network held in a projected system
 is converted to longitude/latitude only to build it, not on every run.
 
@@ -1901,12 +1917,103 @@ within the largest. Each line is cut where it passes a break and where another f
 nearer, so each part keeps the line's attributes and adds `facility_fid` (the nearest facility),
 `from_break` and `to_break`. With several facilities, each part belongs to the nearest one only.
 
+With **Output** (`outputType`) set to `Polygons`, Service Area draws areas instead: one polygon for
+each break, covering everything within **Trim Distance** metres (`trimDistance`, 100 by default) of a
+line reached at that cost or less from any facility. The largest comes first, so the smaller ones draw
+over it. The edges follow a grid whose spacing the message gives; if memory forces a coarser grid than
+a quarter of Trim Distance, an `approximated.area-grid` notice reports the spacing used (and if even
+the coarsened grid cannot resolve Trim Distance, the run returns an error). Reached segments that cross
+the antimeridian or have no finite cost are left out of polygon output with a `dropped.geometry` notice.
+**Point** (`point`), a longitude and latitude, measures from a place on the map instead of a facilities
+layer.
+
 OD Cost Matrix makes a table with a row for each origin and destination the network connects:
 `origin_fid`, `destination_fid`, `rank` (1 for the cheapest from that origin), `cost` and
 `length` in **Units** (they differ only with a cost field). **Cutoff** leaves out destinations
 costing more, and **Destinations to Find** keeps only the cheapest few from each origin. Pairs the
 network doesn't connect have no row, and a notice counts them. The origins are searched on several
 threads on the desktop; a matrix may hold up to 10 million rows.
+
+#### Travel times and one-way lines
+
+Set **Units** to `Minutes` to count travel time. **Speed Field** (`speedField`) holds each line's speed
+in km/h, and **Speed** (`speed`) is that of lines that give none: 5 km/h, a walk, unless you change it.
+When **Speed Field** is empty, every line is travelled at that uniform **Speed** with no approximation
+notice. When **Speed Field** is set, lines that lack a usable speed fall back to **Speed** and are
+counted in an `approximated.travel-time` notice; a speed of 0 or less closes a line. A Cost Field
+still multiplies the time. OD Cost Matrix then gives `cost` in minutes and `length` in kilometres.
+
+**One-Way Field** (`onewayField`) says which way each line may be travelled: 1 or `yes` as it is drawn,
+−1 against that, 0, `no` or empty both ways. The codes `FT`, `TF`, `B` and `N` (closed) are read too.
+Another value leaves the line open both ways, with an `assumed.travel-direction` notice.
+
+**Streets From OpenStreetMap** (`streetsFromOsm`) makes such a
+layer from an `.osm.pbf` extract: the ways open to walking, cycling or driving, with `oneway` and
+`speed_kmh` ready for the two fields. Private drives are left out, with a notice that counts them. **Area** reads only the ways that
+enter a layer's extent.
+
+```text
+gp.run={"tool":"streetsFromOsm","params":{"streets":"tennessee.osm.pbf","mode":"Driving","output":"streets"}}
+gp.run={"tool":"serviceArea","params":{"network":"streets","point":"-90.05, 35.14","breaks":"5, 10, 15","units":"Minutes","speedField":"speed_kmh","onewayField":"oneway","outputType":"Polygons"}}
+```
+
+#### Walking and transit
+
+Three tools measure door-to-door travel by walking and transit, from an OpenStreetMap extract and a
+GTFS timetable. In the browser, use **Browse** beside each file input to choose the `.osm.pbf`
+extract, GTFS `.zip` and any optional LODES files. History keeps the names. Choose the files
+again when reopening a run. On the desktop, command line and in Python you can supply file paths.
+
+The browser runs these tools and **Streets From OpenStreetMap** in a background worker on
+your device. **Cancel** stops the worker and releases the files and prepared network for that run.
+Choose the files again to retry. Run the same tool
+again with the same files, walking speed and transfer time to reuse the network while it fits
+in the cache. The browser releases the worker after five idle minutes.
+
+Street extracts selected through the browser file dialog are read in blocks and may exceed
+64 MiB. An embedding page that supplies bytes through `rustgisHost.pick` is limited to 64 MiB
+per tool file because the page copies the bytes. For larger files, the host can return `null`
+to use the browser dialog. Desktop runs reread paths each time so replacing a file takes effect.
+Memory still limits the network
+that can be built. Use a local extract if the streets are too large. The browser accepts up to
+256 MiB per timetable or LODES file and up to 6 million stop times. The vector layers sent to
+the worker and the returned result each have a 128 MiB limit when encoded. Filter or clip
+large layers before running the tool.
+
+- **Transit Isochrones** (`transitIsochrone`) draws the areas reached from a point within given times.
+- **Transit Travel Times** (`transitTravelTimes`) makes a table of minutes between origins and
+  destinations.
+- **Transit Access** (`transitAccess`) counts what each origin can reach within a time: the features of a
+  layer, the sum of one of its fields, or jobs from the Census Bureau's LODES files.
+
+A journey leaves at **Date** and **Leave At**, in the timetable's time zone, and waiting at the first stop
+counts. The timetable's calendar and its exceptions decide which trips run, trips past midnight
+included. **Departures Over** takes the median of leaving every minute for that long, which depends less
+on just missing a bus. People walk along the streets at **Walking Speed**, wait 15 seconds at crossings
+with signals, lose a little time at turns, and may start or end on a private drive but not cut through
+one. They walk at most 45 minutes to or from a stop and 30 minutes between stops, and need **Time to
+Change** in addition to the walk between vehicles. Squares are walked around, not across. Fares, and vehicles running late, are
+not considered.
+
+For door-to-door travel, place the endpoints at street entrances. Where GTFS supplies station
+pathways, the tools follow their directions through entrances, gates, internal junctions and
+boarding areas. Riders can change platforms without leaving the station. Published traversal
+times take priority. Otherwise the tools estimate time from length, stair count or endpoint
+coordinates. When only a stair count is available, each step takes an estimated 0.55 seconds up
+or 0.45 seconds down at 1.33 m/s, scaled to **Walking Speed**. With no measurements, the estimate
+uses 5 m (3 m for gates). These are walking times and do not indicate wheelchair accessibility.
+
+At stations without pathways, the tools estimate straight-line walks to entrances within 500 m
+and other platforms within 100 m under the same station when entrances are listed. Connections
+to entrances require a walkable street within 40 m. Check the notices for estimated walks and
+omitted links.
+
+A pair without a route within the cutoff has no row in the travel-time table. Small disconnected groups of streets omitted when
+building the walking network are counted in the notices.
+
+```text
+gp.run={"tool":"transitIsochrone","params":{"streets":"tennessee.osm.pbf","timetable":"mata.zip","point":"-90.05, 35.14","date":"2025-02-18","time":"08:00","minutes":"15, 30, 45"}}
+```
 
 #### Where lines join
 
@@ -2375,9 +2482,9 @@ click them on the map:
 | Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (functions, conditions and other raster layers, e.g. `con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)`), remapping, thresholds, resampling |
 | Function Editor | Chains raster functions in order on a raster, each step feeding the next; named outputs (`id`) and explicit inputs (`input`) require `raster.functionChain` command parameters |
 | Process | Clips a raster to the view or to a polygon layer, or resamples it ([below](#zonal-statistics-and-polygon-clipping)) |
-| Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
+| Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed or by the mean, least or greatest value where they overlap, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
-| Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is the cell each point falls in by default; `heights: "bilinear"` (**Ground heights › Between cells (bilinear)** in the Workflows pane) reads it between the cells' centres instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
+| Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is read between the cells' centres by default (`heights: "bilinear"`, **Ground heights › Between cells (bilinear)** in the Workflows pane); `heights: "nearest"` (**Ground heights › Nearest cell**) reads the cell each point falls in instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
 | Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing. Points off the raster or on no-data count as hidden and hide nothing behind them, and a notice under the same code says how many. On a raster read in place from a file on this computer, the part of the file under the line is read, at full resolution when it fits what a run holds, in the app on a thread of its own before the line is drawn; read from a coarser level of the file, or from the overview the layer holds where the line crosses 180° or the edge of a raster round the world, or runs on from it, or where the app couldn't read it first (a desktop script's line, the Assistant, or an agent attached to the app), a notice ([`approximated.overview`](loss-codes.md#approximated.overview)) says which level, its size and the raster's |
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
@@ -2386,7 +2493,7 @@ click them on the map:
 | Data Engineering | Counts, nulls, distinct values, min, max and mean of every field |
 | Exploratory Analysis | Histograms and correlations of numeric fields |
 | Embeddings | The features most like the selected one, by their numeric attributes |
-| Data Interop | KML, GPX, CSV with WKT, GeoJSON or CSV |
+| Data Interop | KML, GPX, CSV with WKT (including heights and measures), GeoJSON or CSV |
 
 Data Engineering uses every resident row, independently of the layer's selection and map filters.
 Its min, max and mean of a numeric field leave out values that aren't finite numbers (NaN,
@@ -2665,6 +2772,14 @@ It keeps the newest Undo step even if that step alone exceeds the memory budget.
 time each limit causes steps to be dropped in a project. Edits can still create a
 temporary full copy of a layer.
 
+A script or an agent can name a state to go back to: `project.checkpoint={"name": "before relief"}`
+keeps the project as it is, in memory until it closes, `project.checkpoints` lists what is kept, and
+`project.restore={"name": "before relief"}` brings it back as one Undo step, however many changes
+came since. It keeps the project's file and doesn't save. Files written and edits saved to a
+GeoPackage or PostGIS since then stay as they are, and an agent can't restore over changes you made.
+Up to 10 checkpoints are kept, within a budget of their own the size of `undoBytes`; the oldest are
+dropped, and a message names them.
+
 Before an edit of a layer's or table's features or fields, RustGIS checks that this copy fits
 beside what it already holds: the open layers, tables and rasters, what only Undo and Redo keep,
 and the copies of edits still running in the background, all within three quarters of the
@@ -2940,9 +3055,16 @@ output, also stop graph conversion before data can be dropped. Larger models can
 steps or be shared as a web tool.
 
 In a multi-layer step, use `["%1", "Countries"]` to combine the first output with Countries.
-The text list `"%1;Countries"` names two layers literally. If an array mixes an output reference
-with a padded literal such as `" %1 "`, run it as steps. The Designer refuses that conversion
-because a single port cannot combine a connection with a saved parameter.
+The text list `"%1;Countries"` names two layers literally. For tools that accept files on an
+input port (such as Merge, in an array or a semicolon-separated text list, or a GeoLibre tool),
+the Designer keeps the parameter on the tool when a name does not match a layer in the active map
+and looks like a file path (contains a slash or backslash, or ends in a recognized data file
+extension). Layers already on the active map stay wired even when named like files, as long as no
+other input on the same port forces it to stay unwired. For Merge, standalone tables named like
+files stay in the tool parameter too because Merge resolves file paths before tables at run time.
+If an array mixes a step reference with an unwired file path or a padded literal such as `" %1 "`,
+run it as steps. The Designer refuses that conversion because a single port cannot combine a
+connection with a saved parameter.
 
 The Workflows pane's Models section lists the project's models, and New Model From History turns
 the geoprocessing you've run into one. Models made as steps (`model.new` with `steps`, where `%1`
@@ -2983,8 +3105,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   scale a north-up grid, as RustGIS's geotransform has no rotation. **Pick on Map** adds a
   control point from two clicks, on the image and then where it belongs on the map (column and
   row are the pixels of the file, also for a raster shown reduced), and stays on
-  for the next one; hide or fade the image if it covers the place. After **Check Fit** the table
-  shows each point's residual in pixels. Fitted to the view, the raster
+  for the next one; hide or fade the image if it covers the place. The table shows
+  each point's residual in pixels once the pane has fitted the points (see below). Fitted to the view, the raster
   is placed in the map's own system on a flat map of the Earth (Web Mercator's EPSG:3857, the map's
   EPSG or ESRI code, or a preset's definition), so it fills the view as drawn; on the globe and
   another body's map, over the longitude and latitude box the view shows. A turned or tilted map
@@ -3011,9 +3133,15 @@ commands described here aren't on the tab or part of the extension, and run whet
   becomes grey with alpha; alpha is 0–255 in every pixel type). An image warped into a geographic
   `crs` gets square cells in degrees, and one that would span more than 180° of longitude is
   refused: give a projected `crs`. The cell is about the source pixel's size on the ground unless
-  `cellSize` (output units) says otherwise. The result replaces the layer's raster, or becomes a new
-  layer with `name`; `path` also writes it as a cloud-optimised GeoTIFF, which then is the layer's
-  file. A raster opened from an overview is warped at that reduced resolution, and the result says
+  `cellSize` (output units) says otherwise. Without `cellSize`, a warped picture past this computer's
+  limit for one raster is made with wider cells, and says so (`approximated.warp-grid`); with one, it
+  is refused. The limit follows the free memory, counting a warp still under way, so a second warp may
+  come out coarser than it would alone, or be refused. The result replaces the layer's raster, or
+  becomes a new layer with `name`; `path` also writes it as a cloud-optimised GeoTIFF, which then is the layer's
+  file (`cog: false` writes a plain GeoTIFF instead). On a fitted scan, `name` with `path` makes the layer from the
+  scan's file and writes that file in one step, leaving the scan as it is. A `path` can't be a file the session reads:
+  the layer's own file, another layer's or table's source, or the open project.
+  A raster opened from an overview is warped at that reduced resolution, and the result says
   so. Class names are kept with `nearest`; under `bilinear` or `cubic` they are removed with a
   notice naming the affected bands, because the values can be mixed. Palette images use `nearest`.
   In the pane the control points are a table: **Add Row** adds a row (its box switches the point
@@ -3041,6 +3169,21 @@ commands described here aren't on the tab or part of the extension, and run whet
   ±720, and a layer that is fitted or has coordinates of its own). Esc drops a drag under way; it is also the Explore
   tool's key, so it ends the mode. The scan stays a scan: it reopens where it was left and Apply still fits it from its
   file (`raster.georeference` with an `extent` makes a raster with coordinates of its own instead).
+  The same mode turns the scan: a round handle on a stem stands above the outline's top edge, and dragging it turns the
+  scan about the centre of its box, clockwise as seen on the map (Shift takes the angle to a multiple of 15°); the **Turn
+  (°)** field beside the button shows the angle and takes another, applied with Enter (a comma is a decimal point). A
+  turned scan is made again from its file each time, never from an earlier turn, so turning it by 30° and then by 0° leaves
+  it as it was; moving or scaling a turned scan makes it again from the file too, so one whose file has gone can't be moved
+  (put the file back, or Undo); the corners that the turn leaves empty are transparent. A large scan whose turned picture would pass the
+  size limit is made at a coarser cell, and says so (`approximated.scan-turn`); one whose pixels can't be held with the
+  memory free now (the file's, the scan's and the turned ones together) is refused, with a way out: close other layers or
+  crop the file first. It is made on a thread of its own, on several threads for a large one, and Cancel stops it. A turn
+  or a move asked while another is being made waits for it and goes on from what it leaves. The
+  command is `raster.moveScan` with `"turn"`: degrees clockwise about the centre of the box, any number, kept from 0 up to
+  360 (a move with no `turn` keeps the angle the scan has; `0`, or a whole number of turns, turns it back); the box in the project stays the unturned one, and the
+  project saves the angle and makes the pixels again as it opens. It needs the scan's file, on this computer or held in
+  the project, and refuses a scan read reduced in size, with a way out (crop the file first). Apply still fits the scan
+  from its file, which ends its turn.
   Move Scan needs the Web Mercator map facing north and looking straight down (it is off on the globe, in another
   projection, on a turned map and on a tilted one, where a box on the screen is not a box in degrees) and chooses the
   Explore tool: a drag off the scan is a box with Select, and with Measure or another tool it is that tool's own.
@@ -3073,11 +3216,17 @@ commands described here aren't on the tab or part of the extension, and run whet
   system, with an automatic cell size and bilinear resampling (nearest for a palette image): a fit made with other
   output options loses them. If its file is missing on open the layer opens with a notice and no pixels; Repair
   Data Source relinks it, keeping the fit.
-  **Check Fit** shows the RMSE and each point's residual and
-  leave-one-out error for the chosen transformation, and **Compare All** the RMSE and leave-one-out
+  The pane fits the points by itself with the chosen transformation, once they, the transformation, the points' system and the scan have
+  stayed as they are for a moment (so typing a cell makes one fit), and shows the RMSE and each point's residual and
+  leave-one-out error (the browser leaves the leave-one-out error to **Compare All**); it asks for no fit while fewer points are switched on than the transformation needs, a cell isn't a number yet or
+  there are more than 1000 points, and says why. A spline of more than 250 points isn't fitted by
+  itself: use **Compare All** or Apply. A fit stopped with Cancel waits for a point, the layer or the points' system to change
+  (not for another transformation) and says so. **Compare All** shows the RMSE and leave-one-out
   error of every transformation, the recommended one starred, with why one can't be fitted under the
-  table. A warp, Check Fit and Compare All run on a thread of their own with progress and Cancel; a
-  request with `path`, shift and scale, and the browser run where the command runs.
+  table. A warp, the pane's fit and Compare All run on a thread of their own with progress and Cancel, and so does
+  a shift and scale; a warp with `path` writes its file beside the place it is for and puts it there as the layer
+  lands, so a Cancel leaves what was there. The browser, the Assistant, MCP, scripts and tasks run them where the
+  command runs.
 - **Control Point Fit** (`raster.gcpFit`) fits a similarity, affine, projective, second- or
   third-order polynomial, or thin plate spline transform to control points and reports how well
   it holds: each point's residual in pixels and map units, the RMSE, and each point's error when
@@ -3147,10 +3296,19 @@ commands described here aren't on the tab or part of the extension, and run whet
 - **Mosaic Rasters** (`raster.mosaic`) merges tiles of one grid, such as the 1 km tiles of a state
   elevation model, into one raster in their own coordinate system and cell size, optionally
   written to a GeoTIFF: `{"inputs": ["dgm_1.tif", "dgm_2.tif", …], "path": "dem.tif"}`. Inputs
-  are layers or file paths; where they overlap, the first one with data wins. Its section in the
+  are layers or file paths; where they overlap, the first one with data wins, or what `"operator"`
+  says of the inputs with data in that cell, band by band: `"last"` (the last one wins), `"mean"`,
+  `"min"` or `"max"`. The mosaic keeps the first input's data type, no-data value and band names
+  whatever the operator. A mean is refused when an input has a colour table or class names. An
+  operator other than `"first"` takes inputs of one pixel type (or all floating-point): make
+  unlike ones Float32 with Band Math (the expression `b1`) first. In an integer type its values are rounded,
+  halves away from zero, and said with a count; a raster resampled in RustGIS may hold decimals
+  under such a type, so make it Float32 too to keep them. A see-through cell of an image with
+  alpha counts as no data, and a value that comes out equal to the no-data value is said with a
+  count. Its section in the
   Workflows pane (Analyze › Workflows, or Command Search) lists them in that order: **Add** puts a
   raster layer at the end, **Add File…** a file read as the mosaic runs and not added to the map,
-  and ↑ and ↓ move one. **Name** is the new layer's (by default the first input's, with
+  and ↑ and ↓ move one. **Overlap** is the operator. **Name** is the new layer's (by default the first input's, with
   `_mosaic`), and **GeoTIFF › Choose…** writes the file too (none by default). In the desktop app
   it runs on a thread of its own, its progress and Cancel in the pane, and a GeoTIFF it writes
   replaces the file only once it is done (Cancel leaves the file as it was). The web app's section
@@ -3166,6 +3324,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   run it from the Script pane, the AI Assistant, the command line or Python. The result is a new
   layer (`name`, by default the layer's name with "projected"), and with `path` a cloud-optimised
   GeoTIFF too.
+  - **Exactness:** `nearest`, `bilinear` and `cubic` transform some cells of each row exactly and
+    interpolate the others, checking along the way that the two agree to about 0.0005 of a pixel of
+    the raster (gdalwarp allows 0.125 by default). A cell whose centre lies that near the edge of a
+    pixel can take the pixel beside it.
   - **The grid:** `crs` (by default the layer's), `cellSize` in its units (one number, or
     `[x, y]`; by default about the layer's pixel there), `origin`, a point a cell corner falls on
     (`[0, 0]` by default, so cell corners are whole multiples of the cell size and any two rasters
@@ -3291,10 +3453,11 @@ and a **Mann–Kendall** test of whether the trend is significant.
     again. A file's no-data value is skipped, from its header or from its asset's metadata
     (`raster:bands` `nodata`). Where two tiles' files overlap on a date (items without a tile
     name are told apart by footprint), a cell is the mean of their values, while the data cube on
-    the map shows one of them. This source is given as parameters (a script, the assistant, the
-    command line); on the desktop, `cube.trend` waits for the search and the reads with no Cancel,
-    the app with it, as for a Zarr store's address, so keep the area and period small there, or
-    run a large one from the command line (see **Long runs** below). The web app reads it too
+    the map shows one of them. This source is given as parameters (Command Search, a script, the
+    assistant, the command line). In the desktop app, one run from Command Search searches and
+    reads on a thread of its own, with progress and **Cancel**, as for a Zarr store's address; from
+    a script or the assistant the app waits for it with no Cancel, so keep the area and period
+    small there, or run a large one from the command line (see **Long runs** below). The web app reads it too
     (see **In the web app** below).
   - an entry of the catalog of data cubes (see [Web data](web-data.md)), by its id: `{"cube":
     "bdc-mod13q1-ndvi", "bbox": [-46, -10.95, -40.35, -2.7], "start": "2001", "end": "2025"}`
@@ -3345,8 +3508,9 @@ and a **Mann–Kendall** test of whether the trend is significant.
   million values a piece, 50 million pairs of dates for a trend), the summaries waiting to be
   added hold at most 512 MB together, and the files' servers have to allow the browser's requests
   (CORS). A layer, a raster's bands or a Zarr variable is worked out in the call, as before.
-- **Long runs:** in the desktop app, a trend run from the Script pane or the assistant waits with no
-  Cancel, so it takes a tenth of the panes' limit on pairs compared (2 billion), as Python does.
+- **Long runs:** in the desktop app, a trend run from Command Search takes the panes' limit on
+  pairs compared (20 billion). One run from the Script pane or the assistant waits with no Cancel,
+  so it takes a tenth of that (2 billion), as Python does.
   `rustgis-cli run`, where nothing but a shell waits on it, takes the panes' limit (20 billion):
   Piauí's 576 composites at about 1 km with the seasonal test (about 4.4 billion pairs)
   run in one call there, and `rustgis-cli run` prints its progress (`cube.trend: 42%`). There, a
@@ -3461,7 +3625,8 @@ and firstDate is the data cube summary's only.
   cell, and 4 more for the best date's rank).
   `rustgis-cli run` takes a STAC collection's search up to
   10,000 items, as for a trend (the app and Python 2,000), and prints a summary's progress
-  (`cube.reduce: 42%`). The layers
+  (`cube.reduce: 42%`). In the desktop app, one run from Command Search reads on a thread of its
+  own, with progress and **Cancel**. The layers
   are named after what they hold (`NDVI mean 2001`, `NDVI mean 2001–2025 month 03`, or the
   `"name"` given and the group) and kept in the project as GeoTIFFs.
 

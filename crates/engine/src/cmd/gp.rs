@@ -13,6 +13,8 @@ use super::{need_layers, ps};
 use crate::project_log::now_ms;
 use crate::{CmdResult, CommandSpec as C, GpRecord, OnACopy, Session};
 
+pub mod extract;
+
 pub fn commands() -> Vec<C> {
     vec![
         C::new("gp.run", "Run Tool", "Analyze › Geoprocessing", run).roles(&[crate::ParamRole { key: "params", role: crate::Role::ToolParams }]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"tool": tool id, "params": {...} (a layer by name; a standalone table by name or id)}"#),
@@ -774,6 +776,21 @@ pub fn plugin_start(s: &mut Session, tool: &str, params: &Value) -> Result<Plugi
         let (said, lost) = inputs.said();
         Ok((job, full_ids(&inputs.loaded), said, lost))
     })?;
+    let id = register_run(s, spec, resolved, params, &continuation, (full_ids, said, lost));
+    Ok(PluginRun { id, tool: spec.id, job, continuation })
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub mod worker;
+
+fn register_run(
+    s: &mut Session,
+    spec: &rustgis_analysis::ToolSpec,
+    resolved: &Value,
+    params: &Value,
+    continuation: &crate::policy::Continuation,
+    (full_ids, said, lost): (FullIds, Vec<String>, Vec<LossMessage>),
+) -> u64 {
     // What reading its inputs said (a streamed or converted input's notes, a raster's held
     // overview for a file read in place), said now: the run's result is the plugin's own.
     if !said.is_empty() {
@@ -801,7 +818,7 @@ pub fn plugin_start(s: &mut Session, tool: &str, params: &Value) -> Result<Plugi
     if s.plugin_runs.len() > MAX_ASYNC_RUNS {
         s.plugin_runs.remove(0);
     }
-    Ok(PluginRun { id, tool: spec.id, job, continuation })
+    id
 }
 
 /// Whether a run from [`plugin_start`] still waits for its result: opening or creating a
@@ -930,7 +947,7 @@ pub struct ToolRun {
 /// What a [`ToolRun`] made, for [`tool_complete`].
 pub struct ToolDone {
     inputs: Vec<rustgis_data::provenance::Fingerprint>,
-    result: Result<rustgis_analysis::ToolResult, String>,
+    pub(crate) result: Result<rustgis_analysis::ToolResult, String>,
     full_ids: FullIds,
     /// The coordinate systems its thread converted through ([`crate::PendingRun::crs_converted`]).
     crs_converted: Vec<(String, String)>,
@@ -943,6 +960,11 @@ impl ToolRun {
     /// Reads the tool's inputs and runs it, blocking until it ends; `control` stops it and counts
     /// its progress (see [`rustgis_analysis::control`]).
     pub fn run(self, control: &std::sync::Arc<rustgis_analysis::control::Control>) -> ToolDone {
+        // The worker thread does not inherit the admitting thread's file policy.
+        rustgis_data::open_guard::with_guard(self.continuation.open_guard(), || self.run_guarded(control))
+    }
+
+    fn run_guarded(self, control: &std::sync::Arc<rustgis_analysis::control::Control>) -> ToolDone {
         let captured = self.capture_inputs.then(rustgis_data::provenance::Capture::start);
         let ToolRun { pin, continuation, snap, params, .. } = self;
         let spec = pin.spec();
@@ -1147,6 +1169,8 @@ pub(crate) struct ScriptRead {
     value: Box<dyn std::any::Any + Send>,
     /// Worker-created `(map, layer id, instance)` identities installed by this read during recording.
     created_layers: Vec<(u64, u32, u64)>,
+    /// The task step whose query this is ([`keep_step_query`]).
+    step: Option<usize>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1166,8 +1190,29 @@ pub(crate) fn record_read_with_layers<T: Send + 'static>(
     created_layers: Vec<(u64, u32, u64)>,
 ) {
     if let Some(Ahead::Recording(ran)) = &mut s.tools_ahead {
-        ran.push(RanAhead::Read(ScriptRead { command, params: params.clone(), value: Box::new(value), created_layers }));
+        ran.push(RanAhead::Read(ScriptRead { command, params: params.clone(), value: Box::new(value), created_layers, step: None }));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// How many results the copy has recorded so far.
+pub(crate) fn recorded_len(s: &Session) -> usize {
+    match &s.tools_ahead {
+        Some(Ahead::Recording(ran)) => ran.len(),
+        _ => 0,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Marks the query task step `step` recorded since the copy had `since` results, so it is kept by
+/// step ([`RanAheads::sql_steps`]) as a prepared one is: a tool before it that isn't taken then
+/// doesn't send the query back to the window (#5670). Returns the bytes its rows hold.
+pub(crate) fn keep_step_query(s: &mut Session, since: usize, step: usize) -> usize {
+    let Some(Ahead::Recording(ran)) = &mut s.tools_ahead else { return 0 };
+    let Some(RanAhead::Read(read)) = ran.get_mut(since..).and_then(<[RanAhead]>::last_mut) else { return 0 };
+    let Some(query) = read.value.downcast_ref::<super::layer::PreparedSql>() else { return 0 };
+    read.step = Some(step);
+    query.materialized_bytes()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1297,8 +1342,12 @@ pub(crate) struct RanAheads {
     /// Selection effects and inner reads keep the parent admission through live replay.
     pub(crate) selection_admission: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
     grids: Vec<crate::image_grid::Prepared>,
-    /// Trailing `layer.addSql` queries prepared past the script's copy-ahead prefix (#4846).
+    /// `layer.addSql` queries by script line or task step: those prepared past the copy-ahead
+    /// prefix (#4846), and a task's own that the copy ran (#5670).
     pub(crate) sql_steps: std::collections::VecDeque<(usize, super::layer::PreparedSql)>,
+    /// The task or notebook run ahead, its name and content as they were then (#5670): changed by
+    /// the time it lands, it is refused.
+    pub(crate) item: Option<(String, Value)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1317,6 +1366,7 @@ impl RanAheads {
             selection_admission: None,
             grids: Vec::new(),
             sql_steps,
+            item: None,
         }
     }
 }
@@ -1397,6 +1447,17 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         Some(crate::image_grid::Ahead::Recording(read)) => read,
         _ => Vec::new(),
     };
+    let mut sql_steps = std::collections::VecDeque::new();
+    let tools = tools
+        .into_iter()
+        .filter_map(|ran| match ran {
+            RanAhead::Read(ScriptRead { step: Some(step), value, .. }) => {
+                sql_steps.extend(value.downcast::<super::layer::PreparedSql>().ok().map(|query| (step, *query)));
+                None
+            }
+            ran => Some(ran),
+        })
+        .collect();
     RanAheads {
         tools,
         created_layers,
@@ -1407,7 +1468,8 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         grids,
         retained: None,
         selection_admission: s.selection_admission.clone(),
-        sql_steps: std::collections::VecDeque::new(),
+        sql_steps,
+        item: None,
     }
 }
 
@@ -3759,7 +3821,7 @@ fn clip_extent_request(
         if i.is_multiple_of(256) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        if geographic && let Some(rustgis_data::Geometry::Polygon(polys)) = row.geometry() {
+        if geographic && let Some(rustgis_data::Geometry::Polygon(polys)) = row.geometry().as_deref() {
             for outer in polys.iter().filter_map(|rings| rings.first()) {
                 ring.clear();
                 ring.extend(outer.iter().map(|&p| to.point(p).unwrap_or(Coord::new(f64::NAN, f64::NAN))));
@@ -4338,7 +4400,7 @@ pub(crate) fn bent_edges(original: &Dataset, converted: &Dataset, work: Crs) -> 
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
         let (Some(g), Some(h)) = (f.geometry(), c.geometry()) else { continue };
-        for ((part, ring), (held, _)) in parts(g).into_iter().zip(parts(h)) {
+        for ((part, ring), (held, _)) in parts(&g).into_iter().zip(parts(&h)) {
             // Each vertex converted once, not once for each edge it ends, keeping only the last
             // one converted and the first (for a ring's closing edge): the edges come in order.
             let first = part.first().and_then(|c| to_lonlat.point(*c));
@@ -4505,7 +4567,7 @@ fn extent_rows_of(
             rustgis_data::progress::check().map_err(|e| format!("{name}: {e}"))?;
         }
         match r.geometry() {
-            Some(g) if meets(g) => rows.push(i),
+            Some(g) if meets(&g) => rows.push(i),
             Some(_) => {}
             None if query.as_ref().is_none_or(|q| q.matches(ds, i, &query_env)) => no_geometry += 1,
             None => {}
@@ -4703,6 +4765,21 @@ impl Inputs for MapInputs<'_> {
     fn table_names(&self) -> Vec<String> {
         self.snap.tables.iter().map(|t| t.dataset.name.clone()).collect()
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_input(&self, path: &str, what: &str) -> Result<Box<dyn rustgis_analysis::FileReader>, String> {
+        if path.is_empty() {
+            return Err(format!("{what} is required"));
+        }
+        rustgis_data::open_guard::check(std::path::Path::new(path)).map_err(|e| format!("{what}: {e}"))?;
+        let file = std::fs::File::open(path).map_err(|e| format!("{what} '{path}' can't be opened: {e}"))?;
+        let metadata = file.metadata().map_err(|e| format!("{what}: {e}"))?;
+        if !metadata.is_file() {
+            return Err(format!("{what}: choose a regular file"));
+        }
+        Ok(Box::new(file))
+    }
+
     fn vector_to_pmtiles(
         &self,
         dataset: &Dataset,
@@ -4716,7 +4793,7 @@ impl Inputs for MapInputs<'_> {
         let out = self.file_within(file_name, |limit| export_within(dataset, rows, min_zoom, max_zoom, source_layer, limit))?;
         Ok((out.bytes, out.messages))
     }
-    fn raster_to_pmtiles(&self, layer: &str, min_zoom: u8, max_zoom: u8, file_name: &str) -> Result<Vec<u8>, String> {
+    fn raster_to_pmtiles(&self, layer: &str, min_zoom: u8, max_zoom: u8, webp: bool, file_name: &str) -> Result<Vec<u8>, String> {
         let map = &self.snap.map;
         let layer = map.layer_by_name(layer).ok_or_else(|| format!("no raster layer named '{layer}'"))?;
         let raster = layer.raster.as_ref().ok_or_else(|| format!("no raster layer named '{}'", layer.name))?;
@@ -4731,7 +4808,7 @@ impl Inputs for MapInputs<'_> {
         self.file_within(file_name, |limit| {
             raster.open_guard.with(|| {
                 let tone = layer.tone.as_ref();
-                crate::render::raster_export::export_within(raster, layer.anonymous, tone, min_zoom, max_zoom, opacity, limit)
+                crate::render::raster_export::export_within(raster, layer.anonymous, tone, min_zoom..=max_zoom, opacity, webp, limit)
             })
         })
     }
@@ -4833,7 +4910,7 @@ impl Inputs for MapInputs<'_> {
                     if i.is_multiple_of(256) {
                         rustgis_data::progress::check().map_err(|err| format!("{}: {err}", l.name)).inspect_err(|_| failed = true)?;
                     }
-                    if r.geometry().is_some_and(&meets) {
+                    if r.geometry().is_some_and(|g| meets(&g)) {
                         inside = true;
                         break;
                     }
@@ -6393,7 +6470,7 @@ pub(crate) struct PendingFile {
 impl PendingFile {
     /// Whether an export command made it ([`queue_export`]).
     pub(crate) fn is_export(&self) -> bool {
-        matches!(self.from, Delivery::Export(_))
+        !matches!(self.from, Delivery::Tool { .. })
     }
 }
 
@@ -6403,6 +6480,8 @@ enum Delivery {
     Tool { record: Box<GpRecord>, losses: Vec<LossMessage> },
     /// What the export says and does once its file is out, its bytes moved to the queue.
     Export(Box<super::exports::Wrote>),
+    /// The download has an identity but still needs more ranges.
+    Extract(Box<extract::Job>),
 }
 
 /// Queues a tool's file output for download under the name its `output` parameter gives (a name,
@@ -6493,7 +6572,7 @@ fn file_delivered(s: &mut Session, p: &Value) -> CmdResult {
     let id = p.get("id").and_then(Value::as_u64).ok_or("id is required")?;
     let i = s.file_outputs.iter().position(|f| f.id == id).ok_or("no pending file with that id")?;
     s.gp_file_owner(&s.file_outputs[i].continuation)?;
-    if s.file_outputs[i].bytes.is_some() {
+    if s.file_outputs[i].bytes.is_some() || matches!(s.file_outputs[i].from, Delivery::Extract(_)) {
         return Err("the file has not been handed to the download service".into());
     }
     let file = s.file_outputs.remove(i);
@@ -6503,6 +6582,7 @@ fn file_delivered(s: &mut Session, p: &Value) -> CmdResult {
     }
     let (mut record, losses) = match file.from {
         Delivery::Tool { record, losses } => (*record, losses),
+        Delivery::Extract(_) => return Err("PMTiles extraction is still running".into()),
         Delivery::Export(wrote) => {
             // An export leaves the project as it is: no Undo step for finishing one.
             s.request_only = true;
@@ -6607,7 +6687,7 @@ pub(in crate::cmd) fn refuse_own_source(s: &Session, path: &std::path::Path) -> 
                     layer.dataset.source.as_deref(),
                     layer.raster.as_ref().and_then(|raster| raster.path.as_deref()),
                 ];
-                if sources.into_iter().flatten().any(|source| names_file(source, &destination)) {
+                if sources.into_iter().flatten().any(|source| names_file(rustgis_map::paths::local_path(source), &destination)) {
                     return Err(format!("destination is the source of layer '{}'; choose a different output file", layer.name));
                 }
             }
@@ -6620,7 +6700,7 @@ pub(in crate::cmd) fn refuse_own_source(s: &Session, path: &std::path::Path) -> 
             }
         }
         for table in &s.project.tables {
-            if table.dataset.source.as_deref().is_some_and(|source| names_file(source, &destination)) {
+            if table.dataset.source.as_deref().is_some_and(|source| names_file(rustgis_map::paths::local_path(source), &destination)) {
                 return Err(format!("destination is the source of table '{}'; choose a different output file", table.dataset.name));
             }
         }
@@ -7100,6 +7180,17 @@ mod file_tests {
         assert_eq!(files[0].1, "Elevation.pmtiles");
         assert!(files[0].2.starts_with(b"PMTiles\x03"));
         assert_eq!(*files[0].2, expected, "layer and group transparency are both applied");
+        let params =
+            |format: &str| json!({"tool":"rasterToPmtiles","params":{"input":"Elevation","minZoom":0,"maxZoom":0,"format":format}});
+        s.run("gp.run", &params("PNG")).unwrap();
+        assert_eq!(*s.take_gp_files()[0].2, expected);
+        s.run("gp.run", &params(" webp ")).unwrap();
+        let webp = s.take_gp_files();
+        assert_eq!(webp[0].2[99], 4, "PMTiles v3 WebP tile type");
+        assert!(webp[0].2.windows(8).any(|w| w == b"WEBPVP8L"), "lossless WebP payload");
+        let error = s.run("gp.run", &params("JPEG")).unwrap_err();
+        assert!(error.contains("PNG, WebP"), "{error}");
+        assert!(s.take_gp_files().is_empty());
         assert_eq!(s.map().layers.len(), 1);
         assert!(
             s.run("gp.run", &json!({"tool": "rasterToPmtiles", "params": {"input": "Elevation", "minZoom": 2, "maxZoom": 1}})).is_err()
@@ -8143,6 +8234,19 @@ mod file_permission_tests {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tool_inputs_check_the_installed_guard_at_open() {
+        use rustgis_data::open_guard::{Guard, with_guard};
+        let s = test_session();
+        let inputs = map_inputs(&s, None, &json!({}), Tiled::File).unwrap();
+        let path = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let guard = Guard::new(vec![path.parent().unwrap().to_owned()], std::slice::from_ref(&path), "use another file");
+        let open = || inputs.open_input(path.to_str().unwrap(), "Input");
+        assert!(with_guard(Some(guard), open).is_err_and(|e| e.contains("use another file")));
+        assert!(open().is_ok());
+    }
 
     fn test_session() -> Session {
         let mut s = Session::new(crate::Project::default());
@@ -11322,7 +11426,7 @@ mod raster_input_tests {
         s.map_mut().add_raster("preview".to_string(), layer);
         let inputs = map_inputs(&s, None, &json!({}), Tiled::File).unwrap();
         let started = web_time::Instant::now();
-        let refused = inputs.raster_to_pmtiles("preview", 0, 1, "preview.pmtiles").unwrap_err();
+        let refused = inputs.raster_to_pmtiles("preview", 0, 1, false, "preview.pmtiles").unwrap_err();
         assert!(refused.contains("preview: the raster overview is still being read"), "{refused}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "waited {:?}", started.elapsed());
     }
@@ -12880,8 +12984,8 @@ mod env_extent_tests {
         s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "B"], "output": "MergedZM"}})).unwrap();
         let kept = &s.map().layer_by_name("MergedZM").unwrap().dataset;
         assert_eq!(kept.features.len(), 1);
-        assert_eq!(kept.features.zm(0).and_then(rustgis_data::Zm::z), Some(&[12.5][..]));
-        assert_eq!(kept.features.zm(0).and_then(rustgis_data::Zm::m), Some(&[3.25][..]));
+        assert_eq!(kept.features.zm(0).as_deref().and_then(rustgis_data::Zm::z), Some(&[12.5][..]));
+        assert_eq!(kept.features.zm(0).as_deref().and_then(rustgis_data::Zm::m), Some(&[3.25][..]));
         assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
 
         // Without an extent, both contribute so the agreement rule drops Z and M with a notice.
@@ -13387,7 +13491,7 @@ mod large_select_tests {
             let l = s.map().layer_by_name("Grid").unwrap();
             let within =
                 |g: Option<&Geometry>| matches!(g, Some(Geometry::Point(c)) if (0.0..=40.0).contains(&c.x) && (0.0..=40.0).contains(&c.y));
-            sorted_ids(s, &mut (0..l.dataset.features.len()).filter(|&r| within(l.dataset.features.geometry(r))))
+            sorted_ids(s, &mut (0..l.dataset.features.len()).filter(|&r| within(l.dataset.features.geometry(r).as_deref())))
         };
         let params = json!({"input": "Grid", "select": "Area", "relationship": "Intersects", "mode": "new"});
         let run_until_finish = |s: &mut Session, then: Extent| {

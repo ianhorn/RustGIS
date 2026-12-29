@@ -5335,10 +5335,11 @@ dependencies = [
 
 [[package]]
 name = "rustgis"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "eframe",
  "egui",
+ "egui_kittest",
  "embed-resource",
  "log",
  "muda",
@@ -5351,13 +5352,14 @@ dependencies = [
  "rustgis-keychain",
  "rustgis-ui-egui",
  "serde_json",
+ "tempfile",
  "tiny-skia 0.12.0",
  "winit",
 ]
 
 [[package]]
 name = "rustgis-analysis"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "a5",
  "foldhash 0.2.0",
@@ -5375,7 +5377,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-assistant"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.23.1",
  "crc32fast",
@@ -5397,7 +5399,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-cli"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "image",
  "rustgis-assistant",
@@ -5410,7 +5412,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-data"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5481,7 +5483,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-engine"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -5517,7 +5519,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-geolibre"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "flate2",
  "log",
@@ -5534,7 +5536,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-geom"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "geographiclib-rs",
  "proptest",
@@ -5544,7 +5546,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-keychain"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "apple-native-keyring-store",
  "keyring-core",
@@ -5555,7 +5557,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-map"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5571,7 +5573,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-mobile"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "android_logger",
  "base64 0.23.1",
@@ -5598,7 +5600,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-plugins"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -5618,10 +5620,11 @@ dependencies = [
 
 [[package]]
 name = "rustgis-python"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "pyo3",
  "pyo3-build-config",
+ "rustgis-assistant",
  "rustgis-cli",
  "rustgis-data",
  "rustgis-engine",
@@ -5631,7 +5634,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-render"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "ab_glyph",
  "base64 0.23.1",
@@ -5660,12 +5663,13 @@ dependencies = [
 
 [[package]]
 name = "rustgis-tiles"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "brotli 9.0.0",
  "brotli-decompressor 6.0.1",
+ "flate2",
  "geo 0.33.1",
  "getrandom 0.4.4",
  "image",
@@ -5687,7 +5691,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-ui-egui"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.23.1",
  "bytemuck",
@@ -5716,7 +5720,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-ui-touch"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "egui",
  "egui_kittest",
@@ -5728,7 +5732,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-web"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "eframe",
  "egui",
@@ -8315,9 +8319,10 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "serde_json",
+ "sevenz-rust2",
 ]
 
 [[package]]
@@ -8351,9 +8356,9 @@ checksum = "6a7947b754c504609dca276b5904e1049423769126de1dcd8259d96b43a5a764"
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "5.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+checksum = "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -8421,9 +8426,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.0"
+version = "5.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+checksum = "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

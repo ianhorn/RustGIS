@@ -9,7 +9,7 @@
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
 
-use rustgis_engine::cmd::geolens::{LOGIN, MAX_DESCRIPTION, STOPPED_AT_WARNINGS, description, same_server, tags};
+use rustgis_engine::cmd::geolens::{LOGIN, MAX_DESCRIPTION, SEVERAL_DATASETS, STOPPED_AT_WARNINGS, description, same_server, tags};
 
 use crate::theme::{Tokens, semibold};
 use crate::{RustGisApp, i18n};
@@ -144,8 +144,8 @@ pub struct State {
 enum Ask {
     /// The project names the server and was published there from another computer.
     Server { command: &'static str, params: Value, key: Key },
-    /// The layer was last published to its dataset from another project file.
-    Update { from: String, params: Value, key: Key },
+    /// The layer was published to its dataset from another project file (`from`, where known).
+    Update { from: Option<String>, params: Value, key: Key },
 }
 
 /// One thing a run said.
@@ -190,9 +190,12 @@ enum Outcome {
         save: bool,
         /// Whether the project had unsaved changes then: saving them answers `save`.
         unsaved: bool,
-        key_taken: bool,
-        /// The project the dataset was last published from, when updating it needs the user's yes.
-        update: Option<String>,
+        /// Whether a new key is the way out: the server gave the layer's to someone else, or two
+        /// maps each have a dataset for the layer.
+        new_key: bool,
+        /// Whether updating the dataset needs the user's yes, and the project it was last published
+        /// from, where that is known.
+        update: Option<Option<String>>,
     },
 }
 
@@ -318,7 +321,7 @@ fn item(app: &RustGisApp, selection: &Selection, name: &str) -> Item {
 fn must_ask(app: &RustGisApp, server: &str) -> bool {
     let opened = app.session.opened;
     !app.ui.geolens.trusted.iter().any(|(o, s)| *o == opened && same_server(s, server))
-        && app.session.project.shared.iter().filter(|i| i.kind == KIND).filter_map(|i| i.remote.as_ref()).any(|r| {
+        && app.session.project.shared.iter().filter_map(|i| i.remote.as_ref()).any(|r| {
             same_server(&r.server, server)
                 && app.session.connections.find(&r.connection).is_none_or(|c| !same_server(api_address(&c.address), server))
         })
@@ -479,10 +482,12 @@ fn unsaved(app: &RustGisApp) -> bool {
 /// A refusal: its text, and whether saving the project, publishing as new or a yes to updating
 /// is its way out.
 fn refused(command: &'static str, e: &str, unsaved: bool, key: &Key) -> Outcome {
-    let update = key.other_project.clone().filter(|_| command == PUBLISH && e.starts_with("(publish.update) "));
+    let update = (command == PUBLISH && e.starts_with("(publish.update) ")).then(|| key.other_project.clone());
     let text = match &update {
-        Some(from) => i18n::fmt("This layer was last published to its dataset from {project}, so nothing was sent.", &[("project", from)]),
-        None => in_words(e),
+        Some(Some(from)) => {
+            i18n::fmt("This layer was last published to its dataset from {project}, so nothing was sent.", &[("project", from)])
+        }
+        _ => in_words(e),
     };
     Outcome::Refused {
         command,
@@ -490,38 +495,42 @@ fn refused(command: &'static str, e: &str, unsaved: bool, key: &Key) -> Outcome 
         login: e.starts_with(LOGIN).then(|| key.selection.connection.clone()),
         save: e.starts_with("save the project first"),
         unsaved,
-        key_taken: e.starts_with("Nothing was published. (publish.keytaken) "),
+        new_key: e.starts_with("Nothing was published. (publish.keytaken) ") || e.starts_with(SEVERAL_DATASETS),
         update,
     }
 }
 
 /// The parameters and commands the engine's messages name for a script, and the pane's own words for
 /// them, replaced in this order once each `"item": <id>` is out.
-const FOR_SCRIPTS: [(&str, &str); 11] = [
-    (" (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)", ""),
-    (
-        "; name the item to publish to its dataset, or publish this layer as new (\"asNew\": true), then name its item",
-        ". Choose Publish as New to give this layer a dataset of its own",
-    ),
-    (
-        "to publish this layer to that dataset, run share.analyzeGeoLens first, or publish it as new",
-        "choose Update Existing Dataset where the pane offers it, or Publish as New",
-    ),
-    (
-        "publishing it from this project needs \"update\": true, or publish it as new (\"asNew\": true, then name its item)",
-        "Publish asks before it updates that dataset from this project, and Publish as New makes another one",
-    ),
-    (
-        "; name it to publish to that dataset",
-        ". To publish to that dataset, give this layer the item's name and choose Update Existing Dataset",
-    ),
-    ("run share.analyzeGeoLens for ", "analyze "),
-    ("run share.analyzeGeoLens again", "analyze again"),
-    ("Run share.analyzeGeoLens again", "Analyze again"),
-    ("run share.analyzeGeoLens", "analyze it"),
-    (" (connection.login)", ""),
-    ("Nothing was published. (publish.keytaken) ", "Nothing was published. "),
-];
+fn for_scripts() -> [(&'static str, &'static str); 13] {
+    [
+        (" (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)", ""),
+        (
+            "; name the item to publish to its dataset, or publish this layer as new (\"asNew\": true), then name its item",
+            tl_raw!(". Choose Publish as New to give this layer a dataset of its own"),
+        ),
+        ("; name the item of the map whose dataset to publish to, or publish this layer as new (\"asNew\": true), then name its item", ""),
+        (": publish with \"update\": true to update that dataset, or publish it as new", ""),
+        (
+            "to publish this layer to that dataset, run share.analyzeGeoLens first, or publish it as new",
+            tl_raw!("choose Update Existing Dataset where the pane offers it, or Publish as New"),
+        ),
+        (
+            "publishing it from this project needs \"update\": true, or publish it as new (\"asNew\": true, then name its item)",
+            tl_raw!("Publish asks before it updates that dataset from this project, and Publish as New makes another one"),
+        ),
+        (
+            "; name it to publish to that dataset",
+            tl_raw!(". To publish to that dataset, give this layer the item's name and choose Update Existing Dataset"),
+        ),
+        ("run share.analyzeGeoLens for ", tl_raw!("analyze ")),
+        ("run share.analyzeGeoLens again", tl_raw!("analyze again")),
+        ("Run share.analyzeGeoLens again", tl_raw!("Analyze again")),
+        ("run share.analyzeGeoLens", tl_raw!("analyze it")),
+        (" (connection.login)", ""),
+        ("Nothing was published. (publish.keytaken) ", tl_raw!("Nothing was published. ")),
+    ]
+}
 
 /// An engine message as the pane shows it: what it says for scripts in the pane's own words, and
 /// without the code it starts with, which is for the pane. Messages keeps the engine's text.
@@ -538,7 +547,7 @@ fn in_words(text: &str) -> String {
             said.replace_range(at..at + before.len() + digits + after.len(), "");
         }
     }
-    for (script, pane) in FOR_SCRIPTS {
+    for (script, pane) in for_scripts() {
         said = said.replace(script, pane);
     }
     said
@@ -549,8 +558,8 @@ const STOP_TAIL: &str =
     ", or publish it as new (share.analyzeGeoLens with \"asNew\": true, then share.publishGeoLens with the \"item\" it answers)";
 const UNCODED: &str = ". A warning without a code such as A053 can't be accepted: change what it names and publish again";
 const TOO_MANY: &str = ". A publish can accept at most 64 different warning codes: change what the warnings name and publish again";
-const ACCEPT_HEAD: &str = ". Publish again with \"accept\": [";
-const ACCEPT_TAIL: &str = "] to go ahead";
+const ACCEPT_HEAD: &str = ". Publish again with \"accept\" listing ";
+const ACCEPT_TAIL: &str = " to go ahead";
 
 /// A publish stopped at the server's warnings: what they say, and the codes to accept. The codes
 /// come only from the engine's own closing sentence, the last thing in the message, so nothing the
@@ -637,7 +646,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     {
         app.ui.geolens.running = None;
     }
-    ui.label(RichText::new(tl!("Publish a layer to a GeoLens server, as a dataset you can share from there.")).color(t.text_dim));
+    let about = tl!("Publish a layer to a GeoLens server, as a dataset you can share from there.");
+    ui.label(in_rows(ui, about, egui::TextStyle::Body).color(t.text_dim));
     ui.add_space(6.0);
     choosers(app, ui, t);
     ui.add_space(8.0);
@@ -706,7 +716,7 @@ fn sent(app: &RustGisApp) -> Option<bool> {
 fn details(typed: &mut Details, ui: &mut Ui, t: &Tokens, width: f32) {
     let refused = |ui: &mut Ui, why: Option<String>| {
         if let Some(why) = why {
-            ui.add(egui::Label::new(RichText::new(why).small().color(t.red)).wrap());
+            ui.add(egui::Label::new(in_rows(ui, &why, egui::TextStyle::Small).color(t.red)).wrap());
         }
     };
     let label = ui.label(RichText::new(tl!("Description")).strong());
@@ -739,11 +749,11 @@ fn choosers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     });
     combo.response.labelled_by(label.id);
     if all.is_empty() {
-        ui.label(RichText::new(tl!("The map has no feature layer to publish.")).weak());
+        ui.label(in_rows(ui, tl!("The map has no feature layer to publish."), egui::TextStyle::Body).weak());
     }
     if app.session.map().layers.iter().any(rustgis_engine::map::Layer::is_raster) || !app.session.project.tables.is_empty() {
         let text = tl!("Only feature layers can be published here, so rasters and tables aren't listed.");
-        ui.add(egui::Label::new(RichText::new(text).small().color(t.text_dim)).wrap());
+        ui.add(egui::Label::new(in_rows(ui, text, egui::TextStyle::Small).color(t.text_dim)).wrap());
     }
     ui.add_space(4.0);
     if let Some(place) = place(app) {
@@ -777,20 +787,15 @@ fn choosers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 "The address of the connection {name} doesn't end in /api, as a GeoLens server's does. If it is one, add /api to the address.",
                 &[("name", &name)],
             );
-            ui.add(egui::Label::new(text).wrap());
+            ui.add(egui::Label::new(in_rows(ui, &text, egui::TextStyle::Body)).wrap());
             if ui.button(tl!("Edit Connection…")).clicked() {
                 edit_connection(app, &id);
             }
         }
-        ui.add(
-            egui::Label::new(
-                RichText::new(tl!(
-                    "No saved GeoLens connection. Add an OGC API connection to the server's /api address, with an API key in the X-Api-Key header."
-                ))
-                .weak(),
-            )
-            .wrap(),
+        let none = tl!(
+            "No saved GeoLens connection. Add an OGC API connection to the server's /api address, with an API key in the X-Api-Key header."
         );
+        ui.add(egui::Label::new(in_rows(ui, none, egui::TextStyle::Body).weak()).wrap());
         if ui.button(tl!("New Connection…")).clicked() {
             let opened = app.run_by_user("ui.connection", json!({"kind": "ogcapi"}));
             report_error(app, opened);
@@ -818,9 +823,9 @@ fn actions(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, key: Option<&Key>) {
     let reusable = key
         .filter(|_| ambiguous)
         .and_then(|k| rustgis_engine::cmd::geolens::reusable_item(&app.session, &k.selection.server, k.selection.layer));
-    let key_taken = matches!(
+    let new_key = matches!(
         &app.ui.geolens.outcome,
-        Some((refused, Outcome::Refused { key_taken: true, .. })) if Some(refused) == key
+        Some((refused, Outcome::Refused { new_key: true, .. })) if Some(refused) == key
     );
     let busy = app.ui.geolens.running.is_some() || app.ui.geolens.asking.is_some();
     let why = if key.is_none() {
@@ -858,7 +863,7 @@ fn actions(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, key: Option<&Key>) {
                 .on_disabled_hover_text(why.unwrap_or_default())
                 .clicked();
         }
-        if published || ambiguous || key_taken {
+        if published || ambiguous || new_key {
             let r = ui.add_enabled(why.is_none(), egui::Button::new(tl!("Publish as New")));
             as_new = r
                 .on_hover_text(tl!("Record a new dataset key and leave existing datasets unchanged."))
@@ -867,7 +872,7 @@ fn actions(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, key: Option<&Key>) {
         }
     });
     if let Some(why) = publish_why.filter(|_| !busy) {
-        ui.add(egui::Label::new(RichText::new(why).small().color(t.text_dim)).wrap());
+        ui.add(egui::Label::new(in_rows(ui, why, egui::TextStyle::Small).color(t.text_dim)).wrap());
     }
     let Some(key) = key else { return };
     let mut p = params(app.ui.geolens.target, key.selection.layer, &key.selection.connection);
@@ -882,7 +887,7 @@ fn actions(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, key: Option<&Key>) {
         if let Some(from) = &key.other_project
             && app.ui.geolens.report.as_ref().is_some_and(|(k, _)| k.same_item(key))
         {
-            app.ui.geolens.asking = Some(Ask::Update { from: from.clone(), params: p, key: key.clone() });
+            app.ui.geolens.asking = Some(Ask::Update { from: Some(from.clone()), params: p, key: key.clone() });
             app.ui.geolens.reveal = true;
         } else {
             ask_then_run(app, PUBLISH, p, key.clone());
@@ -897,15 +902,19 @@ fn asking(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, server: bool) {
             "This project was published to {server} through a connection this computer doesn't have. Send requests to it?",
             &[("server", &key.selection.server)],
         ),
-        Some(Ask::Update { from, .. }) => i18n::fmt(
+        Some(Ask::Update { from: Some(from), .. }) => i18n::fmt(
             "This layer was last published to its dataset from {project}. Update that dataset from this project?",
             &[("project", from)],
         ),
+        Some(Ask::Update { from: None, .. }) => tl!(
+            "GeoLens already has this layer's dataset, sent by a copy of this project or before it was closed without saving. Update that dataset from this project?"
+        )
+        .to_string(),
         None => return,
     };
     let (mut go, mut stop, mut fresh) = (false, false, false);
     card(ui, t, t.amber, |ui| {
-        ui.add(egui::Label::new(text).wrap());
+        ui.add(egui::Label::new(in_rows(ui, &text, egui::TextStyle::Body)).wrap());
         ui.horizontal_wrapped(|ui| {
             go = ui.button(if server { tl!("Continue") } else { tl!("Update It") }).clicked();
             if !server {
@@ -1001,10 +1010,10 @@ fn outcome(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, shown: &Key) {
                         });
                     }
                     None => {
-                        ui.label(RichText::new(tl!("The server gave no link to the dataset yet.")).weak());
+                        ui.label(in_rows(ui, tl!("The server gave no link to the dataset yet."), egui::TextStyle::Body).weak());
                     }
                 }
-                ui.add(egui::Label::new(RichText::new(who).color(t.text_dim)).wrap());
+                ui.add(egui::Label::new(in_rows(ui, who, egui::TextStyle::Body).color(t.text_dim)).wrap());
                 // The summary below lists what Analyze said.
                 let below = shown_report(app, shown).map(|r| r.rows.as_slice()).unwrap_or_default();
                 let rows: Vec<&Row> = rows.iter().filter(|r| !below.iter().any(|b| b.code == r.code && b.text == r.text)).collect();
@@ -1016,7 +1025,7 @@ fn outcome(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, shown: &Key) {
                 ui.label(RichText::new(tl!("Nothing was published: the server warns")).font(semibold(13.0)));
                 rows_list(ui, t, None, &warnings.iter().collect::<Vec<_>>());
                 if let Some(why) = why {
-                    ui.add(egui::Label::new(RichText::new(*why).color(t.text_dim)).wrap());
+                    ui.add(egui::Label::new(in_rows(ui, why, egui::TextStyle::Body).color(t.text_dim)).wrap());
                 } else if !codes.is_empty() {
                     let listed = codes.join(", ");
                     let unlisted = warnings.last().is_some_and(|w| w.text.ends_with(UNLISTED));
@@ -1028,7 +1037,7 @@ fn outcome(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, shown: &Key) {
                     } else {
                         i18n::fmt("Accept and Publish goes ahead despite {codes}, this time only.", &[("codes", &listed)])
                     };
-                    ui.add(egui::Label::new(RichText::new(text).color(t.text_dim)).wrap());
+                    ui.add(egui::Label::new(in_rows(ui, &text, egui::TextStyle::Body).color(t.text_dim)).wrap());
                     let r = ui.add_enabled(!long, egui::Button::new(tl!("Accept and Publish")));
                     if r.on_disabled_hover_text(tl!("Shorten the description or the tags first.")).clicked() {
                         // What that publish already accepted stays accepted: its dry run left
@@ -1049,22 +1058,17 @@ fn outcome(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, shown: &Key) {
         Outcome::Unconfirmed(text) => {
             card(ui, t, t.amber, |ui| {
                 ui.label(RichText::new(tl!("Publish status unknown")).font(semibold(13.0)));
-                ui.add(egui::Label::new(RichText::new(text).color(t.text)).wrap().selectable(true));
+                ui.add(egui::Label::new(in_rows(ui, text, egui::TextStyle::Body).color(t.text)).wrap().selectable(true));
             });
         }
-        Outcome::Refused { command, text, login, save: offer_save, key_taken, update: from, .. } => {
+        Outcome::Refused { command, text, login, save: offer_save, new_key, update: from, .. } => {
             card(ui, t, t.red, |ui| {
                 let title = if *command == ANALYZE { tl!("Not analyzed") } else { tl!("Not published") };
                 ui.label(RichText::new(title).font(semibold(13.0)));
-                ui.add(egui::Label::new(RichText::new(text).color(t.text)).wrap().selectable(true));
-                if *key_taken {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(tl!("Choose Publish as New to get a new key. Save the project, then choose Publish."))
-                                .color(t.text_dim),
-                        )
-                        .wrap(),
-                    );
+                ui.add(egui::Label::new(in_rows(ui, text, egui::TextStyle::Body).color(t.text)).wrap().selectable(true));
+                if *new_key {
+                    let then = tl!("Choose Publish as New to get a new key. Save the project, then choose Publish.");
+                    ui.add(egui::Label::new(in_rows(ui, then, egui::TextStyle::Body).color(t.text_dim)).wrap());
                 }
                 edit = login.clone().filter(|_| ui.button(tl!("Edit Connection…")).clicked());
                 if *offer_save {
@@ -1130,9 +1134,8 @@ fn report(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     card(ui, t, t.border_strong, |ui| {
         ui.label(RichText::new(title).font(semibold(13.0)));
         if a.get("onServer").and_then(Value::as_bool) == Some(true) {
-            ui.add(
-                egui::Label::new(tl!("This layer was read from this GeoLens server, so it is already there: nothing is uploaded.")).wrap(),
-            );
+            let there = tl!("This layer was read from this GeoLens server, so it is already there: nothing is uploaded.");
+            ui.add(egui::Label::new(in_rows(ui, there, egui::TextStyle::Body)).wrap());
             if let Some(link) = a.get("link").and_then(Value::as_str) {
                 ui.add(egui::Label::new(RichText::new(link).monospace().small()).wrap().selectable(true));
             }
@@ -1141,7 +1144,7 @@ fn report(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
         let grid = |ui: &mut Ui, label: &str, value: String| {
             ui.label(RichText::new(label).color(t.text_dim));
-            ui.add(egui::Label::new(i18n::shaped(&value)).wrap());
+            ui.add(egui::Label::new(in_rows(ui, &value, egui::TextStyle::Body)).wrap());
             ui.end_row();
         };
         egui::Grid::new("geolens_report").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
@@ -1176,24 +1179,19 @@ fn report(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     } else {
                         i18n::fmt("{name} · {type} · {alias}", &named)
                     };
-                    ui.add(egui::Label::new(i18n::shaped(&line)).wrap());
+                    ui.add(egui::Label::new(in_rows(ui, &line, egui::TextStyle::Body)).wrap());
                 }
             },
         );
         rows_list(ui, t, Some(tl!("Losses and warnings")), &rows);
         if unsaved {
             ui.add_space(4.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(if sent.is_some() {
-                        tl!("Save the project: it keeps the dataset's key, so the next publish updates the same dataset.")
-                    } else {
-                        tl!("Save the project before publishing: it keeps the dataset's key, so the next publish updates the same dataset.")
-                    })
-                    .color(t.text_dim),
-                )
-                .wrap(),
-            );
+            let text = if sent.is_some() {
+                tl!("Save the project: it keeps the dataset's key, so the next publish updates the same dataset.")
+            } else {
+                tl!("Save the project before publishing: it keeps the dataset's key, so the next publish updates the same dataset.")
+            };
+            ui.add(egui::Label::new(in_rows(ui, text, egui::TextStyle::Body).color(t.text_dim)).wrap());
             save = ui.button(tl!("Save Project")).clicked();
         }
     });
@@ -1230,12 +1228,19 @@ fn rows_list(ui: &mut Ui, t: &Tokens, title: Option<&str>, rows: &[&Row]) {
                 let color = if r.error { t.red } else { t.amber };
                 ui.label(RichText::new(format!("[{code}]")).small().monospace().color(color));
             }
-            ui.add(egui::Label::new(i18n::shaped(&r.text)).wrap().selectable(true));
+            ui.add(egui::Label::new(in_rows(ui, &r.text, egui::TextStyle::Body)).wrap().selectable(true));
         });
         if let Some(fix) = r.fix {
-            ui.add(egui::Label::new(RichText::new(i18n::t(fix)).small().color(t.text_dim)).wrap());
+            ui.add(egui::Label::new(in_rows(ui, i18n::t(fix), egui::TextStyle::Small).color(t.text_dim)).wrap());
         }
     }
+}
+
+/// `text` broken to the width left, so its first words are on the first row in a right-to-left
+/// interface too ([`i18n::fit_display_cached`]); any other text is left to the label's wrapping.
+fn in_rows(ui: &Ui, text: &str, style: egui::TextStyle) -> RichText {
+    let font = style.resolve(ui.style());
+    RichText::new(i18n::fit_display_cached(ui, text, &font)).text_style(style)
 }
 
 /// A framed block with a coloured edge.

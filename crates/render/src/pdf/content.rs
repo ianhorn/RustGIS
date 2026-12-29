@@ -800,12 +800,13 @@ fn function(stops: &[(f32, Color)], alpha: bool) -> String {
     format!("<< /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{}] /Encode [{encode}] >>", pieces.join(" "), bounds.join(" "))
 }
 
-/// The PDF name of a blend mode.
+/// The PDF name of a blend mode. PDF has none that sums colours: Screen is the nearest, and
+/// can be darker ([`super::say_additive`] says so).
 fn blend_name(b: Blend) -> &'static str {
     match b {
         Blend::Normal => "Normal",
         Blend::Multiply => "Multiply",
-        Blend::Screen => "Screen",
+        Blend::Screen | Blend::Add => "Screen",
         Blend::Overlay => "Overlay",
         Blend::Darken => "Darken",
         Blend::Lighten => "Lighten",
@@ -904,6 +905,41 @@ mod tests {
         d.fill(rect(0.0, 170.0, 190.0, 120.0), Brush::Solid(Color::from_rgba8(250, 220, 0, 255)), FillRule::Winding, Transform::identity());
         d.end_group();
         d
+    }
+
+    /// Cancel stops a document at the next of its items it looks at, and it is no file then (#2008).
+    #[test]
+    fn a_cancelled_document_is_an_error() {
+        /// Cancelled at look number `.1`, from 0.
+        struct After(std::sync::atomic::AtomicU32, u32);
+        impl rustgis_data::progress::Probe for After {
+            fn cancelled(&self) -> bool {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.1
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let mut d = Drawing::new(100.0, 100.0);
+        for i in 0..1000 {
+            d.fill(rect(i as f32 / 10.0, 0.0, 1.0, 9.0), Brush::Solid(Color::BLACK), FillRule::Winding, Transform::identity());
+        }
+        let pages = [Page::drawing(d, 100.0, 100.0)];
+        let limit = rustgis_data::capped::Limit::none();
+        let whole = crate::pdf::write_within(&pages, "Lines", &limit).unwrap();
+        let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(After(0.into(), 2))));
+        let e = crate::pdf::write_within(&pages, "Lines", &limit).unwrap_err().to_string();
+        assert!(!whole.is_empty() && e.contains("cancelled"), "{e}");
+        assert!(crate::pdf::write(&pages, "Lines").is_empty(), "nor part of one");
+
+        // A stream looks for itself, however few items were asked about since the last look.
+        let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(After(0.into(), 1))));
+        let mut out = Vec::new();
+        let mut doc = crate::pdf::Doc::new(&mut out);
+        let id = doc.reserve();
+        assert!(!doc.refused() && !doc.refused());
+        doc.stream(id, "", &[b' '; 1000], false);
+        drop(doc);
+        assert!(!String::from_utf8_lossy(&out).contains("stream"));
     }
 
     #[test]

@@ -521,6 +521,7 @@ pub(crate) fn style_points(s: &mut Session, id: u32) {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
 }
 
@@ -775,7 +776,8 @@ fn layer_points(mut l: rustgis_map::Layer) -> Result<Taken, String> {
         if k.is_multiple_of(4096) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        let coords: &[_] = match ds.features.geometry(row) {
+        let shape = ds.features.geometry(row);
+        let coords: &[_] = match shape.as_deref() {
             Some(Geometry::Point(c)) => std::slice::from_ref(c),
             Some(Geometry::MultiPoint(c)) => c,
             Some(_) => {

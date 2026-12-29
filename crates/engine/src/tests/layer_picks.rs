@@ -111,7 +111,7 @@ fn a_layer_that_fails_is_said_and_the_others_are_added() {
         let text = &said[0].0;
         assert!(text.contains("2 of the 4 layers weren't added"), "{text}");
         assert!(text.contains("nope: ") && text.contains("also-nope: "), "{text}");
-        assert!(text.contains("no feature or raster table 'nope'"), "with why: {text}");
+        assert!(text.contains("no feature, raster or attribute table 'nope'"), "with why: {text}");
         // Said once: not also as each layer's own error.
         assert!(s.notices_since(mark).iter().all(|n| !n.error), "{:?}", s.notices_since(mark));
         assert_eq!(s.undo_depth(), 1);
@@ -345,6 +345,36 @@ fn several_tables_of_a_duckdb_database_are_one_undo_step() {
         assert!(said.iter().any(|(t, _)| t.contains("1 of the 3 layers wasn't added") && t.contains("nope")), "{said:?}");
         assert_eq!(s.undo_depth(), 1);
     }
+}
+
+/// Tables and views without a geometry column are counted in a notice, unless one layer is asked for.
+#[test]
+fn the_non_spatial_tables_of_a_duckdb_database_are_said() {
+    if !rustgis_data::source::duckdb::test_runs().unwrap() {
+        return;
+    }
+    let dir = dir("duckdb-non-spatial");
+    let program = rustgis_data::source::duckdb::program().unwrap();
+    let losses_of = |name: &str, sql: &str, p: Value| {
+        let path = dir.0.join(name);
+        assert!(std::process::Command::new(&program).arg(&path).args(["-c", sql]).status().unwrap().success());
+        let mut p = p;
+        p["path"] = json!(path);
+        let mut s = session();
+        let mark = s.notice_mark();
+        s.run("layer.addData", &p).unwrap();
+        losses(&s, mark)
+    };
+    let spatial = "INSTALL spatial; LOAD spatial; CREATE TABLE sites AS SELECT 1 AS id, ST_Point(-90, 35) AS geom;";
+    let mixed = format!(
+        "{spatial} CREATE TABLE inspections AS SELECT 1 AS site_id, 'ok' AS result; CREATE VIEW latest AS SELECT * FROM inspections;"
+    );
+    let said = losses_of("mixed.duckdb", &mixed, json!({}));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].0.ends_with(": 2 table(s) or view(s) not added: no geometry column"), "{said:?}");
+    assert_eq!(said[0].1, Some(LossCode::DroppedTable));
+    assert_eq!(losses_of("spatial.duckdb", spatial, json!({})), []);
+    assert_eq!(losses_of("one.duckdb", &mixed, json!({"layer": "sites"})), []);
 }
 
 #[test]

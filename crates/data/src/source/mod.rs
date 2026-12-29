@@ -213,6 +213,10 @@ impl SourceInfo {
     }
 }
 
+/// What [`columns_note`] says of columns left out for their type.
+pub(crate) const NO_FIELD_FOR: [&str; 2] =
+    ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"];
+
 /// The note of some columns a reader left out, counting them and naming the first 12 with their
 /// kind ("photo (binary)"): `what` says it for one column, then for several. `None` when there
 /// are none.
@@ -465,6 +469,22 @@ pub(crate) fn number_text(
 /// standard requires, so [`not_utf8_note`] says why without a `.cpg` to point to.
 pub const GEOPACKAGE_TEXT: &str = "UTF-8 (GeoPackage)";
 
+/// What a GeoPackage reader says of its generated columns ([`SourceInfo::note_columns`]).
+const GENERATED_LEFT_OUT: [&str; 2] = ["the file computes was left out", "the file computes were left out"];
+
+/// The [`SourceInfo::format`] of a GeoPackage attribute table or view: rows without geometry, read
+/// whole as a standalone table.
+pub const GPKG_TABLE_FORMAT: &str = "GeoPackage table";
+
+/// Whether an attribute table is where QGIS keeps a GeoPackage's layer styles: not data, so it is
+/// neither listed nor added with the whole file, only by name.
+pub fn is_gpkg_style_table(name: &str) -> bool {
+    name.eq_ignore_ascii_case("layer_styles")
+}
+
+/// Said of a GeoPackage added whole that has the table [`is_gpkg_style_table`] names.
+pub const GPKG_STYLES_LEFT_OUT: &str = "1 table of QGIS layer styles not added: \"layer\": \"layer_styles\" adds it";
+
 /// A text field's value from bytes SQLite holds as text or as a blob: the text, or, when they
 /// aren't valid UTF-8, the text with U+FFFD in place of what isn't, counted in `not_utf8`
 /// ([`Batch::not_utf8`], said by [`not_utf8_note`]).
@@ -522,7 +542,32 @@ pub(crate) fn server_date(text: Option<&str>, ty: crate::FieldType, unread: &mut
     gpkg_blob::temporal(Some(text), ty, unread, None, k)
 }
 
-/// Adds the counts of a later read to `counts` ([`Batch::unread_dates`]).
+/// The server identity ([`FeatureSource::postgis_server_id`]) verified on the clients that read a
+/// source's rows, shared by its clones and the sources narrowed from it. A connection's own identity
+/// is that of its latest client, which can be another server than the one an earlier read was on.
+#[derive(Clone, Debug, Default)]
+pub struct RowsServer(std::sync::Arc<std::sync::Mutex<Option<Option<String>>>>);
+
+impl RowsServer {
+    /// Notes that rows were read from the server `id` (`None`: one that doesn't say). Rows from two
+    /// servers are from none that can be named, whatever is read later.
+    pub fn note(&self, id: Option<String>) {
+        let mut slot = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_mut() {
+            None => *slot = Some(id),
+            Some(was) if *was != id => *was = None,
+            Some(_) => {}
+        }
+    }
+
+    /// The server every row read so far came from; the outer `None` when none was read.
+    pub fn read_from(&self) -> Option<Option<String>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+/// Adds the counts of a later read or feature to `counts`, each by its field's position, as
+/// [`Batch::unread_dates`] and the other counts by field are.
 pub fn add_unread_dates(counts: &mut Vec<usize>, more: &[usize]) {
     if counts.len() < more.len() {
         counts.resize(more.len(), 0);
@@ -772,6 +817,11 @@ pub trait FeatureSource: Send + Sync {
     fn postgis_server_id(&self) -> Option<String> {
         None
     }
+    /// Which PostGIS server this source's rows came from, kept up to date by its reads: taken before
+    /// a read, it can be asked after it. `None` for non-PostGIS sources.
+    fn postgis_rows_server(&self) -> Option<RowsServer> {
+        None
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
@@ -820,8 +870,9 @@ pub trait FeatureSource: Send + Sync {
     /// summary batch. Its `matched` is the provider's count of matches: the features visited for
     /// GeoPackage, FlatGeobuf and GeoParquet, the records the index matched for Shapefile (which
     /// may include rows skipped or deleted). The callback must not read a source of the same
-    /// database server: a MySQL, PostGIS or SQL Server walk can hold that connection's only
-    /// client until it ends, so such a read would wait for it for good.
+    /// database server: a MySQL, PostGIS or SQL Server walk can hold a client such a read waits
+    /// for (the shared one, when the server refused the walk its own, or one of a larger PostGIS
+    /// pool), so the two could wait for each other for good.
     fn visit_chunks(&self, _extent: Option<Extent>, _bytes: usize, _visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         Err(DataError::Unsupported("a source that can't be read a chunk at a time".into()))
     }
@@ -1169,6 +1220,26 @@ pub fn open_path_with_crs(
     saved: &[crate::Field],
     crs: Option<crate::raster::Crs>,
 ) -> Result<Box<dyn FeatureSource>> {
+    open_path_at(path, layer.map(parquet::Layer::Listed), saved, crs)
+}
+
+/// [`open_path_with_crs`] for a layer opened before, whose `layer` is the one it kept: a
+/// GeoParquet's is a geometry column alone ([`parquet::Layer::Saved`]).
+pub fn reopen_path_with_crs(
+    path: &Path,
+    layer: Option<&str>,
+    saved: &[crate::Field],
+    crs: Option<crate::raster::Crs>,
+) -> Result<Box<dyn FeatureSource>> {
+    open_path_at(path, layer.map(parquet::Layer::Saved), saved, crs)
+}
+
+fn open_path_at(
+    path: &Path,
+    layer: Option<parquet::Layer>,
+    saved: &[crate::Field],
+    crs: Option<crate::raster::Crs>,
+) -> Result<Box<dyn FeatureSource>> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     match ext(path).as_str() {
         "parquet" | "geoparquet" => parquet::open_any_path(path, &name, layer, crs),
@@ -1180,7 +1251,7 @@ pub fn open_path_with_crs(
             Ok(Box::new(lidar::LidarSource::open_vpc(path, &name, crs, colours)?))
         }
         #[cfg(not(target_arch = "wasm32"))]
-        "gpkg" => Ok(Box::new(gpkg::GpkgSource::open(path, layer)?)),
+        "gpkg" => Ok(Box::new(gpkg::GpkgSource::open(path, layer.map(parquet::Layer::name))?)),
         // Only large GeoJSON files are read in place (see `geojson`); `is_source_name` leaves
         // them out.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1223,6 +1294,25 @@ pub fn open_shared_with_crs(
     layer: Option<&str>,
     crs: Option<crate::raster::Crs>,
 ) -> Result<Box<dyn FeatureSource>> {
+    open_shared_at(file_name, bytes, layer.map(parquet::Layer::Listed), crs)
+}
+
+/// [`open_shared_with_crs`] for a layer opened before ([`reopen_path_with_crs`]).
+pub fn reopen_shared_with_crs(
+    file_name: &str,
+    bytes: std::sync::Arc<Vec<u8>>,
+    layer: Option<&str>,
+    crs: Option<crate::raster::Crs>,
+) -> Result<Box<dyn FeatureSource>> {
+    open_shared_at(file_name, bytes, layer.map(parquet::Layer::Saved), crs)
+}
+
+fn open_shared_at(
+    file_name: &str,
+    bytes: std::sync::Arc<Vec<u8>>,
+    layer: Option<parquet::Layer>,
+    crs: Option<crate::raster::Crs>,
+) -> Result<Box<dyn FeatureSource>> {
     let path = Path::new(file_name);
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     let bytes = Shared(bytes);
@@ -1234,9 +1324,9 @@ pub fn open_shared_with_crs(
         // The desktop reads GeoPackages with SQLite (and its R-tree); the browser, which has no
         // SQLite, with the pure-Rust reader.
         #[cfg(not(target_arch = "wasm32"))]
-        "gpkg" => Ok(Box::new(gpkg::GpkgSource::open_bytes(bytes.as_ref(), layer)?)),
+        "gpkg" => Ok(Box::new(gpkg::GpkgSource::open_bytes(bytes.as_ref(), layer.map(parquet::Layer::name))?)),
         #[cfg(target_arch = "wasm32")]
-        "gpkg" => Ok(Box::new(gpkg_mem::GpkgMemSource::open_shared(bytes, layer)?)),
+        "gpkg" => Ok(Box::new(gpkg_mem::GpkgMemSource::open_shared(bytes, layer.map(parquet::Layer::name))?)),
         other => {
             let _ = layer;
             Err(DataError::Unsupported(other.to_string()))
@@ -1760,10 +1850,16 @@ pub fn layers(path: &Path) -> Result<Vec<String>> {
     match ext(path).as_str() {
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => gpkg::layers(path),
-        // A file of several geometry columns lists them, each a layer of its own.
+        // A file of several geometry columns lists them, each a layer of its own, as one does whose
+        // main column can't be read but another can.
         "parquet" | "geoparquet" => match parquet::geometry_columns(path)? {
-            columns if columns.len() > 1 => Ok(columns),
-            _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
+            columns if columns.names.len() > 1 || (!columns.main && !columns.names.is_empty()) => Ok(columns.names),
+            columns => {
+                let name = open_path(path, None)?.info().name.clone();
+                // A file named as a geometry column of its that can't be read lists its main one's
+                // name: its own would name that column.
+                Ok(if columns.unread.contains(&name) && !columns.names.is_empty() { columns.names } else { vec![name] })
+            }
         },
         _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
     }
@@ -1791,7 +1887,8 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
     let in_parts = src.visits_chunks() || src.visits_extent_chunks();
     let values = if in_parts { 0 } else { info.fields.len().saturating_mul(std::mem::size_of::<crate::Value>()) };
     let row = std::mem::size_of::<Feature>().saturating_add(values);
-    if let Some(rows) = info.count.map(|n| n.saturating_mul(row as u64)).filter(|&rows| rows > budget) {
+    let over = |rows: &u64| *rows > budget && !fits_despite_count(src, budget, row as u64);
+    if let Some(rows) = info.count.map(|n| n.saturating_mul(row as u64)).filter(over) {
         return Err(needing(DataError::Format(refusal.to_string()), Need::AtLeast(rows)));
     }
     if src.remote().is_some() && !src.visits_extent_chunks() {
@@ -1801,6 +1898,13 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
         )));
     }
     materialize_within(src, Some((budget, refusal)))
+}
+
+/// Whether a source whose count is past `budget` has no more rows of `row` bytes than fit it: one
+/// that says its count may be wrong (a GeoPackage's kept count, [`FeatureSource::holds_more_than`])
+/// is asked, so a count left too high by another program doesn't refuse a table that fits.
+fn fits_despite_count(src: &dyn FeatureSource, budget: u64, row: u64) -> bool {
+    src.holds_more_than(budget / row.max(1)) == Some(false)
 }
 
 /// A complete read. A caller's own limit includes its refusal text and covers sources that can
@@ -2198,7 +2302,7 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     let no_memory = || DataError::Format(format!("{}: not enough memory to read the whole layer", info.name));
     // A count that alone is too many rows is refused before reading. It isn't trusted to size the
     // rows: a file's header can claim any count.
-    if let Some(rows) = info.count.and_then(|n| rows_past_budget(n, budget)) {
+    if let Some(rows) = info.count.and_then(|n| rows_past_budget(n, budget)).filter(|_| !fits_despite_count(src, budget, row_bytes)) {
         return Err(needing(too_large(), Need::AtLeast(rows)));
     }
     let builder = crate::columns::ReadBuilder::new(&info.fields);
@@ -2275,6 +2379,18 @@ pub(crate) enum Need {
     Judged { held: u64, fixed: u64, read: u64, of: u64 },
 }
 
+impl Need {
+    /// The bytes it comes to: all of what was read when that is the whole layer, which the refusal
+    /// doesn't say; `None` when nothing was read.
+    pub(crate) fn bytes(self) -> Option<u64> {
+        match self {
+            Need::AtLeast(bytes) => Some(bytes),
+            Need::Judged { held, fixed, read, of } if held > 0 && read > 0 && read >= of => Some(held.saturating_add(fixed)),
+            Need::Judged { held, fixed, read, of } => judged_total(held, fixed, read, of),
+        }
+    }
+}
+
 /// The bytes a partial read projects for the whole layer: `held` scaled from `read` to `of`,
 /// plus `fixed` counted once. `None` when nothing feature-dependent or all of it was read.
 pub(crate) fn judged_total(held: u64, fixed: u64, read: u64, of: u64) -> Option<u64> {
@@ -2288,6 +2404,9 @@ pub(crate) fn judged_total(held: u64, fixed: u64, read: u64, of: u64) -> Option<
 pub(crate) fn needing(e: DataError, need: Need) -> DataError {
     let DataError::Format(text) = e else { return e };
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+    if let Some(bytes) = need.bytes() {
+        read_budget::note_need(bytes);
+    }
     let said = match need {
         Need::AtLeast(bytes) => format!("{NEED_SAID}at least {} MiB.", mib(bytes)),
         Need::Judged { held, fixed, read, of } => match judged_total(held, fixed, read, of) {
@@ -2336,6 +2455,7 @@ fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> Strin
 /// [`whole_read_refusal`] of the layer `name`.
 pub(crate) fn whole_read_refusal_of(name: &str, budget: u64, cap: Option<u64>) -> String {
     let change = budget_setting();
+    let budget = read_budget::said(budget);
     let mib = 1 << 20;
     let limit = if budget.is_multiple_of(mib) { format!("{} MiB", budget / mib) } else { format!("{budget} bytes") };
     // A set cap the memory couldn't give in full says so, or the cap would seem ignored.
@@ -2477,6 +2597,9 @@ pub(crate) struct Reproject {
     t: Option<Transformer>,
     /// The vertical system the source's definition gives beside it, for its reader to record or say.
     vertical: Option<crate::crs_block::CrsBlock>,
+    /// Whether `crs` is the longitude/latitude taken in place of a declared system that can't be
+    /// used, so its datum isn't the source's.
+    assumed: bool,
 }
 
 impl Reproject {
@@ -2544,15 +2667,16 @@ impl Reproject {
                 }
             },
         };
-        Reproject { crs: if t.is_some() { crs } else { Crs::LonLat }, t, vertical: None }
+        let assumed = t.is_none() && crs != Crs::LonLat;
+        Reproject { crs: if t.is_some() { crs } else { Crs::LonLat }, t, vertical: None, assumed }
     }
 
     /// From a coordinate system already known to convert (`None` for longitude/latitude).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn known(found: Option<(Crs, Transformer)>) -> Reproject {
         match found {
-            Some((crs, t)) => Reproject { crs, t: Some(t), vertical: None },
-            None => Reproject { crs: Crs::LonLat, t: None, vertical: None },
+            Some((crs, t)) => Reproject { crs, t: Some(t), vertical: None, assumed: false },
+            None => Reproject { crs: Crs::LonLat, t: None, vertical: None, assumed: false },
         }
     }
 
@@ -2568,16 +2692,23 @@ impl Reproject {
         self.t.is_none()
     }
 
-    /// With the vertical system the source's definition gives beside it.
-    pub(crate) fn with_vertical(mut self, vertical: Option<crate::crs_block::CrsBlock>) -> Reproject {
-        self.vertical = vertical;
+    /// With its coordinates only taken as longitude/latitude, when `assumed`.
+    pub(crate) fn assumed(mut self, assumed: bool) -> Reproject {
+        self.assumed |= assumed;
         self
     }
 
-    /// The vertical system the source's definition gives, else the vertical part of its compound code
-    /// (`EPSG:7415`) ([`SourceInfo::crs_block`]).
+    /// With what the source's definition says heights are in, as far as it can be recorded
+    /// ([`crate::raster::heights::recordable`]).
+    pub(crate) fn with_vertical(mut self, vertical: Option<crate::crs_block::CrsBlock>, notes: &mut crate::loss::Notes) -> Reproject {
+        self.vertical = crate::raster::heights::recordable(vertical, (!self.assumed).then_some(self.crs), notes);
+        self
+    }
+
+    /// What the source's definition says heights are in, else what its code does (the vertical part of
+    /// `EPSG:7415`, the ellipsoid for `EPSG:4979`) ([`SourceInfo::crs_block`]).
     pub(crate) fn vertical(&self) -> Option<crate::crs_block::CrsBlock> {
-        self.vertical.clone().or_else(|| crate::crs_block::CrsBlock::of_epsg(u32::from(self.crs.epsg())))
+        self.vertical.clone().or_else(|| crate::raster::heights::said_by_code(self.crs))
     }
 
     pub(crate) fn label(&self) -> String {
@@ -2857,9 +2988,9 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
     let definition = wkt2.or(wkt1);
     // The vertical system of the definition read. One that can't be recorded is said, and recorded as
     // unknown, not as the one a compound code beside it has.
-    let vertical = |definition: Option<&str>, notes: &mut crate::loss::Notes| {
+    let vertical = |definition: Option<&str>, crs: Crs, notes: &mut crate::loss::Notes| {
         let mut said: crate::loss::Notes = definition.and_then(crate::raster::wkt::vertical_note).into_iter().collect();
-        let vertical = definition.and_then(|d| crate::raster::wkt::vertical_recorded(d, &mut said));
+        let vertical = definition.and_then(|d| crate::raster::wkt::vertical_recorded(d, Some(crs), &mut said));
         notes.extend(said.into_iter().map(|n| n.prefixed(what)));
         vertical
     };
@@ -2887,8 +3018,8 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                     notes.extend(passed_over("its WKT1 definition"));
                 }
                 notes.extend(note.map(|n| n.prefixed(what)));
-                let vertical = vertical(named, notes);
-                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical)));
+                let vertical = vertical(named, crs, notes);
+                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical, notes)));
             }
             // Another body's system that can't be read: not returned here, as the definition path
             // below refuses it, and says a WKT2 it passes over.
@@ -2903,8 +3034,8 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                     notes.push(note.prefixed(what));
                 }
                 // A vertical system is the definition's, whichever gives the horizontal one.
-                let vertical = vertical(named, notes);
-                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical)));
+                let vertical = vertical(named, crs, notes);
+                return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical, notes)));
             }
         }
     }
@@ -2940,7 +3071,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
         let crs = match read {
             Ok((crs, said)) => {
                 let mut said = crate::loss::Notes::from(said);
-                vertical = crate::raster::wkt::vertical_recorded(definition, &mut said);
+                vertical = crate::raster::wkt::vertical_recorded(definition, Some(crs), &mut said);
                 notes.extend(said.into_iter().map(|n| n.prefixed(what)));
                 // An IAU code names another body's system, so an Earth definition read in its
                 // place is said.
@@ -2966,7 +3097,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                 Crs::LonLat
             }
         };
-        return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical)));
+        return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical, notes)));
     }
     if let Some(reproject) = other_body(None, notes) {
         return Some(reproject);
@@ -3055,20 +3186,117 @@ impl<T> Sampler<T> {
     }
 }
 
-impl Sampler<(Feature, bool)> {
-    /// The features kept, each given with whether its geometry kept only some of its parts, and
-    /// what is said of those that did ([`part_kept_note`]): none a full sample left out again.
-    pub(crate) fn features(self) -> (Vec<Feature>, Option<crate::loss::Note>) {
-        let mut part_kept = 0;
+/// What reading a feature's geometry lost.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GeometryLost {
+    /// Whether it kept only some of its parts ([`crate::wkb::drops_members`]).
+    pub(crate) part: bool,
+    /// Whether it had an infinite height or measure, read as missing.
+    pub(crate) infinite: bool,
+}
+
+/// What reading one feature lost, or several: how many of each, those of a field counted as
+/// [`Batch`] counts them.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Lost {
+    part_kept: usize,
+    infinite_zm: u64,
+    pub(crate) unread_dates: Vec<usize>,
+    pub(crate) rounded_dates: Vec<usize>,
+    pub(crate) null_text: Vec<usize>,
+    pub(crate) not_utf8: Vec<usize>,
+    /// Numbers that aren't finite, read as null. [`Lost::say`] leaves these to the reader that
+    /// counts them.
+    pub(crate) nonfinite: Vec<usize>,
+}
+
+/// One thing a feature lost, no larger than one of its values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum OneLoss {
+    PartKept,
+    InfiniteZm,
+    /// A value of the field at `field`, counted in one of [`Lost`]'s lists, by its place there.
+    Value {
+        list: u8,
+        field: usize,
+    },
+}
+
+impl Lost {
+    pub(crate) fn geometry(&mut self, lost: GeometryLost) {
+        self.part_kept += usize::from(lost.part);
+        self.infinite_zm += u64::from(lost.infinite);
+    }
+
+    /// For a [`Sampler`] to keep with the feature: nothing, and no memory, when it lost nothing.
+    pub(crate) fn of_feature(self) -> Option<Box<Lost>> {
+        (self != Lost::default()).then(|| Box::new(self))
+    }
+
+    pub(crate) fn add(&mut self, more: &Lost) {
+        self.part_kept = self.part_kept.saturating_add(more.part_kept);
+        self.infinite_zm = self.infinite_zm.saturating_add(more.infinite_zm);
+        for (counts, more) in [
+            (&mut self.unread_dates, &more.unread_dates),
+            (&mut self.rounded_dates, &more.rounded_dates),
+            (&mut self.null_text, &more.null_text),
+            (&mut self.not_utf8, &more.not_utf8),
+            (&mut self.nonfinite, &more.nonfinite),
+        ] {
+            add_unread_dates(counts, more);
+        }
+    }
+
+    /// Each loss by itself, for a reader that holds many features' losses in little memory.
+    pub(crate) fn each(&self) -> impl Iterator<Item = OneLoss> + '_ {
+        let parts = std::iter::repeat_n(OneLoss::PartKept, self.part_kept);
+        let infinite = (0..self.infinite_zm).map(|_| OneLoss::InfiniteZm);
+        let by_field = [&self.unread_dates, &self.rounded_dates, &self.null_text, &self.not_utf8, &self.nonfinite];
+        let fields = (0u8..).zip(by_field).flat_map(|(list, counts)| {
+            counts.iter().enumerate().flat_map(move |(field, &n)| std::iter::repeat_n(OneLoss::Value { list, field }, n))
+        });
+        parts.chain(infinite).chain(fields)
+    }
+
+    /// Adds back a loss [`Lost::each`] gave.
+    pub(crate) fn add_one(&mut self, loss: OneLoss) {
+        let (list, field) = match loss {
+            OneLoss::PartKept => return self.part_kept += 1,
+            OneLoss::InfiniteZm => return self.infinite_zm += 1,
+            OneLoss::Value { list, field } => (list, field),
+        };
+        let by_field = [&mut self.unread_dates, &mut self.rounded_dates, &mut self.null_text, &mut self.not_utf8, &mut self.nonfinite];
+        if let Some(counts) = by_field.into_iter().nth(list.into()) {
+            unread_date(counts, field);
+        }
+    }
+
+    /// Adds it to what `out` says, but for `nonfinite`, which its reader says.
+    pub(crate) fn say(&self, out: &mut Batch) {
+        out.notes.extend(part_kept_note(self.part_kept));
+        out.notes.count_infinite_zm(self.infinite_zm);
+        add_unread_dates(&mut out.unread_dates, &self.unread_dates);
+        add_unread_dates(&mut out.rounded_dates, &self.rounded_dates);
+        add_unread_dates(&mut out.null_text, &self.null_text);
+        add_unread_dates(&mut out.not_utf8, &self.not_utf8);
+    }
+}
+
+impl Sampler<(Feature, Option<Box<Lost>>)> {
+    /// The features kept, and what those lost: nothing of one a full sample left out again.
+    pub(crate) fn features(self) -> (Vec<Feature>, Lost) {
+        let mut lost = Lost::default();
         let features = self
             .items
             .into_iter()
-            .map(|(feature, part)| {
-                part_kept += usize::from(part);
+            .map(|(feature, own)| {
+                if let Some(own) = own {
+                    lost.add(&own);
+                }
                 feature
             })
             .collect();
-        (features, part_kept_note(part_kept))
+        (features, lost)
     }
 }
 

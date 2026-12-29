@@ -885,6 +885,7 @@ fn a_balanced_reliefs_colour_bar_is_its_flat_ground() {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let Some(ColorScale::Ramp { lo, hi, colors }) = color_scale(&rl) else { panic!("a ramp") };
         let colorizer = Colorizer::new(&rl.style, &r, None);
@@ -969,6 +970,7 @@ fn elements_add_hit_and_remove_with_surrounds() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -1181,6 +1183,32 @@ fn scale_bar_and_grid_label_sizes_default_and_are_kept_in_range() {
     assert_eq!(layout_text_in_range(f64::INFINITY, GRID_LABEL_PT), GRID_LABEL_PT);
 }
 
+/// A picture's image past what the commands accept is dropped and counted, and a corner radius that
+/// is no size goes to square; what the commands give is kept (#2008).
+#[test]
+fn a_picture_too_large_and_a_radius_out_of_range_are_repaired() {
+    let most = crate::presentation::MAX_IMAGE;
+    for (length, dropped) in [(most, 0), (most + 1, 1)] {
+        let mut l = Layout::new("x", 100.0, 80.0);
+        l.add("p", (0.0, 0.0, 10.0, 10.0), ElementKind::picture("A".repeat(length), None));
+        let repairs = l.clamp();
+        assert_eq!(repairs, LayoutRepairs { pictures_dropped: dropped, ..LayoutRepairs::default() });
+        let ElementKind::Picture { image, .. } = &l.elements[0].kind else { panic!("a picture") };
+        assert_eq!(image.len(), if dropped > 0 { 0 } else { most });
+    }
+    for (radius, kept) in [(-5.0, 0.0), (f64::NAN, 0.0), (1e300, 50.0), (50.0, 50.0), (2.0, 2.0)] {
+        let mut l = Layout::new("x", 100.0, 80.0);
+        l.add(
+            "r",
+            (0.0, 0.0, 10.0, 10.0),
+            ElementKind::Rectangle { fill: Rgba::rgb(9, 9, 9), outline: Rgba::rgb(9, 9, 9), width: 1.0, radius, dash: Default::default() },
+        );
+        let adjusted = l.clamp().elements_adjusted;
+        let ElementKind::Rectangle { radius: now, .. } = &l.elements[0].kind else { panic!("a rectangle") };
+        assert_eq!((*now, adjusted), (kept, usize::from(radius != kept)));
+    }
+}
+
 #[test]
 fn hostile_layouts_are_repaired() {
     let text = r#"{"name":"x","width":1e300,"height":-5,"elements":[
@@ -1204,7 +1232,8 @@ fn hostile_layouts_are_repaired() {
             styles_unread: 0,
             halos_unread: 0,
             turns_dropped: 0,
-            fonts_unread: 0
+            fonts_unread: 0,
+            pictures_dropped: 0
         },
         "what changed is counted"
     );
@@ -1498,6 +1527,7 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 hide_graticule: false,
+                theme: None,
                 border_color: FRAME_BORDER_COLOR,
                 border_width: FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -1914,6 +1944,7 @@ fn unfilled_border_lets_clicks_through_to_enclosed_elements() {
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: FRAME_BORDER_COLOR,
         border_width: FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -2493,9 +2524,9 @@ fn a_profile_keeps_to_its_frames_side() {
             assert!(!p.take_rect(odd, p.rect(odd)), "{side:?} at gap {gap}");
         }
     }
-    assert!(ProfileSide::Bottom.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
-    assert!(!ProfileSide::Left.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
-    assert_eq!(ProfileSide::default_for(SectionLine::Vertical(Coord::new(0.0, 0.0))), ProfileSide::Right);
+    assert!(ProfileSide::Bottom.suits(&SectionLine::Horizontal(Coord::new(0.0, 0.0))));
+    assert!(!ProfileSide::Left.suits(&SectionLine::Horizontal(Coord::new(0.0, 0.0))));
+    assert_eq!(ProfileSide::default_for(&SectionLine::Vertical(Coord::new(0.0, 0.0))), ProfileSide::Right);
     // On the page, it follows its frame.
     let mut l = Layout::new("L", 297.0, 210.0);
     let f = l.add(
@@ -2516,6 +2547,7 @@ fn a_profile_keeps_to_its_frames_side() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3487,10 +3519,10 @@ fn legend_class_details_save_only_when_set_and_load_into_range() {
     let titled = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"class_details":{"a":{"x":{"title":"T"}}}}}"#;
     let coded = titled.replace("title\":\"T", "code\":\"Q");
     let texted = titled.replace("title\":\"T", "text\":\"t");
-    for (text, needs) in [(plain, (false, false)), (titled, (true, false)), (&coded, (true, false)), (&texted, (true, true))] {
+    for (text, needs) in [(plain, false), (titled, true), (&coded, true), (&texted, true)] {
         let k: ElementKind = serde_json::from_str(text).unwrap();
         assert_eq!(serde_json::to_string(&k).unwrap(), text);
-        assert_eq!((k.legend_details_classes(), k.legend_has_class_texts()), needs);
+        assert_eq!(k.legend_details_classes(), needs);
     }
     let load = |given: &serde_json::Value| {
         let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,
@@ -3744,4 +3776,79 @@ fn a_files_curve_points_are_held_to_their_limits() {
     assert_eq!(read(vec![(0.0, 0.0), (0.0, 0.0), (f64::NAN, 0.0), (3.0, 1.0)]), (vec![(0.0, 0.0), (1.0, 1.0)], 1));
     assert_eq!(read(vec![(0.2, 0.2); 5]).0, [], "one place is no curve");
     assert_eq!(read((0..40).map(|i| (f64::from(i) / 40.0, 0.5)).collect()).0.len(), LINE_POINTS.1);
+}
+
+/// Points a file's curve lost or had moved leave a box fitted to what is left, each kept point where
+/// it was on the page, so a later size change doesn't move them (#6011).
+#[test]
+fn a_cut_curve_gets_the_box_of_the_points_kept() {
+    let points: Vec<_> = (0..=LINE_POINTS.1).map(|i| (i as f64 / LINE_POINTS.1 as f64, 0.5)).collect();
+    let mut l = Layout::new("Layout", 100.0, 80.0);
+    let kind = ElementKind::Line { color: Rgba::rgb(0, 0, 0), width: 1.0, dir: LineDir::Falling, head: LineHead::None, dash: None, points };
+    let id = l.add("Line", (10.0, 10.0, 64.0, 30.0), kind);
+    assert_eq!(l.clamp().elements_cut, 1);
+    let e = l.element(id).unwrap();
+    let ElementKind::Line { points, .. } = &e.kind else { panic!("a line") };
+    let placed: Vec<_> = points.iter().map(|(u, v)| (e.x + u * e.w, e.y + v * e.h)).collect();
+    assert_eq!(placed.len(), LINE_POINTS.1);
+    for (i, p) in placed.iter().enumerate() {
+        assert!((p.0 - (10.0 + 2.0 * i as f64)).abs() < 1e-9 && (p.1 - 25.0).abs() < 1e-9, "{i}: {p:?}");
+    }
+    assert!((e.w - 62.0).abs() < 1e-9 && (e.h - LINE_BOX_MM).abs() < 1e-9, "{} x {}", e.w, e.h);
+    // Read again, nothing more changes.
+    assert_eq!(l.clamp().elements_cut, 0);
+}
+
+/// When the refitted box of a cut curve starts past +5000 mm, the box is clamped first and widened
+/// to still hold the kept points at their page positions, with fractions computed from that stored
+/// box (#6011).
+#[test]
+fn a_cut_curve_past_page_limit_keeps_its_points_on_the_clamped_box() {
+    for (rect, expected_w, expected_xs) in
+        [((4990.0, 10.0, 40.0, 30.0), 30.0, [5010.0, 5030.0]), ((4000.0, 10.0, 5000.0, 30.0), 4000.0, [6500.0, 9000.0])]
+    {
+        let mut l = Layout::new("Layout", 100.0, 80.0);
+        let kind = ElementKind::Line {
+            color: Rgba::rgb(0, 0, 0),
+            width: 1.0,
+            dir: LineDir::Falling,
+            head: LineHead::None,
+            dash: None,
+            points: vec![(0.5, 0.5), (0.5, 0.5), (1.0, 0.5)],
+        };
+        let id = l.add("Line", rect, kind);
+        assert_eq!(l.clamp().elements_cut, 1);
+        let e = l.element(id).unwrap();
+        let ElementKind::Line { points, .. } = &e.kind else { panic!("a line") };
+        assert!((e.x - 5000.0).abs() < 1e-9, "x = {}", e.x);
+        assert!((e.w - expected_w).abs() < 1e-9, "w = {} != {expected_w}", e.w);
+        assert_eq!(points.len(), 2);
+        let placed: Vec<_> = points.iter().map(|(u, v)| (e.x + u * e.w, e.y + v * e.h)).collect();
+        for (got, want_x) in placed.iter().zip(expected_xs) {
+            assert!((got.0 - want_x).abs() < 1e-9 && (got.1 - 25.0).abs() < 1e-9, "{got:?} != ({want_x}, 25.0)");
+        }
+        assert_eq!(l.clamp().elements_cut, 0);
+    }
+}
+
+/// If refitting a cut curve would expand the box so far that kept points collapse below the
+/// duplicate threshold, the original sanitized box and kept points stay intact (#6011).
+#[test]
+fn a_tiny_cut_curve_does_not_collapse_into_an_expanded_straight_line() {
+    let mut l = Layout::new("Layout", 100.0, 80.0);
+    let kind = ElementKind::Line {
+        color: Rgba::rgb(0, 0, 0),
+        width: 1.0,
+        dir: LineDir::Falling,
+        head: LineHead::None,
+        dash: None,
+        points: vec![(0.0, 0.0), (0.0, 0.0), (1e-8, 0.0)],
+    };
+    let id = l.add("Line", (10.0, 10.0, MIN_ELEMENT_MM, MIN_ELEMENT_MM), kind);
+    assert_eq!(l.clamp().elements_cut, 1);
+    let e = l.element(id).unwrap();
+    let ElementKind::Line { points, .. } = &e.kind else { panic!("a line") };
+    assert_eq!((e.x, e.y, e.w, e.h), (10.0, 10.0, MIN_ELEMENT_MM, MIN_ELEMENT_MM));
+    assert_eq!(points.as_slice(), [(0.0, 0.0), (1e-8, 0.0)]);
+    assert_eq!(l.clamp().elements_cut, 0);
 }
