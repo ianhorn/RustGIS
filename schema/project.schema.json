@@ -1545,6 +1545,7 @@
           "layer-glow",
           "layer-tone",
           "layer-tone-mask",
+          "layer-joins",
           "layer-credit",
           "attention-exclusions",
           "unique-keep-order",
@@ -1552,6 +1553,7 @@
           "classes-switched-off",
           "fill-levels",
           "line-arrows",
+          "line-gradients",
           "tile-resampling",
           "tile-source-style",
           "pmtiles-flavour",
@@ -1608,7 +1610,8 @@
           "table-definition-query",
           "shaded-relief-tones",
           "layout-picture-clip",
-          "blend-add"
+          "blend-add",
+          "feature-blend"
         ],
         "type": "string"
       },
@@ -1824,6 +1827,7 @@
     "layer-glow",
     "layer-tone",
     "layer-tone-mask",
+    "layer-joins",
     "layer-credit",
     "attention-exclusions",
     "unique-keep-order",
@@ -1831,6 +1835,7 @@
     "classes-switched-off",
     "fill-levels",
     "line-arrows",
+    "line-gradients",
     "tile-resampling",
     "tile-source-style",
     "pmtiles-flavour",
@@ -1887,7 +1892,8 @@
     "table-definition-query",
     "shaded-relief-tones",
     "layout-picture-clip",
-    "blend-add"
+    "blend-add",
+    "feature-blend"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

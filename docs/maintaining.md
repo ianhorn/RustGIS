@@ -134,8 +134,12 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 set by a saved `layer.tone` step),
 `layer-tone-mask` (a tone applied only inside or outside a polygon layer, stored as `tone.mask` or
 given as `mask` by a saved `layer.tone` step),
+`layer-joins` (joins kept on a layer, stored as `joins` or made by a saved `layer.addJoin`,
+`layer.removeJoin`, `layer.removeAllJoins` or `script.run` step),
 `blend-add` (a layer or tile layer of additive blend, stored as `"blend": "Add"` or set by a saved
 `layer.blend`, `map.addTiles` or `map.setTiles` step),
+`feature-blend` (a layer whose features blend with each other, stored as `feature_blend` or set as
+`features` by a saved `layer.blend` step),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,

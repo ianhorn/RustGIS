@@ -585,6 +585,28 @@ into range with a `changed.repaired` loss notice. Reading a project, map, layer/
 also reports excess strokes under `dropped.over-limit`; each stack keeps its first 16.
 Finite marker angles wrap to the equivalent turn without a loss notice.
 
+A stroke can change colour along the line, to show the direction of a flow, a route or a river:
+**Gradient** › **Along the line** gives it two colours, where the line starts and where it ends. It
+starts with a tint of the stroke's own **Color**, which is kept, greyed out, until the gradient is
+turned off. Every class drawn with the stroke fades in the same two colours, also where its
+**Color** is **From symbol**: pick a class in **Strokes for** to give it a gradient of its own.
+The colour follows the distance along the line, not its vertices, and stays where it is
+as the map zooms and pans. The patches of the Layers and Symbology panes and a layout's legend fade
+too. A line of several parts fades once, through its parts in turn; lines merged with **Merge
+features** each fade on their own, and so does each piece of one that the edge of a world map cuts.
+In a PDF or an SVG such a stroke is a picture, not a vector, and a notice says so. A shared web
+style, web layer, web map or web scene leaves out every stacked stroke, this one too, which a notice
+also says. Markers and arrows don't take a gradient, so a stroke drawn as them has no such row, and
+keeps the gradient it had. QGIS's interpolated line is read as such a stroke, and written from one.
+By command, `"gradient"` on a stroke:
+
+```text
+layer.lineStrokes={"layer":"Rivers","strokes":[{"width":3,"gradient":{"from":"#B3E5FC","to":"#01579B"}}]}
+```
+
+A project with a gradient requires the `line-gradients` capability: an older RustGIS refuses to
+open it rather than draw one colour and save it without the gradient.
+
 A stroke can also draw an arrow along the line, as flows, routes and annotations are drawn, as
 QGIS's arrow line draws it: **Draw** › **Arrow**. Its body runs from a **Start width** at its tail
 to an **End width** where it meets the head (with heads at both ends, its end width throughout).
@@ -1449,7 +1471,9 @@ ribbon and the layer's right-click menu. A tab per topic shows one part at a tim
   by (the list shows the fields whose values read as dates, with the share that does). Only the
   features whose date falls in the slider's window draw; the slider's span, step and playback are
   on [View › Time](workspace.md). For each date-time field, its [time zone](analysis.md#time-zones)
-  is set here too. Each change undoes on its own.
+  is set here too. Each change undoes on its own. A layer
+  [read in place](workspace.md) shows only the fields and dates of the features read for the view,
+  and a slider turned on by it spans those alone: **Load All Features** first for the whole layer.
 
 Open it with Layers › right-click › **Properties…** or **View › Windows › Layer Properties**;
 **Data › Definition Query** opens it on the Query tab, and **View › Windows › Details** (for a
@@ -1463,10 +1487,12 @@ the Layers pane, it changes what that pane shows, not the layer, so it isn't a s
 
 ## Layer effects
 
-On the **Style** tab, **Masking** shows a layer only inside another layer's polygons (a tile
-layer, such as a WMS map, takes one from **Masking** in its menu in the Layers pane, or
-`map.setTiles` with `"mask"`, and is added already masked with `"mask"` in `map.addTiles`, or in
-`service.add` for a layer added as map tiles, such as a WMS or WMTS layer);
+On the **Style** tab, **Masking** shows a layer only inside another layer's polygons, all of them
+together (where two overlap is inside), leaving out the features the mask layer's definition
+query, time window and display filters hide (a tile layer, such as a WMS map, takes one from
+**Masking** in its menu in the Layers pane, or `map.setTiles` with `"mask"`, and is added already
+masked with `"mask"` in `map.addTiles`, or in `service.add` for a layer added as map tiles, such
+as a WMS or WMTS layer);
 **Display Filters** show different features at different scales (a SQL condition per scale
 range); **Aggregation** draws points as hexagon or square bins coloured by count (the darkest for the most points a bin on the map holds),
 as a heat map, or near points as clusters.
@@ -1648,8 +1674,8 @@ that isn't extruded yet refuses the whole list and changes none; the message nam
 **Normal**, **Multiply**, **Screen**, **Additive**, **Overlay**, **Darken**, **Lighten** or
 **Difference**. For a raster it is in **Style › Raster Effects**, for a feature layer in **Style ›
 Drawing Effects**, and for both on the Layer Properties pane's Display tab (`layer.blend`, with
-`"mode": "add"` for Additive). It is the whole layer that blends, as one picture: its own features
-cover one another as they do in Normal.
+`"mode": "add"` for Additive). It is the whole layer that blends, as one picture: how its own
+features combine with each other is its **Feature Blend**.
 
 **Additive** sums the layer's colours and those beneath, up to white, so bright points or lines light
 up a dark basemap, and light it more where another additive layer crosses them. Other programs call
@@ -1659,6 +1685,18 @@ Screen, which can be darker, and the export says so
 ([`approximated.pdf-blend`](loss-codes.md#approximated.pdf-blend)). An SVG has it as
 `plus-lighter`, which current web browsers draw; a program that doesn't know that mode may draw
 Screen or no blend.
+
+**Feature Blend** sets how a feature layer's features combine with each other where they overlap, in
+the same modes: at the end of the **Layer Blend** menu and on the Display tab (`layer.blend` with
+`"features": "add"`; QGIS's feature blending mode, read and written). With **Additive**, faint points
+or lines light up where many gather, and with **Multiply** they darken. Each feature is one picture,
+its outline over its fill as ever, drawn on the layer's own: features don't blend with the map
+beneath, which **Layer Blend** is for, so set both to Additive for lights that add to each other and
+to a dark basemap. In symbol levels, each feature's part at each level blends on its own. Labels,
+charts, the selection's highlight (but a displaced point's, drawn with its symbol), heat maps, bins
+and clusters aren't blended, nor are extruded polygons, which the drawing says
+([`dropped.effect`](loss-codes.md#dropped.effect)). Overlapping features take longer to draw so, and
+make a larger PDF or SVG, where each is a group of its own.
 
 For a raster layer, the **Style** tab also has **Swipe** (the layer shows only left of a divider you
 slide, to compare it with what's beneath), **Masking**, **Rotation** and **Tone**.
@@ -1687,7 +1725,8 @@ ground near and far. The polygon layer may be hidden. Moving a slider keeps the 
 puts all three at 0, which takes the tone off, mask and all. `"mask": null` applies the tone to the
 whole layer again, and removing the polygon layer takes the mask off and says so. **Raster to
 PMTiles** and **Hosted Imagery** refuse a raster with a mask, its tone's or its own, as web tiles
-have no page to measure the edge on; a web map page draws a raster without masks, and says so.
+have no page to measure the edge on; a web map, web layer, web style or web scene draws its layers
+without masks, and says so.
 
 **Masking** can also show a layer only where a raster's values are in a range, such as a rock
 texture on slopes above 25° or a shading on the plains below 300 m. Pick the **Raster** (a slope

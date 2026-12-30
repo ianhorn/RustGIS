@@ -1196,6 +1196,25 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
+            // The source a join names (#4161): every table and layer of that name as approved, so
+            // a name that comes to mean another one is refused.
+            if n.id() == "layer.addJoin"
+                && let Some(name) = params.get("joinTable").and_then(Value::as_str)
+            {
+                if let Some(target) = self.symbol(name) {
+                    n.targets.push(self.bound_symbol(target, reads));
+                } else if self.table_outputs.contains(&name.to_ascii_lowercase()) {
+                    n.targets.push(Target::MadeTable(name.into()));
+                } else {
+                    for t in self.s.project.tables.iter().filter(|t| t.dataset.name.eq_ignore_ascii_case(name)) {
+                        n.targets.push(Target::Table { id: t.id, source: reads.then(|| json!(t.dataset.source)) });
+                    }
+                    let named = self.context().map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name));
+                    for id in named.map(|l| l.id).collect::<Vec<_>>() {
+                        n.targets.push(self.layer_target(id, reads));
+                    }
+                }
+            }
         }
         for target in &n.targets {
             match target {
@@ -1221,6 +1240,9 @@ impl<'a> Builder<'a> {
             if let Some(key) = key {
                 self.capture_source(key)?;
             }
+        }
+        if !self.s.downloads_files() {
+            crate::cmd::exports::refuse_url_output(n.id(), params, tool)?;
         }
         // The file an export writes is bound even where its other files can't all be listed
         // (#4005). A refusal keeps its reason: the file's place doesn't replace it.

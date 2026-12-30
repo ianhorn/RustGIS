@@ -20,6 +20,7 @@ pub mod control;
 pub mod convert;
 pub mod density;
 pub mod dggs;
+mod edge_index;
 pub(crate) mod extent_index;
 pub mod findings;
 pub mod geodesic;
@@ -48,7 +49,7 @@ pub mod trend;
 mod validity;
 pub mod warp;
 
-pub use attribute_join::{DuplicateStrategy, JoinFieldOptions, JoinFieldReport, join_field};
+pub use attribute_join::{DuplicateStrategy, JoinFieldOptions, JoinFieldReport, join_field, join_field_within};
 pub use density::{
     DENSITY_CELLS_FLOOR, KernelType, MAX_DENSITY_WORK, auto_cell_size, kernel_density, max_density_cells, points_extent,
     resolve_grid_extent, silverman_bandwidth,
@@ -354,8 +355,8 @@ pub trait Inputs {
         &[]
     }
     /// The rows of a layer a tool told to read every feature whatever is selected reads (Check
-    /// Geometry's `selectedOnly: false`): those its definition query keeps. Empty means every row,
-    /// as where there is no definition query.
+    /// Geometry's and Export Features' `selectedOnly: false`): those its definition query keeps.
+    /// Empty means every row, as where there is no definition query.
     fn query_rows(&self, _layer: &str) -> &[usize] {
         &[]
     }
@@ -1090,8 +1091,9 @@ fn with_pole_loop_notes(result: Result<ToolResult, String>, spec: &ToolSpec, inp
 /// tools work in x and y and build their output from them, so whatever a tool does, heights given
 /// to it are kept or said to be dropped. A tool that keeps them for some of its features, or
 /// that says `dropped.zm` or `approximated.zm` itself, is left to its own account, but for the
-/// polygons it was given without them, read as the area their rings around a pole enclose. A result
-/// without features that have a geometry (a table, a selection, a raster, a file) drops nothing.
+/// polygons it was given without them, read as the area their rings around a pole enclose; so is
+/// one declared to keep them ([`heights::of_tool`]), which made its result of features without any
+/// when it says nothing. A result without features that have a geometry (a table, a selection, a raster, a file) drops nothing.
 fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &LoopsRead<'_>, p: &Value) -> Result<ToolResult, String> {
     use rustgis_data::loss::{LossCode, LossMessage};
     let mut r = result?;
@@ -1152,10 +1154,18 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     if !shaped {
         return Ok(r);
     }
+    // The outline of what is reached follows no source point or edge, even where a tool's lines do.
+    let outline = matches!(spec.id, "buffer" | "serviceArea")
+        && made.first().is_some_and(|ds| ds.geometry_type == rustgis_data::GeometryType::Polygon);
+    if !outline && spec.heights().is_some_and(|h| h != heights::Heights::Drops) {
+        r.losses.extend(as_areas);
+        return Ok(r);
+    }
+    let reason = if outline { ". The polygon outline follows no source point or edge." } else { ": the tool works in x and y" };
     r.losses.push(LossMessage {
         code: LossCode::DroppedZm,
         text: format!(
-            "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have: the tool works in x and y",
+            "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have{reason}",
             spec.name
         ),
     });
@@ -1354,12 +1364,13 @@ impl<'a> LoopsRead<'a> {
 
     /// Each layer or table whose geometry reaches the output of the run of `spec` with `p`
     /// ([`contributes_geometry`]), once, with the rows it reads ([`Inputs::selection`],
-    /// [`Inputs::table_selection`], [`Inputs::query_rows`] when Check Geometry ignores the
-    /// selection, or every row when that is empty or [`reads_all_rows`]): those of both when two
-    /// parameters name it.
+    /// [`Inputs::table_selection`], [`Inputs::query_rows`] when `selectedOnly` is false and it
+    /// ignores the selection, or every row when that is empty or [`reads_all_rows`]): those of both
+    /// when two parameters name it.
     fn contributing(&self, spec: &ToolSpec, p: &Value) -> Vec<Contributing<'a>> {
         let mut reads: Vec<Contributing<'a>> = Vec::new();
-        let ignored_selection = spec.id == "checkGeometry" && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
+        let ignored_selection =
+            matches!(spec.id, "checkGeometry" | "exportFeatures") && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
         let mut push =
             |key: SourceKey, ds: Option<&'a Dataset>, these: Option<&'a [usize]>| match reads.iter_mut().find(|read| read.key == key) {
                 Some(read) => match (read.rows.as_mut(), these) {

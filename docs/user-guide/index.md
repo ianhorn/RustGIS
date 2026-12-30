@@ -90,7 +90,7 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
   its layers), the copies go in it at the top, copied groups too. Scripts use `layer.copy` and
   `layer.paste`.
   **Copy Symbology** in a layer's menu keeps how the layer is drawn (its symbology, labels,
-  transparency, blend, drop shadow and glow, stacked strokes and fills, symbol levels, marker
+  transparency, layer and feature blend, drop shadow and glow, stacked strokes and fills, symbol levels, marker
   rotation, chart, symbol-by expressions and reference scale; for a raster, its style,
   transparency and blend), and **Paste Symbology** puts it on that layer, or on every layer picked
   in the list at once, as one Undo step. A layer keeps its name, data, visibility, scale range,
@@ -304,7 +304,7 @@ version and system; the diagnostics go when you paste them and submit.
 | **View** | Display (Graticule, GPU Rendering), View (Globe, Projection, Global; Local on the desktop), Effects, Scene, Windows, Navigation, Link, Workspace, Animation, Time (Time Slider), Profile (Profile; Time Series on the desktop) |
 | **Publish** | While a layout is open, its groups first (Page, Map Frames, Map Surrounds, Shapes, Text, Export); then Report, Presentation, Output (Export Map, Export Features, Print Map, Capture To Clipboard, Report, Presentation, Export To 3D), Package, Share As, Layout, Save As, Thumbnail |
 | **Plugins** | Plugins (Plugin Manager, Install From File, Browse Plugins), Extensions (the [Extensions](#extensions) window), plus a group for each enabled [plugin](../plugins.md) with commands or tools; a plugin with its own tab adds that tab instead |
-| **Settings** | Theme (the theme list, Follow the System, Interface Scale), Customize (Ribbon, Quick Access), Language (interface language and worldview), Start-up (Start With, Projection, Extent), Autosave on the desktop |
+| **Settings** | Theme (the theme list, Follow the System, Interface Scale), Customize (Ribbon, Quick Access), Language (interface language and worldview), Start-up (Start With, Projection, Extent, Basemap), Autosave on the desktop |
 | **Help** | Performance (Diagnostic Monitor), Learn (Learning Resources), Help (About, Report a Problem, Check for Updates on the desktop, Command Search, Shortcuts) |
 | **Imagery** | The [Imagery extension](#extensions)'s tab, after Help, while it is on (it is off until you turn it on): Ortho Mapping, Reality Mapping, Alignment, Image Analysis, Image Classification, Imagery Sharing, Mensuration, Imagery Tools |
 
@@ -354,6 +354,15 @@ Graticule ▾**, **Publish › Page Size** and **Settings › Language › World
 settings, so picking one leaves them open too; **Use System**, or a system taken from its list,
 still closes the Graticule menu. Click outside a menu, or press ++esc++, to dismiss it. The time
 slider's Layers menu likewise stays open while binding layers.
+
+**Settings › Customize › Ribbon** also hides single groups: open the arrow beside a tab and clear the
+groups you don't use. Style and Data list the groups of both vector and raster layers. Hiding only
+clears the ribbon: every command still runs, and Command Search finds it. Settings and Help always
+show whole. From a notebook showing the app ([Python](../python.md)),
+`m.run_in_app("ui.customizeRibbon", tab="Style", group="Effects")` hides a group, or shows it again;
+the Script pane doesn't run commands of the interface. A group's name there is the English one,
+whatever the interface language; a plugin's group on the Plugins tab is `plugin:` and the plugin's id,
+and on a tab of the plugin's own it is the label in its `plugin.json`.
 
 ## Projects
 
