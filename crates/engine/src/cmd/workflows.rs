@@ -6,8 +6,6 @@ use std::collections::HashMap;
 
 use rustgis_analysis::{network, rasterops};
 use rustgis_data::error::{ErrorCode, Fail};
-#[cfg(not(target_arch = "wasm32"))]
-use rustgis_data::raster::pam;
 use rustgis_data::raster::{Crs, Raster};
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr, ValueRef};
 use rustgis_geom::{Coord, Extent};
@@ -306,6 +304,18 @@ impl Input {
         Ok(Input { held, layer: l.id, layer_name: l.name.clone(), file, open_guard: rl.open_guard.clone() })
     }
 
+    /// A layer whose file is read again at full size, whether or not it is read in place.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of_file(
+        layer: u32,
+        layer_name: &str,
+        held: std::sync::Arc<Raster>,
+        path: &str,
+        open_guard: rustgis_data::open_guard::Kept,
+    ) -> Input {
+        Input { held, layer, layer_name: layer_name.to_string(), file: Some(path.to_string()), open_guard }
+    }
+
     /// The raster layer named `name`.
     pub(crate) fn of(input: &impl super::InputSource, name: &str) -> Result<Input, String> {
         let context = input.input_context();
@@ -350,7 +360,7 @@ impl Input {
 
     /// Whether [`Input::read`] can re-read a full-resolution raster from a local file on this
     /// computer instead of returning the held raster as-is.
-    fn reads_local_file(&self) -> bool {
+    pub(crate) fn reads_local_file(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.file.is_some()
@@ -365,6 +375,33 @@ impl Input {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_guard(&self) -> &rustgis_data::open_guard::Kept {
         &self.open_guard
+    }
+
+    /// The local TIFF is already held at reduced resolution, outside the in-place reader.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn holds_local_tiff_overview(&self) -> bool {
+        self.file.is_none()
+            && self.held.overview.is_some()
+            && self
+                .held
+                .source
+                .as_deref()
+                .is_some_and(|source| std::path::Path::new(source).is_absolute() && rustgis_data::raster::is_tiff_name(source))
+    }
+
+    /// Uses the held overview when a file is striped and cannot use the tiled block path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn use_held_overview(mut self) -> Result<Self, String> {
+        if let Some(path) = self.file.take() {
+            self.held.check_original_file(std::path::Path::new(&path)).map_err(|e| format!("{}: {e}", self.layer_name))?;
+        }
+        let note = super::gp::ReadNote::of(&self.layer_name, &self.held);
+        RUN_READS.with(|reads| {
+            if let Some(reads) = reads.borrow_mut().as_mut() {
+                reads.push(RunRead { path: None, kept: None, note });
+            }
+        });
+        Ok(self)
     }
 
     /// The raster the work reads: within a run ([`reading_files`]), a layer read in place from a
@@ -733,7 +770,7 @@ pub(crate) fn ground_prepared(s: &mut Session, input: &Input, along: &Along, com
 /// A raster a command's work reads ([`Input::read`]), counted in
 /// [`rustgis_data::memory::held`] while it is held when it was read from its file.
 pub(crate) struct Read {
-    raster: std::sync::Arc<Raster>,
+    pub(crate) raster: std::sync::Arc<Raster>,
     _count: Option<std::sync::Arc<rustgis_data::memory::Holding>>,
     /// For a part of a file ([`Input::read_part`]), where it lies in the grid it was read from.
     #[cfg(not(target_arch = "wasm32"))]
@@ -845,6 +882,19 @@ impl Drop for RunReads {
             self.end();
         }
     }
+}
+
+/// Runs `work` so the files it reads are read at full size ([`Input::read`]), and gives what to
+/// say of those reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn noting_reads<T>(work: impl FnOnce() -> T) -> (T, Vec<rustgis_data::loss::Note>) {
+    let mut run = RunReads::start();
+    let done = work();
+    let read: Vec<super::gp::ReadNote> = run.end().into_iter().map(|r| r.note).collect();
+    let (plain, losses) = super::gp::tiled_read_said(&read, "its");
+    let plain = plain.into_iter().map(rustgis_data::loss::Note::plain);
+    let losses = losses.into_iter().map(|lost| rustgis_data::loss::Note::loss(lost.code, lost.text));
+    (done, plain.chain(losses).collect())
 }
 
 /// Runs `work` (command `name`'s) so the raster layers read in place it reads are read from their
@@ -1026,17 +1076,7 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
             let with_said = |error: String| if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) };
             // Check again at installation because a companion can appear after staging.
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let revision = pam::Revision::of(&dest).map_err(|e| {
-                    let error = super::exports::io_error(&e, &path);
-                    with_said(format!("{error}; could not check for an .aux.xml sidecar. Choose another output name and retry"))
-                })?;
-                if revision != pam::Revision::embedded_only() {
-                    return Err(with_said(format!(
-                        "{path}: an .aux.xml sidecar appeared during writing. Move it aside or choose another output name and retry"
-                    )));
-                }
-            }
+            super::exports::refuse_sidecar(&dest, true).map_err(with_said)?;
             file.commit().map_err(|e| with_said(super::exports::io_error(&e, &path)))?;
             #[cfg(not(target_arch = "wasm32"))]
             let layer = installed(layer, &dest);
@@ -2193,6 +2233,8 @@ pub(crate) fn ahead_on_copy_with_sql(
     // What its tools ask of servers and files goes in this session's Diagnostics, as when they
     // run here: the run here takes their results and asks nothing.
     let requests = s.diagnostics.capture();
+    // Where a login would be sent, never the login: the copy asks nothing there without it.
+    let logins = crate::service_logins::login_origins(s);
     super::reads::ahead(name, command.into(), move || {
         let mut copy = Session::new(project);
         copy.copied_rows = copy.project.maps.iter().flat_map(|m| &m.layers).map(|l| l.dataset.features.allocation_key()).collect();
@@ -2224,6 +2266,8 @@ pub(crate) fn ahead_on_copy_with_sql(
         copy.zones_ahead = Some(super::imagery::ZonesAhead::Recording(Vec::new()));
         copy.points_ahead = Some(super::imagery::PointsAhead::Recording(Vec::new()));
         copy.models_ahead = Some(ModelsAhead::Recording(Vec::new()));
+        copy.geocodes_ahead = Some(super::geocode::Ahead::Recording(Vec::new()));
+        copy.searches_ahead = Some(super::stac::Ahead::Recording { answers: Vec::new(), logins });
         rustgis_data::source::duckdb::with_local_passwords(|| {
             let prefix = copy.run(command, &p);
             let mut ran = super::gp::ran_ahead(&mut copy);
@@ -2516,6 +2560,10 @@ fn check_prepared_prefix(s: &Session, lines: &[(usize, String, Value)]) -> Resul
 pub(crate) fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
     if super::edit::table_edit_in_background(id).is_some() {
         return params.get("table").is_some_and(|t| !t.is_null()) && params.get("layer").is_none_or(Value::is_null);
+    }
+    // The copy is given no saved login.
+    if id == "stac.search" && super::stac::sends_login(s, params) {
+        return false;
     }
     // SQL pane results (`"ran"`) live on the live session, not on a copy (#4846).
     if id == "layer.addSql" && params.get("ran").is_some_and(|v| !v.is_null()) {
@@ -3722,7 +3770,7 @@ fn made_hillshade(raster: Raster, defaults: &rustgis_map::RasterDefaults) -> Res
 /// A hillshade made, drawn as one: stretched in grey, as the raster defaults have it.
 fn hillshade_look(mut m: Made, defaults: &rustgis_map::RasterDefaults) -> Made {
     let style = &mut m.layer.style;
-    style.renderer = rustgis_map::RasterRenderer::Stretch { band: 0, ramp: defaults.ramp.clone(), invert: defaults.invert };
+    style.renderer = rustgis_map::RasterRenderer::Stretch { band: 0, ramp: defaults.ramp.clone(), invert: defaults.invert, stops: None };
     style.stretch = defaults.stretch;
     style.resampling = defaults.resampling;
     m
@@ -4626,8 +4674,10 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
             return Ok(m);
         }
         // Ground with no data hides nothing, and bilinear heights read the nearest cell beside
-        // it: said, with how many cells it touched. Rays that don't cross the raster's east–west
-        // edge, said too.
+        // it: said, with how many cells it touched (in bilinear mode the reference-plane sweep
+        // propagates these flags conservatively across predecessor dependencies). Rays that don't
+        // cross the raster's east–west edge, said too.
+        let bilinear = heights == rasterops::Heights::Bilinear;
         let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
             if seam {
                 s.notify(
@@ -4638,16 +4688,22 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
                 );
             }
             if through_gaps > 0 {
-                s.notify(
+                let msg = if bilinear {
+                    format!(
+                        "{dem_name}: up to {through_gaps} cell(s) of the viewshed may depend on ground with no data, taken as hiding nothing"
+                    )
+                } else {
                     format!(
                         "{dem_name}: {through_gaps} cell(s) of the viewshed were seen across ground with no data, taken as hiding nothing"
-                    ),
-                    false,
-                );
+                    )
+                };
+                s.notify(msg, false);
             }
             if read_nearest > 0 {
                 s.notify(
-                    format!("{dem_name}: {read_nearest} cell(s) were worked out with the nearest cell's height next to ground with no data, not between cells"),
+                    format!(
+                        "{dem_name}: up to {read_nearest} cell(s) may have used the nearest cell's height next to ground with no data, not between cells"
+                    ),
                     false,
                 );
             }

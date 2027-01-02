@@ -241,12 +241,8 @@ fn save_login(store: Store<'_>, c: &Connection, secret: &str, replace: bool) -> 
         return store.save_new_connection(&account, &value).unwrap_or(false);
     }
     let _held = STORE_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match store.load(&account) {
-        Ok(Some(previous)) if owner(&previous, c, Some(&origin)) == Owner::Other => return false,
-        Err(_) => return false,
-        _ => {}
-    }
-    store.save(&account, &value).is_ok()
+    // A different process can claim this id right up to the store acquiring its writer lock.
+    store.remember_connection(&account, &value, &|previous| owner(previous, c, Some(&origin)) != Owner::Other).unwrap_or(false)
 }
 
 /// What deleting the login saved for a web connection did.
@@ -279,6 +275,18 @@ pub fn forget_saved(logins: &mut crate::connections::DatabaseLogins, c: &Connect
 /// Whether `c` is a web-service connection (one that can log in with a method).
 pub fn is_service(c: &Connection) -> bool {
     SERVICE_KINDS.contains(&c.kind.as_str())
+}
+
+/// The origins a saved connection of `s` logs in to.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn login_origins(s: &Session) -> Vec<String> {
+    s.connections.connections.iter().filter(|c| is_service(c) && !c.auth.is_empty()).filter_map(login_origin).collect()
+}
+
+/// The origin of a request to `url`, as [`login_origins`] gives them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn address_origin(url: &str) -> Option<String> {
+    logins::origin(logins::inner(url))
 }
 
 /// The secret a login of `c` sends, as its method sends it: in a header, or as a query parameter.

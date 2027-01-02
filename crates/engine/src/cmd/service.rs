@@ -16,11 +16,17 @@ use serde_json::{Value, json};
 use super::ps;
 #[cfg(target_arch = "wasm32")]
 use super::reads::{no_read as prepare_listing, no_read as prepare_add};
+#[cfg(not(target_arch = "wasm32"))]
+use super::server_wait;
 use crate::render::rustgis_tiles::{address::Reach, cache};
 use crate::{CmdResult, CommandSpec as C, Session};
 
 #[path = "service_group.rs"]
 pub(crate) mod group;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "service_wait_tests.rs"]
+mod wait_tests;
 
 /// The total feature response bytes accepted by a grouped import or refresh.
 pub const MAX_GROUP_BYTES: usize = 64 << 20;
@@ -41,15 +47,35 @@ fn prepare_add(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resu
     adding_ahead(s, p).map(Into::into)
 }
 
+/// Opens the login the requests send, as their preparation would, before the accounts they are
+/// bound to are recorded.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_login(s: &mut Session, p: &Value) -> Result<(), String> {
+    let owned = without_token(p)?;
+    crate::service_logins::request_params(s, owned.as_ref().unwrap_or(p)).map(drop)
+}
+
+/// `service.add`'s: a mask it can't draw is refused before a login is opened, as it refuses it.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_add_login(s: &mut Session, p: &Value) -> Result<(), String> {
+    service_mask(s, p)?;
+    open_login(s, p)
+}
+
+#[cfg(target_arch = "wasm32")]
+use super::reads::{no_open as open_login, no_open as open_add_login};
+
 pub fn commands() -> Vec<C> {
     let mut commands = vec![
         C::new("service.layers", "Service Layers", "Home › Add", layers).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).view()
             .read_ahead("List Service Layers", true, prepare_listing)
+            .opens(open_login)
             .params(
             r#"{"url": "a WMS, WMTS or WFS address (GetCapabilities is added), an OGC API collections address or landing page (its dataset tiles, supported styles and linked collections), or an ArcGIS FeatureServer, MapServer, ImageServer or VectorTileServer, or an ArcGIS services directory or folder (its folders and services, each listed by its own url)", "type"?: "wms"|"wmts"|"wfs"|"ogcapi"|"arcgis" (guessed from the address), "text"?: "the capabilities document, when already fetched", "documents"?: [{"url": "a discovered document address", "text": "its fetched JSON"}], "connection"?: "the saved web-service connection id whose login the requests use", "filter"?: "words a layer's title or name must all contain, in any case: every layer read is searched, not only those a listing shows, and the first 2000 that match are listed; what a listing says in a notice, a search says only in its notes", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → layers with source_url (with filter, total: the layers read, and matched: how many match), and next when supplied documents need another fetch"#,
         ),
         C::new("service.add", "Add Service Layer", "Home › Add", add).inputs(add_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
             .read_ahead("Add Service Layer", true, prepare_add)
+            .opens(open_add_login)
             .params(
             r#"{"url": "as service.layers", "type"?, "layer": "the layer's name (service.layers lists them)", "name"?: text, "time"?: "a time-enabled WMS or WMTS layer: by default (or \"slider\", true) it follows the time slider, turned on with the layer's times when it is off; or one of its dates (2024-06-01), or \"default\" (false): its service's default", "text"?: "the capabilities document, when already fetched", "documents"?: "additional fetched documents, as service.layers", "source_url"?: "the listed layer's source_url", "describe"?: "a WCS coverage's DescribeCoverage document, when already fetched", "tiles"?: "an OGC API layer's tile template, when already read from its tileset (the app's)", "bbox"?: [west, south, east, north] | "view" | "full": a WCS coverage's area (the view by default); for a WFS, OGC API or ArcGIS feature layer, only the features that cross it (the whole layer, "full", by default), "where"?: "an ArcGIS feature layer's SQL where clause (1=1 when absent); combined with bbox and kept by every page; rejected clauses give an error", "connection"?: "the id of the saved web-service connection it comes from (connection.browse gives it): the layer records it, and is read with its login", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials), "scaled"?: bool (a raster answer, a GeoTIFF or a WCS coverage: its bands' scale and offset applied, so its values are in the units the file says they mean, true by default; false keeps the values as stored), "mask"?: "a polygon layer's name: a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer, is added already masked, as map.setTiles's mask; refused for any other layer; null or \"\" for none"}"#,
         ),
@@ -659,7 +685,8 @@ pub(crate) fn bounds_of(v: Option<&Value>) -> Result<Option<[f64; 4]>, String> {
 /// [`DESCRIPTION_TIMEOUT`](rustgis_data::ogc::DESCRIPTION_TIMEOUT) and takes at most
 /// [`DESCRIPTION_MAX`](rustgis_data::ogc::DESCRIPTION_MAX) bytes. Feature requests share
 /// [`BLOCKING_TIMEOUT`](crate::render::rustgis_tiles::cache::BLOCKING_TIMEOUT). An ArcGIS
-/// description before the features has its own deadline (75 s at most in total). A WFS description
+/// description before the features has its own deadline (75 s at most in total, or 2 minutes when
+/// a busy server had it wait for the description). A WFS description
 /// after a rejected offset shares the running feature deadline. A page is fetched only where
 /// the page before it may point. With `public`, only internet addresses are fetched.
 #[cfg(not(target_arch = "wasm32"))]
@@ -874,6 +901,8 @@ pub(crate) fn download_layer(
 }
 
 /// Drives pagination with an origin-aware transport; kept separate to test DNS provenance.
+/// A page or description refused with a 429 or 503 that says when to come back is asked for once
+/// more then, when the wait is short and fits in what the command has left of its own.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_layer_with(
     s: &mut Session,
@@ -903,6 +932,12 @@ fn download_layer_with(
     // The features read when a fetch made after the layer's description ran out of the command's
     // wait (#4169): a read that ends there was cut short by it.
     let mut timed_out = None;
+    // Run on the window's own thread, which draws nothing meanwhile, a refusal stands as it is.
+    let may_wait = !s.on_window_thread;
+    // Whether a wait a busy server asked for used some of the command's: a read that then runs out
+    // of it, at that page or any later one, keeps what was read, with the notice, as one ended by
+    // that refusal does.
+    let mut waited = false;
     let (downloaded, notes) = loop {
         let pages = match step {
             Step::Done(bytes, notes) => break (Downloaded::Bytes(bytes), notes),
@@ -921,24 +956,36 @@ fn download_layer_with(
         // any fetch, whatever its text says.
         let mut whole_wait = false;
         let answer = allowed.and_then(|()| {
-            let left_to_wait = until.saturating_duration_since(std::time::Instant::now());
-            // A description gets a short wait. When that wait ends first, WFS keeps the rows
-            // already read and other services proceed without the schema; when the command's
-            // does, the read is refused below.
-            let wait = if describing {
-                left_to_wait.min(DESCRIPTION_TIMEOUT)
-            } else {
-                pages.page_timeout().map_or(left_to_wait, |timeout| left_to_wait.min(timeout))
-            };
-            whole_wait = wait == left_to_wait;
-            // Said as a timeout, so its error says how to add the layer instead.
-            if wait.is_zero() {
-                return Err(rustgis_data::diagnostics::fetch_reason::PAGES_TIMED_OUT.into());
-            }
             // A description has a small budget of its own.
             let budget = if describing { left.min(DESCRIPTION_MAX) } else { left };
             let ceiling = previous.as_ref().map_or(address::Reach::Local, |origin| origin.reach()).narrow(cache::ceiling_for(url));
-            let fetched = fetch(pages.next_url(), budget, wait, ceiling)?;
+            let mut ask = || {
+                let left_to_wait = until.saturating_duration_since(std::time::Instant::now());
+                // A description gets a short wait. When that wait ends first, WFS keeps the rows
+                // already read and other services proceed without the schema; when the command's
+                // does, the read is refused below.
+                let wait = if describing {
+                    left_to_wait.min(DESCRIPTION_TIMEOUT)
+                } else {
+                    pages.page_timeout().map_or(left_to_wait, |timeout| left_to_wait.min(timeout))
+                };
+                whole_wait = wait == left_to_wait;
+                // Said as a timeout, so its error says how to add the layer instead.
+                if wait.is_zero() {
+                    return Err(rustgis_data::diagnostics::fetch_reason::PAGES_TIMED_OUT.into());
+                }
+                fetch(pages.next_url(), budget, wait, ceiling)
+            };
+            let mut fetched = ask();
+            if let Err(refused) = &fetched
+                && let Some(pause) = server_wait::short_wait(refused).filter(|_| may_wait)
+                && pause < until.saturating_duration_since(std::time::Instant::now())
+            {
+                server_wait::wait_out(pause)?;
+                waited = true;
+                fetched = ask();
+            }
+            let fetched = fetched?;
             previous = Some(fetched.origin);
             let page = fetched.bytes;
             if page.len() > left {
@@ -950,16 +997,19 @@ fn download_layer_with(
             }
             Ok(page)
         });
+        // Cancelled, during a wait above or not: the pages read so far aren't landed as a layer.
+        server_wait::stopped()?;
         // A WFS's request for its total (`RESULTTYPE=hits`) included: it is what tells a read the
         // server capped from a whole one.
         if !before_features {
-            timed_out = answer.as_ref().err().filter(|e| whole_wait && timed_out_error(e)).map(|_| pages.read());
+            timed_out = answer.as_ref().err().filter(|e| whole_wait && !waited && timed_out_error(e)).map(|_| pages.read());
         }
         step = (*pages).land(answer);
         // A description before the features leaves their full budget. A WFS description
         // fetched after a rejected offset shares the existing deadline.
         if before_features {
             until = std::time::Instant::now() + command_wait();
+            waited = false;
             if let Step::Fetch(pages) = &mut step {
                 drawing = pages.take_drawing_info();
             }
